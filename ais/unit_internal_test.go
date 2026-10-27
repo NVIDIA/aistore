@@ -674,6 +674,53 @@ func TestMossScan_DecodeMatchesTargetTopLevelIn(t *testing.T) {
 // reverse proxy
 //
 
+type rpMetadataTransport struct{}
+
+func (rpMetadataTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"X-Amz-Meta-Owner": {"TeamA"},
+			"X-Amz-Meta-Suite": {"META-02"},
+			"Content-Type":     {"text/plain"},
+		},
+		Body: http.NoBody,
+	}, nil
+}
+
+func TestS3ReverseProxyMetadataHeaderCasing(t *testing.T) {
+	u, err := url.Parse("http://unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		t.Run(method, func(t *testing.T) {
+			rproxy := httputil.NewSingleHostReverseProxy(u)
+			rproxy.Transport = rpMetadataTransport{}
+			w := httptest.NewRecorder()
+			writer := s3ResponseWriter{w}
+			rproxy.ServeHTTP(writer, httptest.NewRequest(method, "/s3/bucket/object", http.NoBody))
+			for key, value := range map[string]string{"owner": "TeamA", "suite": "META-02"} {
+				values := w.Header()["x-amz-meta-"+key]
+				if len(values) != 1 || values[0] != value {
+					t.Errorf("lowercase metadata header %q: got %v, want %q", key, values, value)
+				}
+			}
+			for key := range w.Header() {
+				if strings.HasPrefix(strings.ToLower(key), "x-amz-meta-") && key != strings.ToLower(key) {
+					t.Errorf("reverse proxy returned canonicalized metadata header %q", key)
+				}
+			}
+			if w.Header().Get("Content-Type") != "text/plain" {
+				t.Fatal("reverse proxy changed Content-Type")
+			}
+			if err := http.NewResponseController(writer).Flush(); err != nil {
+				t.Fatal("wrapped response writer does not support flushing:", err)
+			}
+		})
+	}
+}
+
 type rpErrTransport struct {
 	err error
 }

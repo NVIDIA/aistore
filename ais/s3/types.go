@@ -205,7 +205,21 @@ func SetS3Headers(hdr http.Header, oah OAH) {
 	// 4. finally, user metadata (X-Amz-Meta-...)
 	for k, v := range oah.GetCustomMD() {
 		if strings.HasPrefix(k, HeaderMetaPrefix) {
-			hdr.Set(k, v)
+			// S3 clients expose the suffix as a metadata key. Header.Set would
+			// capitalize it again, so preserve lowercase names on the wire.
+			hdr[strings.ToLower(k)] = []string{v}
+		}
+	}
+}
+
+// preserve S3 metadata key casing after Go's reverse proxy copies response headers.
+func LowercaseMetadataHeaders(hdr http.Header) {
+	for key, values := range hdr {
+		if strings.HasPrefix(http.CanonicalHeaderKey(key), HeaderMetaPrefix) {
+			if lower := strings.ToLower(key); lower != key {
+				delete(hdr, key)
+				hdr[lower] = values
+			}
 		}
 	}
 }

@@ -1,4 +1,4 @@
-// Package s3 provides Amazon S3 compatibility layer
+// Package s3_test provides tests for the Amazon S3 compatibility layer
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
