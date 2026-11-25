@@ -1348,6 +1348,14 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 				break
 			}
 		}
+		// keep object Content-Type separate from the JSON request type
+		oah := lom.ObjAttrs()
+		if err = oah.CustomMDFromHeader(r.Header); err != nil {
+			break
+		}
+		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok && !lom.Bck().IsRemoteGCP() {
+			oah.SetContentType(v)
+		}
 		var uploadID string
 		if uploadID, err = t.ups.start(r, lom, false /*skipBackend*/); err == nil {
 			writeXid(w, uploadID)

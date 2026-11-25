@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -110,7 +111,12 @@ func (azbp *azbp) CompleteMpt(ctx context.Context, lom *core.LOM, _ *http.Reques
 	}
 
 	// Commit the block list to create the final blob
-	resp, err := client.CommitBlockList(azCtx(ctx), blockIDs, nil)
+	contentType := cos.ContentBinary
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		contentType = v
+	}
+	opts := &blockblob.CommitBlockListOptions{HTTPHeaders: &blob.HTTPHeaders{BlobContentType: &contentType}}
+	resp, err := client.CommitBlockList(azCtx(ctx), blockIDs, opts)
 	if err != nil {
 		ecode, err := azureErrorToAISError(err, cloudBck, lom.ObjName)
 		return "", "", ecode, err

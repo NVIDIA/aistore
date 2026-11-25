@@ -62,6 +62,9 @@ func (*s3bp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Request) (i
 		Key:      aws.String(lom.ObjName),
 		Metadata: metadata,
 	}
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		input.ContentType = aws.String(v)
+	}
 	out, err := svc.CreateMultipartUpload(ctx, &input, awsCallOpts(ctx)...)
 	if err == nil {
 		id = *out.UploadId

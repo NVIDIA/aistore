@@ -31,6 +31,7 @@ func (m *AISbp) StartMpt(ctx context.Context, lom *core.LOM, _ *http.Request) (i
 		BaseParams: remAis.bpL,
 		Bck:        remoteBck,
 		ObjName:    lom.ObjName,
+		CustomMD:   lom.GetCustomMD(),
 	})
 	if err != nil {
 		return "", http.StatusInternalServerError, err

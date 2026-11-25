@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -36,7 +37,7 @@ const (
 type (
 	up struct {
 		u        *core.Ufest
-		metadata map[string]string
+		metadata map[string]string // start-mpt metadata (nil when resumed)
 	}
 	ups struct {
 		t *target
@@ -80,13 +81,15 @@ type (
 	}
 )
 
-func (ups *ups) init(id string, lom *core.LOM, metadata map[string]string) error {
+func (ups *ups) init(id string, lom *core.LOM) error {
 	manifest, err := core.NewUfest(id, lom, false /*must-exist*/)
 	if err != nil {
 		return err
 	}
 	// Initialize streaming checksum for bucket-configured type
 	manifest.InitStreamingChecksum(lom.CksumType())
+	// snapshot the initiating LOM, including encoded remote metadata (see _start)
+	metadata := maps.Clone(lom.GetCustomMD())
 	ups.Lock()
 	if ups.m == nil {
 		ups.m = make(map[string]up, iniCapUploads)
@@ -108,11 +111,11 @@ func (ups *ups) _add(id string, manifest *core.Ufest, metadata map[string]string
 }
 
 // - check and make sure that upload is bound to the requested bucket/object
+// - return start-mpt metadata (snapshot taken at start)
 // - if not in memory may try to load from persistence given feat.ResumeInterruptedMPU
 // - and, if successful, will return metadata = nil
 // TODO:
-// - resumed uploads lose initiation-time metadata (remote and local buckets)
-// - consider deriving it from lom.GetCustomMD() vs the risk of getting out of sync with remote
+// - resumed uploads lose start-mpt metadata (not persisted with the partial manifest)
 // - consider adding stats counter mpu.resume_partial_count
 func (ups *ups) get(id string, lom *core.LOM) (manifest *core.Ufest, metadata map[string]string) {
 	ups.RLock()
@@ -151,7 +154,7 @@ func (ups *ups) loadPartial(id string, lom *core.LOM, add bool) (manifest *core.
 	if add {
 		ups.Lock()
 		if _, ok := ups.m[id]; !ok {
-			ups._add(id, manifest, nil /*initiation metadata*/)
+			ups._add(id, manifest, nil /*start-mpt metadata not persisted*/)
 		}
 		ups.Unlock()
 	}
@@ -178,18 +181,22 @@ func (ups *ups) del(id string) {
 // backend operations - encapsulate IsRemoteS3/IsRemoteOCI pattern
 //
 
-func (*ups) encodeRemoteMetadata(lom *core.LOM, metadata map[string]string) (md map[string]string) {
+func (*ups) setRemoteMetadata(lom *core.LOM, metadata map[string]string) {
+	var md map[string]string
 	bck := lom.Bck()
 	switch {
 	case bck.IsRemoteS3():
 		md = cmn.BackendHelpers.Amazon.EncodeMetadata(metadata)
 	case bck.IsRemoteOCI():
-		md = cmn.BackendHelpers.OCI.EncodeMetadata(metadata)
+		md = cmn.BackendHelpers.Amazon.EncodeMetadata(metadata)
+	case bck.IsRemoteGCP():
+		md = cmn.BackendHelpers.Google.EncodeMetadata(metadata)
 	default:
-		// For other remotes (e.g., remais), return metadata as-is
-		md = metadata
+		return
 	}
-	return
+	for k, v := range md {
+		lom.SetCustomKey(k, v)
+	}
 }
 
 //
@@ -267,38 +274,50 @@ slow: // slow path (same +sort)
 //
 
 func (ups *ups) start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadID string, err error) {
-	uploadID, metadata, err := ups._start(r, lom, skipBackend)
+	uploadID, err = ups._start(r, lom, skipBackend)
 	if err != nil {
 		return
 	}
-	return uploadID, ups.init(uploadID, lom, metadata)
+	return uploadID, ups.init(uploadID, lom)
 }
 
-func (ups *ups) _start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadID string, metadata map[string]string, err error) {
+func (ups *ups) _start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadID string, err error) {
 	bck := lom.Bck()
 	if bck.IsRemote() && !skipBackend {
-		switch {
-		case r != nil && bck.IsRemoteS3():
-			metadata = cmn.BackendHelpers.Amazon.DecodeMetadata(r.Header)
-		case r != nil && bck.IsRemoteOCI():
-			metadata = cmn.BackendHelpers.OCI.DecodeMetadata(r.Header)
-		default:
-			metadata = lom.GetCustomMD()
+		var metadata map[string]string
+		if r != nil { // user metadata comes from client requests only (not copy, promote, etc.)
+			switch {
+			case bck.IsRemoteS3():
+				metadata = cmn.BackendHelpers.Amazon.DecodeMetadata(r.Header)
+			case bck.IsRemoteOCI():
+				metadata = cmn.BackendHelpers.OCI.DecodeMetadata(r.Header)
+				for k, v := range cmn.BackendHelpers.Amazon.DecodeMetadata(r.Header) {
+					if metadata == nil {
+						metadata = make(map[string]string)
+					}
+					metadata[k] = v
+				}
+			case bck.IsRemoteGCP():
+				metadata = cmn.BackendHelpers.Google.DecodeMetadata(r.Header)
+			}
 		}
-		if err := cmn.CheckCustMD(metadata); err != nil {
-			return "", nil, fmt.Errorf("%s: %w", lom.Cname(), err)
+		ups.setRemoteMetadata(lom, metadata)
+		if err := cmn.CheckCustMD(lom.GetCustomMD()); err != nil {
+			return "", fmt.Errorf("%s: %w", lom.Cname(), err)
 		}
 
 		uploadID, _, err = ups.t.Backend(bck).StartMpt(mptRequestContext(r), lom, r)
+		if err == nil {
+			// forward explicit GCP default (see above), then normalize local metadata
+			if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+				lom.ObjAttrs().SetContentType(v)
+			}
+		}
 	} else {
 		uploadID = cos.GenUUID()
-		if r != nil {
-			// S3 completion does not repeat user metadata sent at initiation.
-			metadata = lom.GetCustomMD()
-		}
 	}
 
-	return uploadID, metadata, err
+	return uploadID, err
 }
 
 func (ups *ups) putPart(args *partArgs) (etag string, ecode int, err error) {
@@ -507,6 +526,10 @@ func (ups *ups) complete(args *completeArgs) (string, int, error) {
 		return "", http.StatusInternalServerError, err
 	}
 
+	for k, v := range metadata {
+		lom.SetCustomKey(k, v)
+	}
+
 	// 3. complete remote
 	remote := lom.Bck().IsRemote()
 	if remote && !args.skipBackend { // skipBackend implies no need to write to backend
@@ -529,15 +552,6 @@ func (ups *ups) complete(args *completeArgs) (string, int, error) {
 		args.backendCompleted = true
 	}
 
-	if metadata != nil {
-		md := metadata
-		if remote {
-			md = ups.encodeRemoteMetadata(lom, metadata)
-		}
-		for k, v := range md {
-			lom.SetCustomKey(k, v)
-		}
-	}
 	if etag != "" {
 		lom.SetCustomKey(cmn.ETag, cmn.UnquoteCEV(etag))
 	}

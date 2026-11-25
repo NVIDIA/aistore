@@ -71,8 +71,10 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 	whdr.Set(cmn.HdrObjPresent, strconv.FormatBool(exists))
 
 	// cold-HEAD: check remote backend if object not found locally or if latest version requested
-	var attrs *cmn.ObjAttrs
-	latest := dpq.latestVer
+	var (
+		oah    *cmn.ObjAttrs
+		latest = dpq.latestVer
+	)
 	if !exists || latest {
 		oa, ecode, err := t.HeadCold(context.Background(), lom, r)
 		if err != nil {
@@ -97,18 +99,18 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 			if lom.Bck().IsCloud() {
 				_syncHEAD(lom, oa)
 			}
-			attrs = lom.ObjAttrs()
+			oah = lom.ObjAttrs()
 		} else {
 			oa.Atime = 0
-			attrs = oa
+			oah = oa
 		}
 	} else {
-		attrs = lom.ObjAttrs()
+		oah = lom.ObjAttrs()
 	}
 
-	// Build and serialize to response headers (V2: selective properties)
+	// build and serialize to response headers (V2: selective properties)
 	requestedProps := dpq.get(apc.QparamProps)
-	if err := _objHeadV2(lom, exists, attrs, requestedProps, whdr); err != nil {
+	if err := _objHeadV2(lom, exists, oah, requestedProps, whdr); err != nil {
 		return http.StatusBadRequest, err
 	}
 

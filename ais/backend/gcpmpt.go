@@ -54,7 +54,7 @@ type (
 	}
 )
 
-func (gsbp *gsbp) StartMpt(ctx context.Context, lom *core.LOM, _ *http.Request) (string, int, error) {
+func (gsbp *gsbp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Request) (string, int, error) {
 	ctx = mptContext(ctx)
 	var (
 		cloudBck = lom.Bck().RemoteBck()
@@ -74,6 +74,14 @@ func (gsbp *gsbp) StartMpt(ctx context.Context, lom *core.LOM, _ *http.Request) 
 		}
 		reqArgs.Query = url.Values{
 			apc.QparamMptUploads: []string{""},
+		}
+	}
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		reqArgs.Header.Set(cos.HdrContentType, v)
+	}
+	if oreq != nil {
+		for k, v := range cmn.BackendHelpers.Google.DecodeMetadata(oreq.Header) {
+			reqArgs.Header.Set("X-Goog-Meta-"+k, v)
 		}
 	}
 

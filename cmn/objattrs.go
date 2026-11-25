@@ -556,14 +556,21 @@ func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
 		oa.Ver = &v
 	}
 
-	// custom metadata: total size limited, reserved symbols prohibited
-	// (see CheckCustKV and the wire format in ToHeader)
+	if err := oa.CustomMDFromHeader(hdr); err != nil {
+		return nil, err
+	}
+	return cksum, nil
+}
+
+// parse and validate custom metadata: total size limited, reserved symbols prohibited, reserved keys dropped
+// (see CheckCustKV and the wire format in ToHeader)
+func (oa *ObjAttrs) CustomMDFromHeader(hdr http.Header) error {
 	if custom, ok := hdr[apc.HdrObjCustomMD]; ok {
 		kvs := make(cos.StrKVs, len(custom)) // (duplicate keys: last wins)
 		for _, kv := range custom {
 			k, v, found := strings.Cut(kv, "=")
 			if !found {
-				return nil, fmt.Errorf("%s: invalid format %q (expecting key=value)", tagCustom, kv)
+				return fmt.Errorf("%s: invalid format %q (expecting key=value)", tagCustom, kv)
 			}
 			if isReservedCust(k) {
 				continue // drop (older nodes may still send it)
@@ -571,11 +578,11 @@ func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
 			kvs[k] = v
 		}
 		if err := oa.AddCustomMD(kvs); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
-	return cksum, nil
+	return nil
 }
 
 // FromHeaders deserializes ObjectPropsV2 from HTTP response headers.

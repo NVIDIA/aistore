@@ -49,7 +49,7 @@ import (
 // The backend parameter is guaranteed to be *ocibp by the call path
 // routing logic (see ais/tgts3mpt)
 
-func (bp *ocibp) StartMpt(ctx context.Context, lom *core.LOM, _ *http.Request) (string, int, error) {
+func (bp *ocibp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Request) (string, int, error) {
 	ctx = mptContext(ctx)
 	var (
 		client                       *ocios.ObjectStorageClient
@@ -67,6 +67,12 @@ func (bp *ocibp) StartMpt(ctx context.Context, lom *core.LOM, _ *http.Request) (
 		uploadID                      string
 		ecode                         int
 	)
+	// the initiating LOM carries the object type; native control requests carry JSON
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		createMultipartUploadRequest.CreateMultipartUploadDetails.ContentType = &v
+	}
+	md := ociDecodeUserMetadata(ociPutHeaders(lom, oreq))
+	createMultipartUploadRequest.CreateMultipartUploadDetails.Metadata = ociMptMetadata(md)
 	client, _, err = bp.ociClient(cloudBck)
 	if err != nil {
 		ecode, err = ociClientToAISError("CreateMultipartUpload", cloudBck.Name, lom.ObjName, err)

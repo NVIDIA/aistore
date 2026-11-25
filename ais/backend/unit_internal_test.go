@@ -327,3 +327,35 @@ func TestRdlParentCancel(t *testing.T) {
 type errReader struct{ err error }
 
 func (r *errReader) Read([]byte) (int, error) { return 0, r.err }
+
+//
+// multipart metadata --------------------------------------------------------
+//
+
+func TestAISStartMptMetadata(t *testing.T) {
+	const contentType = "application/x-multipart-test"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(cos.HdrContentType) != cos.ContentJSON {
+			t.Errorf("control Content-Type: %q", r.Header.Get(cos.HdrContentType))
+		}
+		var attrs cmn.ObjAttrs
+		if err := attrs.CustomMDFromHeader(r.Header); err != nil {
+			t.Error(err)
+		}
+		if attrs.CustomMD[cos.HdrContentType] != contentType || attrs.CustomMD["suite"] != "multipart" {
+			t.Errorf("start-mpt metadata: %v", attrs.CustomMD)
+		}
+		_, _ = io.WriteString(w, "upload-1")
+	}))
+	t.Cleanup(server.Close)
+	lom := &core.LOM{ObjName: "object"}
+	lom.Bck().Name, lom.Bck().Provider, lom.Bck().Ns.UUID = "bucket", apc.AIS, "remote-uuid"
+	lom.SetCustomMD(cos.StrKVs{cos.HdrContentType: contentType, "suite": "multipart"})
+	bp := &AISbp{remote: map[string]*remAis{
+		"remote-uuid": {uuid: "remote-uuid", bpL: api.BaseParams{URL: server.URL, Client: server.Client()}},
+	}}
+	id, _, err := bp.StartMpt(t.Context(), lom, nil)
+	if err != nil || id != "upload-1" {
+		t.Fatalf("start: id=%q, err=%v", id, err)
+	}
+}

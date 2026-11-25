@@ -34,10 +34,17 @@ const (
 type (
 	// MptArgs contains common controls for multipart upload lifecycle operations.
 	MptArgs struct {
-		Context    context.Context // optional; defaults to context.Background()
 		BaseParams BaseParams
 		Bck        cmn.Bck
 		ObjName    string
+
+		// optional; defaults to context.Background()
+		Context context.Context
+
+		// optional object metadata, including Content-Type
+		// - same as PUT
+		// - start-mpt only (complete-mpt and abort-mpt ignore it)
+		CustomMD cos.StrKVs
 	}
 	// CompleteMptArgs contains controls for completing a multipart upload.
 	CompleteMptArgs struct {
@@ -158,6 +165,16 @@ type (
 	}
 )
 
+// request header: JSON control message and, optionally, object custom metadata
+func (args *MptArgs) toHeader() http.Header {
+	hdr := http.Header{cos.HdrContentType: []string{cos.ContentJSON}}
+	if len(args.CustomMD) != 0 {
+		oah := cmn.ObjAttrs{CustomMD: args.CustomMD}
+		cmn.ToHeader(&oah, hdr, nil)
+	}
+	return hdr
+}
+
 // CreateMultipartUpload creates a new multipart upload.
 func CreateMultipartUpload(args *MptArgs) (uploadID string, err error) {
 	if args == nil {
@@ -172,6 +189,7 @@ func CreateMultipartUpload(args *MptArgs) (uploadID string, err error) {
 		reqParams.BaseParams = bp
 		reqParams.Path = apc.URLPathObjects.Join(args.Bck.Name, args.ObjName)
 		reqParams.Body = cos.MustMarshal(apc.ActMsg{Action: apc.ActMptUpload})
+		reqParams.Header = args.toHeader()
 		reqParams.Query = q
 		reqParams.ctx = args.Context
 	}

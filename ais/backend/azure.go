@@ -487,6 +487,9 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 
 	if length == 0 {
 		// custom metadata
+		if resp.ContentType != nil {
+			lom.ObjAttrs().SetContentType(*resp.ContentType)
+		}
 		lom.SetCustomKey(cmn.SourceObjMD, apc.Azure)
 		etag, _ := h.EncodeETag(string(*respProps.ETag))
 		lom.SetCustomKey(cmn.ETag, etag)
@@ -522,6 +525,9 @@ func (azbp *azbp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ 
 	cloudBck := lom.Bck().RemoteBck()
 
 	opts := azblob.UploadStreamOptions{}
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		opts.HTTPHeaders = &blob.HTTPHeaders{BlobContentType: &v}
+	}
 	if size := lom.Lsize(true); size > cos.MiB {
 		opts.Concurrency = int(min((size+cos.MiB-1)/cos.MiB, 8))
 	}

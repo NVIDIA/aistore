@@ -222,22 +222,12 @@ func (t *target) putObjS3(w http.ResponseWriter, r *http.Request, bck *meta.Bck,
 			return
 		}
 	}
-	// Store Content-Type for local and supported remote round-trips.
-	if bck.IsAIS() || bck.IsRemoteS3() || bck.IsRemoteGCP() {
-		// GCP distinguishes an omitted Content-Type (sniff it) from an explicitly
-		// supplied default (preserve it).
-		if v := r.Header.Get(cos.HdrContentType); v != "" && (!cmn.IsDefaultContentType(v) || bck.IsRemoteGCP()) {
-			lom.SetCustomKey(cos.HdrContentType, v)
-		}
+	if err := setS3ObjMetadata(lom, r.Header); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusBadRequest, Code: s3.ErrCodeInvalidArgument})
+		return
 	}
 	started := time.Now()
 	lom.SetAtimeUnix(started.UnixNano())
-	if bck.IsAIS() {
-		if err := setS3UserMetadata(lom, r.Header); err != nil {
-			s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusBadRequest, Code: s3.ErrCodeInvalidArgument})
-			return
-		}
-	}
 
 	poi := allocPOI()
 	{
@@ -257,6 +247,19 @@ func (t *target) putObjS3(w http.ResponseWriter, r *http.Request, bck *meta.Bck,
 		rsphdr := rsphdr{hdr: w.Header(), lom: lom, size: -1, s3: true}
 		rsphdr.set()
 	}
+}
+
+// object metadata shared by PUT and start-mpt
+func setS3ObjMetadata(lom *core.LOM, hdr http.Header) error {
+	bck := lom.Bck()
+	// GCP distinguishes an omitted type (sniff it) from an explicit default.
+	if v := hdr.Get(cos.HdrContentType); v != "" && (!cmn.IsDefaultContentType(v) || bck.IsRemoteGCP()) {
+		lom.SetCustomKey(cos.HdrContentType, v)
+	}
+	if !bck.IsAIS() {
+		return nil // cloud backends decode their user metadata
+	}
+	return setS3UserMetadata(lom, hdr)
 }
 
 func setS3UserMetadata(lom *core.LOM, hdr http.Header) error {

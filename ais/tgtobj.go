@@ -172,6 +172,11 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
 		return 0, err
 	}
+	if len(oah.CustomMD) != 0 {
+		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok && cmn.IsDefaultContentType(v) && !poi.lom.Bck().IsRemoteGCP() {
+			oah.DelCustomKey(cos.HdrContentType)
+		}
+	}
 
 	if dpq.sys.owt != "" {
 		poi.owt.FromS(dpq.sys.owt)
