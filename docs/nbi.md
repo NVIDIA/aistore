@@ -76,8 +76,8 @@ When a user creates an inventory:
 
 1. The proxy initiates a distributed two-phase operation across all targets.
 2. During the Begin phase, each target validates the request, checks capacity, ensures that no other `create-inventory` job is running for the same bucket, and enforces the current one-inventory-per-bucket limit.
-3. If `--force` is specified, any existing inventory for the bucket is removed first.
-4. During Commit, each target runs a `create-inventory` xaction: it lists the remote bucket, keeps only the object names that belong to it under the current cluster map, and writes them locally as inventory chunks.
+3. During Commit, if `--force` is specified, each target first removes the existing inventory for the bucket.
+4. Then each target runs a `create-inventory` xaction: it lists the remote bucket, keeps only the object names that belong to it under the current cluster map, and writes them locally as inventory chunks.
 
 > In the current implementation, all targets independently list the remote backend. A future optimization may designate a single target to list once and distribute the results.
 
@@ -161,7 +161,7 @@ ais nbi create ais://@remote-cluster/my-bucket --props name,size,cached
 * Inventory creation is **manual**.
 * Inventory names are optional, but if specified they must be unique for the given bucket.
 * When omitted, AIS generates a unique inventory name automatically (for example, `inv-Tp4nR7kWx`).
-* `--force` removes any existing inventory for the bucket first and then proceeds with creation.
+* `--force` removes any existing inventory for the bucket and then proceeds with creation.
 * `--names-per-chunk` is an advanced tuning knob that overrides the default chunk size.
 
 Internally, the control message is:
@@ -350,6 +350,8 @@ type NBIMeta struct {
 
 This metadata is surfaced by `ais show nbi`, especially in verbose mode.
 
+If the metadata is corrupted, AIS removes it and the inventory stays listable. `ais show nbi` does not count the objects and chunks of a target that has no metadata.
+
 ## Small buckets and empty local inventories
 
 When an inventory contains relatively few object names compared with the number of targets, some targets may end up with no local inventory entries.
@@ -415,6 +417,10 @@ That is why several options that make sense for a live list request do **not** m
 | `LsInArchOnly`                 | NBI lists stored object entries, not archive contents.                                                                |
 | `lsWantOnlyRemoteProps`        | NBI is not a pass-through remote-property listing path.                                                               |
 | `--diff` (`LsDiff`)            | NBI does not perform remote-versus-cluster diff during listing.                                                       |
+
+`ais nbi rm` fails with a conflict (409) while a `create-inventory` job runs for the same bucket. Targets that finished the job can remove their part of the inventory before the others return 409. Wait for the job to finish, then run `ais nbi rm` again.
+
+If an inventory is removed or replaced while a listing reads it (e.g. `ais nbi create --force` or `ais nbi rm`), the next page that needs a new chunk fails with an error. If the inventory is replaced, wait for the `create-inventory` job to finish, then start the listing again.
 
 In short, NBI is optimized for fast, repeated listing of a previously captured bucket snapshot.
 

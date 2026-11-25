@@ -1248,21 +1248,12 @@ func (t *target) createNBI(c *txnSrv) (string, error) {
 			nlog.Errorln("failed to collect bucket inventories:", errN)
 			return "", errN
 		}
-		if len(nbis) > 0 {
-			invNames := nbis.Names()
-			if !cimsg.Force {
-				const (
-					hint = "(only one inventory per bucket is supported, use CLI '--force' or 'CreateNBIMsg.Force' to override)"
-				)
-				nlp.Unlock()
-				return "", fmt.Errorf("inventory for bucket %s already exists: %v\n%s", c.bck.Cname(""), invNames, hint)
-			}
-			if err := fs.DestroyNBI(apc.ActCreateNBI, c.bck.Bucket(), "" /*invName*/); err != nil {
-				nlp.Unlock()
-				nlog.Errorln(err)
-				return "", err
-			}
-			nlog.Infoln("removed existing inventories:", invNames, "for", c.bck.Bucket())
+		if len(nbis) > 0 && !cimsg.Force {
+			const (
+				hint = "(only one inventory per bucket is supported, use CLI '--force' or 'CreateNBIMsg.Force' to override)"
+			)
+			nlp.Unlock()
+			return "", fmt.Errorf("inventory for bucket %s already exists: %v\n%s", c.bck.Cname(""), nbis.Names(), hint)
 		}
 
 		// xaction early (DM)
@@ -1298,6 +1289,15 @@ func (t *target) createNBI(c *txnSrv) (string, error) {
 
 		if cmn.Rom.V(4, cos.ModAIS) {
 			nlog.Infof("%s: create-inventory %s name=%q prefix=%q props=%q", t, c.bck.Cname(""), txnInv.msg.Name, txnInv.msg.Prefix, txnInv.msg.Props)
+		}
+
+		// remove existing inventories
+		// TODO: a partial commit failure mixes the old and new inventory
+		if txnInv.msg.Force {
+			if err := rmNBI(c.msg.Action, c.bck, "" /*all*/); err != nil {
+				txnInv.xinv.Abort(err)
+				return "", cmn.NewErrFailedTo(t, "commit", txnInv, err) // (txnHandler cleanup)
+			}
 		}
 
 		t.txns.term(c.uuid, apc.Commit2PC)

@@ -286,6 +286,7 @@ func (r *XactNBI) fini(smap *meta.Smap, ntotal int64) error {
 	lom.Lock(true)
 	defer lom.Unlock(true)
 
+	lom.Uncache()
 	errLoad := lom.Load(false, true)
 	if errLoad == nil {
 		// unlikely (and currently impossible given single-inventory-per-bucket)

@@ -24,7 +24,7 @@ const (
 
 	xattrNodeID = xattrPrefix + "daemon_id"
 	XattrLOM    = xattrPrefix + "lom"
-	xattrNBI    = xattrPrefix + "nbi"
+	XattrNBI    = xattrPrefix + "nbi"
 
 	maxszName = xattrPrefix + "probe" // (internal probe)
 )

@@ -21,6 +21,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/memsys"
 
 	"github.com/tinylib/msgp/msgp"
@@ -46,11 +47,20 @@ const (
 // - feat: support listing jobs that currently rely-on/reuse:
 //   - npgCtx.nextPageR() (bucket summary)
 //   - npgCtx.nextPageA() (all list-range jobs: prefetch, evict, transform-copy-objs, etc.)
+// - feat: resume by key when the inventory is replaced
+//   - reload ufest, then seekAfter(token)
+//   - mixes two snapshots and targets swap at different times
 // - returned errors: unify; add details
 
+// NBI locking:
+// - list takes the r-lock per chunk only to check and open it (see openChunk)
+// - create --force and destroy take the w-lock with a bounded wait (see rmNBI)
+// - bucket removal takes no lock and aborts the listings first (see _postBMD)
 type nbiCtx struct {
 	lom       *core.LOM      // .sys_inventory/BUCKET-UNAME/INV-NAME
 	ufest     *core.Ufest    // completed and loaded
+	name      string         // inventory name
+	started   int64          // see nbiStarted
 	cksum     *cos.CksumHash // chunk header checksum (protection)
 	slab      *memsys.Slab   // see (reusable buffer)
 	bck       *meta.Bck      // source bucket
@@ -76,9 +86,12 @@ func (nbi *nbiCtx) init(invName string) error {
 		return err
 	}
 
-	lom.Lock(false) // r-lock for the listing duration
+	nbi.name = invName
 
-	if err := nbi._load(lom); err != nil {
+	lom.Lock(false)
+	err := nbi._load(lom)
+	lom.Unlock(false)
+	if err != nil {
 		nbi.cleanup()
 		return err
 	}
@@ -136,6 +149,11 @@ func (nbi *nbiCtx) _load(lom *core.LOM) error {
 	if err := lom.Load(true, true); err != nil {
 		return err
 	}
+	started, err := nbiStarted(lom.FQN)
+	if err != nil {
+		return nbi.emit(err)
+	}
+	nbi.started = started
 
 	// special: when bucket is "smaller" than cluster
 	if lom.Lsize() == 0 {
@@ -166,9 +184,6 @@ func (nbi *nbiCtx) emit(err error) error {
 }
 
 func (nbi *nbiCtx) cleanup() {
-	if nbi.lom != nil {
-		nbi.lom.Unlock(false)
-	}
 	if nbi.buf != nil && nbi.slab != nil {
 		nbi.slab.Free(nbi.buf)
 	}
@@ -233,10 +248,16 @@ func _closeChunk(fh *os.File) {
 }
 
 // read the header and leave the file positioned at the payload (nil file on cache hit)
+// - the open file stays readable after removal (see NBI locking note)
 func (nbi *nbiCtx) openChunk(num int, hdr *nbiChunkHdr) (*os.File, error) {
 	if num == nbi.cache.chunkNum {
 		*hdr = nbi.cache.hdr
 		return nil, nil
+	}
+	nbi.lom.Lock(false)
+	defer nbi.lom.Unlock(false)
+	if err := nbi.checkInv(); err != nil {
+		return nil, err
 	}
 	chunk, err := nbi.ufest.GetChunk(num)
 	if err != nil {
@@ -321,6 +342,28 @@ func (nbi *nbiCtx) readPayload(fh *os.File) error {
 	debug.AssertFunc(func() bool { return nbi.hdr.last == nbi.entries[len(nbi.entries)-1].Name })
 
 	return nil
+}
+
+// check if the inventory is still the same as init() loaded
+func (nbi *nbiCtx) checkInv() error {
+	started, err := nbiStarted(nbi.lom.FQN)
+	switch {
+	case cos.IsNotExist(err):
+		return nbi.emit(cos.NewErrNotFoundFmt(core.T, "inventory %q not found (removed while listing)", nbi.name))
+	case err != nil:
+		return nbi.emit(err)
+	case started != nbi.started:
+		return nbi.emit(fmt.Errorf("inventory %q %w", nbi.name, errNBIReplaced))
+	}
+	return nil
+}
+
+func nbiStarted(fqn string) (int64, error) {
+	nbiMeta, err := fs.GetNBI(fqn)
+	if err != nil || nbiMeta == nil {
+		return 0, err
+	}
+	return nbiMeta.Started, nil
 }
 
 func (nbi *nbiCtx) skip() { nbi.nidx = len(nbi.entries) } // in re: prefix

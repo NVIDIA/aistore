@@ -929,7 +929,11 @@ func (t *target) _postBMD(newBMD *bucketMD, tag string, rmbcks []*meta.Bck) {
 	// evict LOM cache
 	if len(rmbcks) > 0 {
 		wg := &sync.WaitGroup{}
-		core.LcacheClearBcks(wg, rmbcks...)
+		bcks := rmbcks
+		if slices.ContainsFunc(rmbcks, (*meta.Bck).IsRemote) {
+			bcks = append(slices.Clip(rmbcks), meta.SysBckNBI()) // inventories (see _gcNBI)
+		}
+		core.LcacheClearBcks(wg, bcks...)
 
 		errV := fmt.Errorf("[post-bmd] %s %s: remove bucket%s", tag, newBMD, cos.Plural(len(rmbcks)))
 		xreg.AbortAllBuckets(errV, rmbcks...)

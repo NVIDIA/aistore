@@ -187,9 +187,14 @@ func TestNBICachedChunkRewind(t *testing.T) {
 	for i, entries := range chunks {
 		tassert.CheckFatal(t, w.writeChunk(i+1, entries))
 	}
+	fh, err := cos.CreateFile(lom.FQN)
+	tassert.CheckFatal(t, err)
+	cos.Close(fh)
+	const started = 1
+	tassert.CheckFatal(t, fs.SetNBI(lom.FQN, &apc.NBIMeta{Started: started}, make([]byte, 256)))
 	newCtx := func() *nbiCtx {
 		t.Helper()
-		nbi := &nbiCtx{bck: bck, ufest: ufest, buf: make([]byte, cmn.MsgpLsoBufSize), cksum: cos.NewCksumHash(cos.ChecksumCRC32C), nat: 1}
+		nbi := &nbiCtx{lom: lom, started: started, bck: bck, ufest: ufest, buf: make([]byte, cmn.MsgpLsoBufSize), cksum: cos.NewCksumHash(cos.ChecksumCRC32C), nat: 1}
 		tassert.CheckFatal(t, nbi.readChunk(1, ""))
 		return nbi
 	}
@@ -297,6 +302,12 @@ func TestNBICachedChunkRewind(t *testing.T) {
 	tassert.CheckFatal(t, os.WriteFile(mid.Path(), midData, cos.PermRWR))
 	tassert.CheckFatal(t, nbi.seekAfter("f-"))
 	checkNames(nbi.entries[nbi.nidx:], chunks[1])
+
+	// rewind by header across a replaced inventory
+	tassert.CheckFatal(t, nbi.readChunk(3, ""))
+	tassert.CheckFatal(t, fs.SetNBI(lom.FQN, &apc.NBIMeta{Started: started + 1}, make([]byte, 256)))
+	err = nbi.seekAfter("b")
+	tassert.Fatalf(t, errors.Is(err, errNBIReplaced), "expected %v, got %v", errNBIReplaced, err)
 }
 
 // TCB peer completion: push (T2T 'done') and pull (status reply)

@@ -14,6 +14,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 )
 
@@ -216,7 +217,7 @@ func (x *nbiXattr) Unpack(unpacker *cos.ByteUnpack) (err error) {
 }
 
 func getNBI(fqn string) (x *nbiXattr, ok bool, err error) {
-	b, err := GetXattr(fqn, xattrNBI)
+	b, err := GetXattr(fqn, XattrNBI)
 	if err != nil {
 		if cos.IsErrXattrNotFound(err) {
 			return nil, false, nil
@@ -227,12 +228,22 @@ func getNBI(fqn string) (x *nbiXattr, ok bool, err error) {
 	x = &nbiXattr{}
 	u := cos.NewUnpacker(b)
 	if err = x.Unpack(u); err != nil {
-		return nil, false, err
+		nlog.Warningln("removing corrupted NBI metadata", fqn, "[", err, "]")
+		return nil, false, removeXattr(fqn, XattrNBI)
 	}
 	if x.version != nbiMetaVersion {
 		return nil, false, fmt.Errorf("unsupported NBI metadata version %d", x.version)
 	}
 	return x, true, nil
+}
+
+// read NBI metadata (removes it when corrupted)
+func GetNBI(fqn string) (*apc.NBIMeta, error) {
+	x, ok, err := getNBI(fqn)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &x.NBIMeta, nil
 }
 
 func SetNBI(fqn string, meta *apc.NBIMeta, buf []byte) error {
@@ -243,5 +254,5 @@ func SetNBI(fqn string, meta *apc.NBIMeta, buf []byte) error {
 	packer := cos.NewPacker(buf, x.PackedSize())
 	x.Pack(packer)
 
-	return SetXattr(fqn, xattrNBI, packer.Bytes())
+	return SetXattr(fqn, XattrNBI, packer.Bytes())
 }

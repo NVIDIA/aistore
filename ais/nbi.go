@@ -7,14 +7,18 @@ package ais
 import (
 	"maps"
 	"net/http"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/xact/xreg"
 
 	jsoniter "github.com/json-iterator/go"
 )
@@ -96,13 +100,19 @@ func (p *proxy) bgetNBI(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryB
 			existing.Ntotal += info.Ntotal
 			existing.Chunks += info.Chunks
 
+			switch {
+			case info.Started == 0: // no metadata on this target
+			case existing.Started == 0:
+				existing.Prefix, existing.SmapVer, existing.Nat = info.Prefix, info.SmapVer, info.Nat
+			default:
+				debug.Assertf(existing.Prefix == info.Prefix, "nbi %q prefix mismatch: %q != %q", info.Name, existing.Prefix, info.Prefix)
+			}
 			if info.Started != 0 && (existing.Started == 0 || info.Started < existing.Started) {
 				existing.Started = info.Started
 			}
 			if info.Finished > existing.Finished {
 				existing.Finished = info.Finished
 			}
-			debug.Assertf(existing.Prefix == info.Prefix, "nbi %q prefix mismatch: %q != %q", info.Name, existing.Prefix, info.Prefix)
 		}
 	}
 	freeBcastRes(results)
@@ -124,6 +134,7 @@ func (p *proxy) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bck
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: r.Method, Path: r.URL.Path, Body: am.body}
 	args.req.Query = bck.AddToQuery(nil)
+	args.timeout = 2*cmn.Rom.MaxKeepalive() + cmn.Rom.CplaneOperation()
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
 	for _, res := range results {
@@ -220,11 +231,52 @@ func (t *target) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bc
 		t.writeErr(w, r, cmn.NewErrBusy("bucket", bck.Cname("")))
 		return
 	}
-	err := fs.DestroyNBI(msg.Action, bck.Bucket(), msg.Name /*invName*/)
+	flt := xreg.Flt{Kind: apc.ActCreateNBI, Bck: bck}
+	if entry := xreg.GetRunning(&flt); entry != nil {
+		nlp.Unlock()
+		t.writeErr(w, r, cmn.NewErrLimitedCoexistence(t.String(), entry.Get().String(), msg.Action, bck.Cname("")))
+		return
+	}
+	err := rmNBI(msg.Action, bck, msg.Name /*invName*/)
 	nlp.Unlock()
 	if err != nil {
 		t.writeErr(w, r, err)
 		return
 	}
 	nlog.Infoln(msg.Action, "for bucket", bck.Cname(""), "[", msg.Name, "]")
+}
+
+// remove all bucket inventories or the named one (one MaxKeepalive deadline for all w-locks)
+func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
+	nbis, err := fs.CollectNBI(bck.Bucket())
+	if err != nil {
+		return err
+	}
+	deadline := mono.NanoTime() + int64(cmn.Rom.MaxKeepalive())
+	for _, info := range nbis {
+		if invName != "" && info.Name != invName {
+			continue
+		}
+		lom := &core.LOM{ObjName: bck.SysObjName(info.Name)}
+		if err := lom.InitBck(meta.SysBckNBI()); err != nil {
+			return err
+		}
+		if !lom.TryLockTimeout(true, time.Duration(deadline-mono.NanoTime())) {
+			return cmn.NewErrBusy("inventory", lom.Cname(), "in use by list-objects")
+		}
+		err := lom.Load(false /*cache it*/, true /*locked*/)
+		if err == nil {
+			err = lom.RemoveObj()
+		} else {
+			lom.UncacheDel()
+		}
+		lom.Unlock(true)
+		switch {
+		case err == nil:
+			nlog.Infoln(action, "removed inventory", info.Name, "for bucket", bck.Cname(""))
+		case !cos.IsNotExist(err):
+			nlog.Warningln(action, "inventory", info.Name, "for bucket", bck.Cname(""), "[", err, "]")
+		}
+	}
+	return fs.DestroyNBI(action, bck.Bucket(), invName)
 }

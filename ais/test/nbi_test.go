@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -90,6 +91,22 @@ func TestCreateNbiAbort(t *testing.T) {
 		assertLsoCtxStable(t, &b.calls, nat, 200*time.Millisecond)
 		waitLsoCtxCount(t, &b.canceled, nat)
 		waitLsoCtxAborted(t, bp, xid, apc.ActCreateNBI, nat)
+	})
+
+	t.Run("rm-inflight", func(t *testing.T) {
+		b := remote.addBck(t, bp, "block-rm", lsoCtxBlock)
+		invName := "inv-busy-" + cos.GenTie()
+		xid, err := api.CreateNBI(bp, b.bck, &apc.CreateNBIMsg{Name: invName})
+		tassert.CheckFatal(t, err)
+		waitLsoCtxCount(t, &b.calls, nat)
+
+		herr := cmn.AsErrHTTP(api.DestroyNBI(bp, b.bck, invName))
+		tassert.Fatalf(t, herr != nil && herr.Status == http.StatusConflict,
+			"rm of inventory %q while creating it: expecting 409, got: %v", invName, herr)
+
+		tassert.CheckFatal(t, api.AbortXaction(bp, &xact.ArgsMsg{ID: xid}))
+		waitLsoCtxAborted(t, bp, xid, apc.ActCreateNBI, nat)
+		tassert.CheckFatal(t, api.DestroyNBI(bp, b.bck, invName))
 	})
 
 	t.Run("cleanup", func(t *testing.T) {
@@ -1347,6 +1364,223 @@ func _checkNames(t *testing.T, exp, got []string, after, via string) {
 	for i := range got {
 		tassert.Fatalf(t, got[i] == exp[i], "start-after %q %s [%d]: expected %q, got %q", after, via, i, exp[i], got[i])
 	}
+}
+
+// create-inventory --force (remove and replace an existing inventory)
+func TestInventoryReplace(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck})
+
+	var (
+		smap = tools.GetClusterMap(t, tools.GetPrimaryURL())
+		m    = &ioContext{
+			t:      t,
+			num:    12*smap.CountActiveTs() + 1,
+			bck:    cliBck,
+			prefix: "nbi-replace-" + cos.GenTie() + "/",
+		}
+		r = &_nbiReplace{m: m, bp: tools.BaseAPIParams()}
+	)
+	_nbiIniCln(t, m.bck)
+	m.init(true /*cleanup*/)
+	m.remotePuts(true /*evict*/)
+
+	idle := tools.GetClusterConfig(t).Lso.IdleTime
+	tools.SetClusterConfig(t, cos.StrKVs{"lso.idle_time": "1m"})
+	t.Cleanup(func() {
+		tools.SetClusterConfig(t, cos.StrKVs{"lso.idle_time": idle.String()})
+	})
+
+	t.Run("list-across-force", func(t *testing.T) {
+		oldInv, newInv := "inv-old-"+cos.GenTie(), "inv-new-"+cos.GenTie()
+		r.create(t, oldInv)
+		err := r.listAcross(t, oldInv, func() { r.create(t, newInv) })
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err) && strings.Contains(err.Error(), "removed while listing"),
+			"expecting 'removed while listing', got: %v", err)
+	})
+
+	t.Run("list-across-same-name", func(t *testing.T) {
+		invName := "inv-same-" + cos.GenTie()
+		r.create(t, invName)
+		err := r.listAcross(t, invName, func() { r.create(t, invName) })
+		tassert.Fatalf(t, cmn.IsStatusGone(err), "expecting 'gone' (replaced while listing), got: %v", err)
+
+		r.listAll(t, invName)
+	})
+
+	t.Run("force-corrupted", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+		for _, xattr := range []string{fs.XattrLOM, fs.XattrNBI} {
+			invName := "inv-corrupt-" + cos.GenTie()
+			r.create(t, invName)
+			r.listAll(t, invName)
+			r.corrupt(t, invName, xattr, true /*all targets*/)
+			if xattr == fs.XattrLOM {
+				tassert.CheckFatal(t, api.ClearLcache(r.bp, "" /*all targets*/))
+				_, err := r.list(r.lsmsg(), invName)
+				tassert.Fatalf(t, err != nil && !cmn.IsStatusNotFound(err),
+					"listing of inventory %q: expecting error other than 'not found', got: %v", invName, err)
+			} else {
+				r.listAll(t, invName)
+			}
+
+			r.create(t, invName)
+			r.listAll(t, invName)
+		}
+	})
+
+	t.Run("rm-corrupted", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+		for _, xattr := range []string{fs.XattrLOM, fs.XattrNBI} {
+			invName := "inv-rm-" + cos.GenTie()
+			r.create(t, invName)
+			tassert.Fatalf(t, len(r.chunks(t, invName)) > 0, "inventory %q: expecting chunks", invName)
+			r.corrupt(t, invName, xattr, true /*all targets*/)
+			tassert.CheckFatal(t, api.ClearLcache(r.bp, "" /*all targets*/))
+
+			tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+			chunks := r.chunks(t, invName)
+			tassert.Fatalf(t, len(chunks) == 0, "%s: inventory %q: %d chunks left after rm: %v", xattr, invName, len(chunks), chunks)
+		}
+	})
+
+	t.Run("show-partly-corrupted", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
+		invName := "inv-partly-" + cos.GenTie()
+		r.create(t, invName)
+		r.corrupt(t, invName, fs.XattrNBI, false /*all targets*/)
+
+		infos, err := api.GetNBI(r.bp, r.m.bck, invName)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(infos) == 1, "inventory %q: expecting one entry, got %s", invName, cos.MustMarshal(infos))
+		for _, info := range infos {
+			tassert.Fatalf(t, info.Prefix == r.m.prefix, "inventory %q: expecting prefix %q, got %q", invName, r.m.prefix, info.Prefix)
+		}
+		r.listAll(t, invName)
+	})
+
+	t.Run("rm-name-prefix", func(t *testing.T) {
+		invName := "inv-prefix-" + cos.GenTie()
+		other := invName + ".12345678"
+		r.create(t, other)
+
+		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		r.listAll(t, other)
+	})
+
+	t.Run("list-missing-then-create", func(t *testing.T) {
+		invName := "inv-missing-" + cos.GenTie()
+		_, err := r.list(r.lsmsg(), invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "missing inventory %q: expecting 'not found', got: %v", invName, err)
+		r.create(t, invName)
+	})
+
+	t.Run("evict-then-create", func(t *testing.T) {
+		invName := "inv-evict-" + cos.GenTie()
+		r.create(t, invName)
+		r.listAll(t, invName)
+		tools.EvictRemoteBucket(t, r.bp.URL, m.bck, false /*keepMD*/)
+
+		r.create(t, invName)
+		r.listAll(t, invName)
+	})
+}
+
+// TestInventoryReplace helpers
+type _nbiReplace struct {
+	m  *ioContext
+	bp api.BaseParams
+}
+
+func (r *_nbiReplace) lsmsg() *apc.LsoMsg {
+	return &apc.LsoMsg{Prefix: r.m.prefix, Props: apc.GetPropsName, PageSize: 4, Flags: apc.LsNBI}
+}
+
+func (r *_nbiReplace) list(msg *apc.LsoMsg, invName string) (*cmn.LsoRes, error) {
+	args := api.ListArgs{Header: http.Header{apc.HdrInvName: []string{invName}}}
+	return api.ListObjectsPage(r.bp, r.m.bck, msg, args)
+}
+
+func (r *_nbiReplace) create(t *testing.T, invName string) {
+	msg := &apc.CreateNBIMsg{
+		Name:          invName,
+		LsoMsg:        apc.LsoMsg{Prefix: r.m.prefix, Props: apc.GetPropsName, PageSize: 1},
+		NamesPerChunk: 4,
+		Force:         true,
+	}
+	xid, err := api.CreateNBI(r.bp, r.m.bck, msg)
+	tassert.CheckFatal(t, err)
+	wargs := xact.ArgsMsg{ID: xid, Kind: apc.ActCreateNBI, Timeout: nbiCreateTimeout}
+	status, err := api.WaitForXactionIC(r.bp, &wargs)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, status.IsFinished() && !status.IsAborted() && status.ErrMsg == "",
+		"create inventory %q did not complete successfully: %s", invName, cos.MustMarshal(status))
+}
+
+func (r *_nbiReplace) listAcross(t *testing.T, invName string, change func()) error {
+	msg := r.lsmsg()
+	lst, err := r.list(msg, invName)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, lst.ContinuationToken != "", "expecting more than one page")
+	change()
+	for err == nil && lst.ContinuationToken != "" {
+		lst, err = r.list(msg, invName)
+	}
+	tassert.Fatalf(t, err != nil, "listing of inventory %q completed with no error", invName)
+	tlog.Logfln("listing %q: %v", invName, err)
+	return err
+}
+
+func (r *_nbiReplace) listAll(t *testing.T, invName string) {
+	var (
+		msg = r.lsmsg()
+		n   int
+	)
+	for {
+		lst, err := r.list(msg, invName)
+		tassert.CheckFatal(t, err)
+		n += len(lst.Entries)
+		if lst.ContinuationToken == "" {
+			break
+		}
+	}
+	tassert.Fatalf(t, n == r.m.num, "inventory %q: expected %d names, got %d", invName, r.m.num, n)
+}
+
+// (local deployment)
+func (r *_nbiReplace) sysObjName(t *testing.T, invName string) string {
+	initMountpaths(t, r.bp.URL)
+	bck := r.m.bck
+	if bck.IsRemoteAIS() {
+		bck.Ns.UUID = tools.RemoteCluster.UUID
+	}
+	return meta.CloneBck(&bck).SysObjName(invName)
+}
+
+func (r *_nbiReplace) corrupt(t *testing.T, invName, xattr string, all bool) {
+	var (
+		sysBck  = meta.SysBckNBI().Bucket()
+		objName = r.sysObjName(t, invName)
+	)
+	for _, tsi := range tools.GetClusterMap(t, r.bp.URL).Tmap {
+		fqn := fntlTargetFQN(t, r.bp, tsi, *sysBck, objName)
+		tassert.CheckFatal(t, fs.SetXattr(fqn, xattr, []byte("corrupted")))
+		if !all {
+			return
+		}
+	}
+}
+
+func (r *_nbiReplace) chunks(t *testing.T, invName string) (fqns []string) {
+	var (
+		sysBck  = meta.SysBckNBI().Bucket()
+		objName = r.sysObjName(t, invName)
+	)
+	for _, mi := range fs.GetAvail() {
+		matches, err := filepath.Glob(mi.MakePathFQN(sysBck, fs.ChunkCT, objName) + ".*")
+		tassert.CheckFatal(t, err)
+		fqns = append(fqns, matches...)
+	}
+	return fqns
 }
 
 func _lsoNames(entries []*cmn.LsoEnt) []string {

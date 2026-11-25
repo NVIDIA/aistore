@@ -106,8 +106,9 @@ type (
 const assertContProgress = "continuation token must make forward progress"
 
 var (
-	errLsoStopped = errors.New("stopped")
-	ErrGone       = errors.New("gone")
+	errLsoStopped  = errors.New("stopped")
+	errNBIReplaced = errors.New("was replaced while listing (restart the listing)")
+	ErrGone        = errors.New("gone")
 )
 
 // interface guard
@@ -551,7 +552,14 @@ func (r *LsoXact) doPageNBI() *LsoRsp {
 	lst := &cmn.LsoRes{UUID: r.msg.UUID, Entries: entries}
 	err := r.nbi.nextPage(r.msg, lst)
 	if err != nil {
-		return &LsoRsp{Lst: lst, Status: http.StatusInternalServerError, Err: err}
+		status := http.StatusInternalServerError
+		switch {
+		case cos.IsNotExist(err):
+			status = http.StatusNotFound
+		case errors.Is(err, errNBIReplaced):
+			status = http.StatusGone
+		}
+		return &LsoRsp{Lst: lst, Status: status, Err: err}
 	}
 	r.nbi.fillAtime(r.msg, lst.Entries)
 	r.page = lst.Entries

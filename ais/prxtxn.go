@@ -1404,8 +1404,12 @@ func (p *proxy) createNBI(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 
 	// commit
 	xid, _, err := c.commit(bck, c.cmtTout(false))
+	if err != nil {
+		c.bcastAbort(bck, err)
+		return "", err
+	}
 	debug.Assert(xid == c.uuid, xid, " vs ", c.uuid)
-	return xid, err
+	return xid, nil
 }
 
 //

@@ -1144,11 +1144,14 @@ func DestroyBucket(op string, bck *cmn.Bck, bid uint64) error {
 }
 
 // remove all local native-bucket-inventory artifacts for a given source bucket:
-// - invName is optional: when present we filter accordingly, otherwise delete all
+// - invName is optional (when present, its partial manifests stay until the next rm of all inventories)
 // - unlike DestroyBucket, there is no undelete semantics - we remove all matching subtrees
 // - failures are best-effort but reported to FSHC
 func DestroyNBI(op string, bck *cmn.Bck, invName string /*optional*/) error {
-	prefix := string(bck.MakeUname(""))
+	var (
+		bprefix = string(bck.MakeUname(""))
+		prefix  = bprefix
+	)
 	if invName != "" {
 		// (same validation as create-inventory)
 		if err := cos.CheckAlphaPlus(invName, "inventory name"); err != nil {
@@ -1166,7 +1169,12 @@ func DestroyNBI(op string, bck *cmn.Bck, invName string /*optional*/) error {
 		// subset of content types used for NBI
 		for _, contentType := range []string{ObjCT, WorkCT, ChunkCT, ChunkMetaCT} {
 			rmdir := mi.makePathCTPrefix(sysBck, contentType, prefix)
-			if err := os.RemoveAll(rmdir); err != nil {
+			err := os.RemoveAll(rmdir)
+			if err == nil && invName != "" && contentType == ChunkCT {
+				rmdir = mi.makePathCTPrefix(sysBck, contentType, bprefix)
+				err = rmNBIChunks(rmdir, invName)
+			}
+			if err != nil {
 				if cmn.Rom.V(4, cos.ModFS) {
 					nlog.Warningf("%s %q: failed to rm NBI dir %q: %v", op, bck.String(), rmdir, err)
 				}
@@ -1182,6 +1190,30 @@ func DestroyNBI(op string, bck *cmn.Bck, invName string /*optional*/) error {
 	}
 	if count := len(avail); n < count {
 		return fmt.Errorf("%s %q: failed to destroy NBI dirs on %d out of %d mountpaths", op, bck.String(), count-n, count)
+	}
+	return nil
+}
+
+// remove the chunks of invName
+func rmNBIChunks(dir, invName string) error {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, ent := range ents {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasPrefix(name, invName+ssepa) {
+			continue
+		}
+		if ci := CSM.ParseUbase(name, ChunkCT); !ci.Ok || ci.Base != invName {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }
