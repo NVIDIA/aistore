@@ -13,3 +13,10 @@
 //! listing, reading, and writing objects across local and remote storage.
 //! The SDK follows AIStore redirects and automatic pagination as
 //! applications iterate through object listings.
+
+mod client;
+mod consts;
+mod errors;
+
+pub use client::{Client, ClientBuilder};
+pub use errors::ClientBuildError;
