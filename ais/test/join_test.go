@@ -70,8 +70,24 @@ func TestFastRejoin(t *testing.T) {
 	tsi, err := m.smap.GetRandTarget()
 	tassert.CheckFatal(t, err)
 
+	// 1. lose and regain all mountpaths
+	mpaths, err := api.GetMountpaths(bp, tsi)
+	tassert.CheckFatal(t, err)
+	ensureNoDisabledMountpaths(t, tsi, mpaths)
+	disabled := make(cos.StrSet)
+	t.Cleanup(func() { enableMpaths(t, bp, tsi, disabled) })
+	for _, mpath := range mpaths.Available {
+		tassert.CheckFatal(t, api.DisableMountpath(bp, tsi, mpath, true /*dont-resil*/))
+		disabled.Add(mpath)
+	}
+	for _, mpath := range mpaths.Available {
+		tassert.CheckFatal(t, api.EnableMountpath(bp, tsi, mpath))
+		disabled.Delete(mpath)
+	}
+	tools.WaitForRebalAndResil(t, bp)
+
 	for _, scoped := range []bool{false, true} {
-		// 1. the latest rebalance: full or bucket-scoped
+		// 2. the latest rebalance: full or bucket-scoped
 		args := xact.ArgsMsg{Kind: apc.ActRebalance}
 		if scoped {
 			args.Bck = m.bck
@@ -81,7 +97,7 @@ func TestFastRejoin(t *testing.T) {
 		tools.WaitForRebalanceByID(t, bp, xid)
 		tlog.Logfln("scoped=%t: %s completed", scoped, xid)
 
-		// 2. crash and restart
+		// 3. crash and restart
 		smap := tools.GetClusterMap(t, bp.URL)
 		cmd, err := tools.CrashNode(tsi)
 		tassert.CheckFatal(t, err)
@@ -97,7 +113,7 @@ func TestFastRejoin(t *testing.T) {
 		tassert.Fatalf(t, next != nil && !next.SameIncarnation(tsi), "expected new incarnation of %s", tsi.StringEx())
 		tsi = next
 
-		// 3. check rebalance: none vs full
+		// 4. check rebalance: none vs full
 		primary := fastRejoinNsti(t, bp, smap.Primary)
 		gen := xact.RebID2S(primary.RMD.Version)
 		if scoped {
@@ -112,16 +128,27 @@ func TestFastRejoin(t *testing.T) {
 			}
 		}
 
-		// 4. check the restarted target: RMD in sync, no "restarted" state
+		// 5. check the restarted target: RMD in sync, no "restarted" state
 		nsti := fastRejoinNsti(t, bp, tsi)
 		tassert.Fatalf(t, nsti.RMD.Version == primary.RMD.Version, "%s: RMD v%d, primary v%d",
 			tsi.StringEx(), nsti.RMD.Version, primary.RMD.Version)
 		tassert.Fatalf(t, !nsti.Flags.IsSet(cos.NodeRestarted), "%s: unexpected flags %s", tsi.StringEx(), nsti.Flags)
 
-		// 5. all objects in place
+		// 6. all objects in place
 		m.gets(nil, true /*withValidation*/)
 		m.ensureNoGetErrors()
 	}
+}
+
+// enable the mountpaths that the test left disabled
+func enableMpaths(t *testing.T, bp api.BaseParams, tsi *meta.Snode, disabled cos.StrSet) {
+	if len(disabled) == 0 {
+		return
+	}
+	for mpath := range disabled {
+		tassert.CheckError(t, api.EnableMountpath(bp, tsi, mpath))
+	}
+	tools.WaitForRebalAndResil(t, bp)
 }
 
 // node state info, including metadata versions and state flags (see apc.QparamClusterInfo)

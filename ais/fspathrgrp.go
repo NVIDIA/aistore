@@ -12,6 +12,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/fs"
@@ -318,6 +319,10 @@ func (g *fsprungroup) checkEnable(action string, mi *fs.Mountpath) {
 		nlog.Infoln(action, mi.String())
 	} else {
 		nlog.Infoln(action, "the first mountpath", mi.String())
+		fs.PersistMarker(fname.NodeRestartedMarker, false /*quiet*/)
+		if cos.NodeStateFlags(g.t.statsT.Get(cos.NodeAlerts)).IsSet(cos.NodeRestarted) {
+			fs.PersistMarker(fname.NodeRestartedPrev, false /*quiet*/)
+		}
 		if err := g.t.enable(); err != nil {
 			nlog.Errorln(g.t.String(), "(self) failed to rejoin cluster:", err) // (FATAL, unlikely)
 		}
