@@ -30,6 +30,7 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 
 ### Fixed
 
+- Closing a decoded `Batch.get()` result releases its HTTP response before the first read.
 - `BucketEntry.custom_metadata` now preserves non-UTF-8 bytes with `msgspec` 0.23.
 - `ObjectFileReader.close()` releases the buffered portion of a partially read chunk.
 - Fixed `Bucket.list_archive()` and `AISMultiShardStream` to skip objects that
