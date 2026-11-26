@@ -22,10 +22,71 @@ from aistore.sdk.etl.webserver.http_multi_threaded_server import HTTPMultiThread
 from aistore.sdk.etl.webserver.flask_server import FlaskServer
 from aistore.sdk.etl.webserver.fastapi_server import FastAPIServer
 from aistore.sdk.etl.webserver.utils import parse_etl_pipeline
-from aistore.sdk.errors import InvalidPipelineError
+from aistore.sdk.errors import ETLDirectPutTransientError, InvalidPipelineError
 from tests.const import TEST_TIMEOUT
+from tests.integration import CLUSTER_ENDPOINT
+from tests.integration.sdk import DEFAULT_TEST_CLIENT
+from tests.utils import random_string
 
 CLEANUP_DELAY = 0.1  # Minimal delay for cleanup operations
+
+
+class TestPipelineRetryBackoff(unittest.TestCase):
+    def test_streaming_retry_reopens_source_after_backoff(self):
+        """Leave the AIStore source closed while waiting to retry direct PUT."""
+
+        class StreamingFlaskServer(FlaskServer):
+            def transform_stream(self, reader, _path, _etl_args):
+                yield reader.read(1).upper()
+                yield reader.read().upper()
+
+        # The upstream Flask GET uses the native bucket provider.
+        bucket = DEFAULT_TEST_CLIENT.bucket(f"etl-backoff-{random_string(8)}").create()
+        self.addCleanup(bucket.delete)
+        obj = bucket.object("source")
+        content = b"streamed source"
+        obj.get_writer().put_content(content)
+        with patch.dict(
+            os.environ, {"AIS_TARGET_URL": f"{CLUSTER_ENDPOINT}/v1/objects"}
+        ):
+            server = StreamingFlaskServer()
+        server.direct_put_retries = 1
+        self.addCleanup(server.session.close)
+        source_get = server.session.get
+        sources = []
+
+        def get_source(*args, **kwargs):
+            response = source_get(*args, **kwargs)
+            self.addCleanup(response.close)
+            sources.append(response)
+            return response
+
+        def direct_put(url, chunks, *_args):
+            if len(sources) == 1:
+                self.assertEqual(next(chunks), content[:1].upper())
+                self.assertFalse(sources[0].raw.closed)
+                raise ETLDirectPutTransientError(url, requests.ConnectionError())
+            self.assertEqual(b"".join(chunks), content.upper())
+            return 204, b"", len(content)
+
+        def check_backoff(_):
+            self.assertEqual(len(sources), 1)
+            self.assertTrue(sources[0].raw.closed)
+
+        with (
+            patch.object(server.session, "get", side_effect=get_source),
+            patch.object(server, "_direct_put_stream", side_effect=direct_put),
+            patch("aistore.sdk.etl.webserver.flask_server.time") as retry_time,
+        ):
+            retry_time.sleep.side_effect = check_backoff
+            response = server.app.test_client().get(
+                f"/{bucket.name}/{obj.name}",
+                headers={HEADER_NODE_URL: "http://downstream.invalid"},
+            )
+
+        self.assertEqual(response.status_code, 204)
+        retry_time.sleep.assert_called_once()
+        self.assertEqual(len(sources), 2)
 
 
 def wait_for_server_ready(

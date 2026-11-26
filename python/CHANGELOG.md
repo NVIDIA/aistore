@@ -30,6 +30,7 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 
 ### Fixed
 
+- Streaming ETL direct PUT retries wait before reopening the source stream.
 - Parallel reads through `Object.get_reader()` bound memory use for byte-range bookkeeping.
 - Closing a decoded `Batch.get()` result releases its HTTP response before the first read.
 - `BucketEntry.custom_metadata` now preserves non-UTF-8 bytes with `msgspec` 0.23.
