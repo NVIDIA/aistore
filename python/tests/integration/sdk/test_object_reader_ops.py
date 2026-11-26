@@ -3,14 +3,16 @@
 #
 
 import os
+import tracemalloc
 import unittest
+from contextlib import closing
 from io import BytesIO
 
 import pytest
 
 from aistore.sdk import Bucket, Object
 from aistore.sdk.client import Client
-from aistore.sdk.const import DEFAULT_CHUNK_SIZE, MIB
+from aistore.sdk.const import DEFAULT_CHUNK_SIZE, KIB, MIB
 from aistore.sdk.etl.etl_config import ETLConfig
 from aistore.sdk.obj.content_iterator.buffer import ParallelBuffer
 from tests.integration import AWS_BUCKET, CLUSTER_ENDPOINT
@@ -146,6 +148,29 @@ class TestParallelObjectReaderOps(unittest.TestCase):
             obj.get_reader(chunk_size=DEFAULT_CHUNK_SIZE // 8, num_workers=8)
         )
         self.assertEqual(content, expected_content)
+
+    def test_parallel_stream_memory_before_first_chunk(self):
+        """Keep startup memory bounded when an object has many ranges."""
+        obj, expected_content = create_and_put_object(
+            self.client, self.bucket.as_model(), random_string(), 128 * KIB
+        )
+        reader = obj.get_reader(chunk_size=1, num_workers=2)
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            baseline_bytes, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            with closing(iter(reader)) as chunks:
+                self.assertEqual(next(chunks), expected_content[:1])
+                _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+        # Materializing 131,072 start offsets takes several MiB on CPython.
+        self.assertLess(peak_bytes - baseline_bytes, 2 * MIB)
 
     def test_parallel_download_invalid_num_workers(self):
         """Test that invalid num_workers raises ValueError."""
