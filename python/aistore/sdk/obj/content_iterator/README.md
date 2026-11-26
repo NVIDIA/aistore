@@ -37,13 +37,13 @@ create_iter() → resp.iter_content(chunk_size)   → Generator[bytes]
 
 ### Initialization
 
-```python
-def __init__(self, client, chunk_size, num_workers):
-    attrs = client.head(...)        # get object size + server chunk size
-    self._chunk_ranges = ...           # [(start, end), ...] per chunk
-```
+The constructor reads the object size and available chunk information from HEAD.
+It rejects empty objects because the shared-memory buffer requires a positive size.
 
-Rejects `object_size <= 0` immediately (SharedMemory cannot be zero-sized).
+Both read modes represent chunk starts with a compact `range`. Each submission
+calculates its exclusive end and clips the last chunk at the object size.
+The range representation uses constant memory. The payload buffer size depends
+on the read mode below.
 
 ### Workers
 
