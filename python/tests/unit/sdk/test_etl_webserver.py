@@ -1979,7 +1979,7 @@ class TestStreamingDirectPutRetry(unittest.IsolatedAsyncioTestCase):
         mock_sleep.assert_not_called()
 
     async def test_get_reader_reopened_on_each_retry(self):
-        """For GET (non-replayable), _get_stream_reader is called once per attempt."""
+        """Close each GET reader during backoff before opening the next one."""
         call_count = 0
 
         async def mock_put(*_, **__):
@@ -1994,12 +1994,15 @@ class TestStreamingDirectPutRetry(unittest.IsolatedAsyncioTestCase):
         get_reader_calls = []
 
         async def tracking(*_args, **_kwargs):
-            reader = MagicMock()
-            reader.read.return_value = b"data"
+            reader = io.BytesIO(b"data")
             get_reader_calls.append(reader)
             return reader
 
-        with patch("asyncio.sleep", new_callable=AsyncMock):
+        async def check_backoff(_):
+            self.assertEqual(len(get_reader_calls), call_count)
+            self.assertTrue(get_reader_calls[-1].closed)
+
+        with patch("asyncio.sleep", side_effect=check_backoff):
             with patch.object(self.server, "_get_stream_reader", side_effect=tracking):
                 # is_get=True → replayable (re-issue upstream GET), reader
                 # reopened on each retry
@@ -2682,13 +2685,24 @@ class TestHTTPStreamingDirectPutRetry(unittest.TestCase):
 
         readers = [self._make_reader(), self._make_reader()]
         reader_iter = iter(readers)
-        with patch.object(
-            self.handler, "_get_stream_reader", side_effect=lambda *_: next(reader_iter)
+
+        def check_backoff(_):
+            open_reader.assert_called_once()
+            self.handler.server.etl_server.close_reader.assert_called_once_with(
+                readers[0]
+            )
+
+        with (
+            patch.object(
+                self.handler, "_get_stream_reader", side_effect=reader_iter
+            ) as open_reader,
+            patch.object(self.handler, "_direct_put_stream", side_effect=put_side),
+            patch("time.sleep", side_effect=check_backoff) as sleep,
         ):
-            with patch.object(self.handler, "_direct_put_stream", side_effect=put_side):
-                with patch("time.sleep"):
-                    result = self._call(is_get=True)
+            result = self._call(is_get=True)
         self.assertEqual(result, ok)
+        sleep.assert_called_once()
+        self.assertEqual(open_reader.call_count, 2)
 
     def test_raises_after_exhausting_retries(self):
         """Replayable GET path: ETLDirectPutTransientError raised after all retries exhausted."""
