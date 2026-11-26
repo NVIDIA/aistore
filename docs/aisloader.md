@@ -29,6 +29,7 @@ To integrate aisloader with Prometheus-based observability stacks, run the offic
 - [Setup](#setup)
 - [Testing](#testing)
 - [YAML Configuration](#yaml-configuration)
+- [Dry Runs](#dry-runs)
 - [Command Line Options](#command-line-options)
   - [Quick Reference (Alphabetical)](#quick-reference-alphabetical)
   - [Command Line Options Grouped by Category](#command-line-options-grouped-by-category)
@@ -101,6 +102,15 @@ Values follow CLI parsing rules, whether quoted or unquoted. See the [complete s
 - Unknown or duplicate keys, nested values, and CLI-only flags (e.g. `-dry-run`) are rejected.
 - Existing environment rules still apply. Relative paths resolve from the working directory.
 
+## Dry Runs
+
+Add `-dry-run` to preview the settings and exit before the workload starts. For a named AIS bucket, `aisloader` checks whether it exists but skips bucket creation, property changes, and object listing.
+
+
+Standard output contains the resolved configuration as a JSON object with the effective settings, including defaults and CLI overrides. Its `runtime` field contains a JSON object with derived setup details, such as the proxy URL and whether the benchmark bucket exists.
+
+On standard error, `aisloader` prints the `Custom:` summary followed by the `Resolved Configuration:` heading. The summary lists settings from flags or the config file that differ from their defaults. Warnings and errors also go to standard error.
+
 ## Command Line Options
 
 This section presents two alternative, intentionally redundant views for usability: a concise alphabetical quick reference for fast lookups, and a grouped-by-category presentation with explanations and examples for deeper understanding.
@@ -137,7 +147,7 @@ For the most recently updated command-line options and examples, please run `ais
 | -getloaderid | `bool` | When true, print stored/computed unique loaderID and exit | `false` |
 | -idle-conns-per-host | `int` | Maximum idle (keep-alive) connections per host, AIS gateway or S3 endpoint (0 = size the pool to the concurrent workload, minimum 32) | `0` |
 | -ip | `string` | AIS proxy/gateway IP address or hostname | `localhost` |
-| -json | `bool` | When true, print the output in JSON | `false` |
+| -json | `bool` | Print statistics in JSON format | `false` |
 | -latest | `bool` | When true, check in-cluster metadata and possibly GET the latest object version from the associated remote bucket | `false` |
 | -list-dirs | `bool` | List virtual subdirectories (remote buckets only) | `false` |
 | -list-out | `string` | Object URI to write listed object names to, one per line, and exit. See [Writing an object-name list](#writing-an-object-name-list) | `""` |
@@ -318,7 +328,7 @@ For the most recently updated command-line options and examples, please run `ais
 | -stats-output | `string` | Filename to log statistics (empty string = standard output) | `""` |
 | -stats-output-obj | `string` | URI of an object in a local AIS bucket to save statistics after the run | `""` |
 | -statsinterval | `int` | Interval in seconds to print performance counters (0 = disabled) | `10` |
-| -json | `bool` | When true, print the output in JSON | `false` |
+| -json | `bool` | Print statistics in JSON format | `false` |
 | -statsdip | `string` | **Deprecated** - StatsD IP address or hostname | `localhost` |
 | -statsdport | `int` | **Deprecated** - StatsD UDP port | `8125` |
 | -statsdprobe | `bool` | **Deprecated** - Test-probe StatsD server prior to benchmarks | `false` |

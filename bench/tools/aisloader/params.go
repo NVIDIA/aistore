@@ -20,7 +20,6 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
-	"github.com/NVIDIA/aistore/cmn/archive"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -332,7 +331,7 @@ func addCmdLine(f *flag.FlagSet, p *params) {
 	f.StringVar(&p.statsdIP, "statsdip", "localhost", "StatsD IP address or hostname (NOTE: deprecated)")
 	f.IntVar(&p.statsdPort, "statsdport", 8125, "StatsD UDP port (NOTE: deprecated)")
 	f.BoolVar(&p.statsdProbe, "test-probe StatsD server prior to benchmarks", false, "when enabled probes StatsD server prior to running (NOTE: deprecated)")
-	f.BoolVar(&p.jsonFormat, "json", false, "when true, print output in JSON format")
+	f.BoolVar(&p.jsonFormat, "json", false, "print statistics in JSON format")
 
 	// ============ Miscellaneous ============
 	BoolExtVar(f, &p.cleanUp, "cleanup", "when true, delete objects PUT by this run and destroy the bucket only if this run created it; required with '-bucket'")
@@ -395,9 +394,7 @@ func (p *params) initRunParams() (err error) {
 			return errors.New("direct S3 access via '-s3endpoint': option '-cleanup' is not supported yet")
 		}
 		if !p.cleanUp.IsSet && !isDirectS3() {
-			fmt.Println("\nNote: `-cleanup` is a required option. Beware! When -cleanup=true, the bucket or objects created by this run will be deleted!")
-			fmt.Println("      Specify `--cleanup=false` on the command line or `cleanup: false` in the config file.")
-			os.Exit(1)
+			return errors.New("`-cleanup` is required; `-cleanup=true` deletes the bucket or objects created by this run")
 		}
 	}
 
@@ -441,7 +438,7 @@ func (p *params) initRunParams() (err error) {
 			// user specified putSizeUpperBound or numEpochs, but not duration, override default 1 minute
 			// and run aisloader until other threshold is reached
 			p.duration.Val = time.Duration(math.MaxInt64)
-		} else {
+		} else if !p.dryRun {
 			fmt.Printf("\nDuration not specified - running for %v\n\n", p.duration.Val)
 		}
 	}
@@ -508,6 +505,23 @@ func (p *params) initRunParams() (err error) {
 		}
 	}
 	return nil
+}
+
+func bpropsToSet(props *cmn.Bprops) *cmn.BpropsToSet {
+	mirror, ec := &props.Mirror, &props.EC
+	return &cmn.BpropsToSet{
+		Mirror: &cmn.MirrorConfToSet{
+			Enabled: &mirror.Enabled,
+			Copies:  &mirror.Copies,
+			Burst:   &mirror.Burst,
+		},
+		EC: &cmn.ECConfToSet{
+			Enabled:      &ec.Enabled,
+			ObjSizeLimit: &ec.ObjSizeLimit,
+			DataSlices:   &ec.DataSlices,
+			ParitySlices: &ec.ParitySlices,
+		},
+	}
 }
 
 // initialize the AIS endpoint and HTTP client
@@ -897,15 +911,7 @@ func (p *params) validate() error {
 			return errors.New("multipart uploads and archive operations are mutually exclusive (not supported yet)")
 		}
 
-		mime := cos.NonZero(p.archParams.format, archive.ExtTar)
-		arch := &readers.Arch{
-			Mime:    mime,
-			Prefix:  p.archParams.prefix,
-			MinSize: p.archParams.minSz,
-			MaxSize: p.archParams.maxSz,
-			Num:     p.archParams.numFiles,
-		}
-		if err := arch.Init(p.maxSize); err != nil {
+		if _, err := p.resolvedArch(); err != nil {
 			return err
 		}
 	}

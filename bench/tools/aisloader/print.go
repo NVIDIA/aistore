@@ -388,20 +388,45 @@ type (
 	}
 )
 
+func (p *params) reportBucketURI() string {
+	bck := p.bck
+	if bck.Name == "" {
+		// TODO: reject unnamed cloud buckets during dry-run validation
+		if bck.Provider == apc.AIS {
+			bck.Name = "<random>"
+		} else if p.dryRun {
+			return ""
+		}
+	}
+	return bck.Cname("")
+}
+
+func (p *params) reportDuration() string {
+	if p.duration.Val == time.Duration(math.MaxInt64) {
+		return "-"
+	}
+	return p.duration.String()
+}
+
+func (p *params) resolvedArch() (*readers.Arch, error) {
+	arch := &readers.Arch{
+		Mime:    p.archParams.format,
+		Prefix:  p.archParams.prefix,
+		MinSize: p.archParams.minSz,
+		MaxSize: p.archParams.maxSz,
+		Num:     p.archParams.numFiles,
+	}
+	if p.archParams.pct == 0 {
+		return arch, nil
+	}
+	arch.Mime = cos.NonZero(arch.Mime, archive.ExtTar)
+	return arch, arch.Init(p.maxSize)
+}
+
 func printRunParams(p *params) {
 	var arch *ppArch
 	if p.archParams.pct != 0 {
-		// temp readers.Arch to run Init() and get computed values
-		// aisloader's default format: TAR
-		mime := cos.NonZero(p.archParams.format, archive.ExtTar)
-		tmpArch := &readers.Arch{
-			Mime:    mime,
-			Prefix:  p.archParams.prefix,
-			MinSize: p.archParams.minSz,
-			MaxSize: p.archParams.maxSz,
-			Num:     p.archParams.numFiles,
-		}
-		err := tmpArch.Init(p.maxSize)
+		tmpArch, err := p.resolvedArch()
 		cos.AssertNoErr(err)
 
 		numf := cos.Ternary(tmpArch.Num == readers.DynamicNumFiles, 0, p.archParams.numFiles)
@@ -424,14 +449,10 @@ func printRunParams(p *params) {
 		minsize, maxsize = p.minSize, p.maxSize
 		readerType = p.readerType
 	}
-	bucket := p.bck.Cname("")
-	if p.bck.Name == "" && p.bck.Provider == apc.AIS {
-		bucket += "<random>"
-	}
 	b, err := jsoniter.MarshalIndent(ppEssential{
 		URL:           p.proxyURL,
-		Bucket:        bucket,
-		Duration:      cos.Ternary(p.duration.Val == time.Duration(math.MaxInt64), "-", p.duration.String()),
+		Bucket:        p.reportBucketURI(),
+		Duration:      p.reportDuration(),
 		NumWorkers:    p.numWorkers,
 		IdleConns:     cargs.IdleConnsPerHost,
 		StatsInterval: (time.Duration(runParams.statsShowInterval) * time.Second).String(),
@@ -452,6 +473,8 @@ func printRunParams(p *params) {
 	fmt.Printf("Runtime configuration:\n%s\n\n", string(b))
 }
 
+const randomGetterLabel = "random non-unique"
+
 func ngLabel() string {
 	switch objnameGetter.(type) {
 	case nil:
@@ -459,7 +482,7 @@ func ngLabel() string {
 		// for dry-run, it is unnecessary overhead, and so it is not selected
 		return ""
 	case *namegetter.Random:
-		return "random non-unique"
+		return randomGetterLabel
 	case *namegetter.PermShuffle:
 		return "unique sequential"
 	case *namegetter.PermAffinePrime:

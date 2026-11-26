@@ -181,8 +181,13 @@ func Start(version, buildtime string) (err error) {
 		return err
 	}
 
-	// capture naming flags before initialization assigns the default seed
+	// capture supplied values before initialization assigns defaults and normalizes flags
 	repeatFlags := runParams.repeatableNameFlags()
+	var custom string
+	// TODO: refactor dry-run so that all actions it needs to take exist in one location
+	if runParams.dryRun {
+		custom = customSettings(f)
+	}
 
 	// validate and finish initialization
 	if err = initParams(runParams); err != nil {
@@ -190,7 +195,7 @@ func Start(version, buildtime string) (err error) {
 	}
 
 	// print arguments unless quiet
-	if !flagQuiet && !runParams.getLoaderID {
+	if !flagQuiet && !runParams.getLoaderID && !runParams.dryRun {
 		printArguments(f)
 	}
 
@@ -277,8 +282,15 @@ func Start(version, buildtime string) (err error) {
 	}
 
 	if runParams.dryRun {
-		printRunParams(runParams)
-		return nil
+		rt := dryRunRuntime{Proxy: runParams.proxyURL, DurationSet: runParams.duration.IsSet}
+		if runParams.bck.Provider == apc.AIS {
+			rt.BckExists = apc.Ptr(!created)
+		}
+		if runParams.putPct > 0 {
+			// other namegetters require listing, which is skipped in dry-run
+			rt.NameGetter = apc.Ptr(randomGetterLabel)
+		}
+		return printDryRun(f, runParams, rt, custom)
 	}
 
 	// list objects, or maybe not
@@ -611,6 +623,7 @@ func setupBucket(runParams *params, created *bool) error {
 		return errors.New(cachedText + "is incompatible with 100% PUT workload")
 	}
 	if runParams.bck.Provider != apc.AIS {
+		// TODO: check a named cloud bucket exists during dry-run
 		return nil
 	}
 	if err := runParams.validateListFlags(runParams.bck); err != nil {
@@ -636,6 +649,7 @@ func setupBucket(runParams *params, created *bool) error {
 	}
 	*created = !exists
 	if runParams.dryRun {
+		// TODO: validate '-bprops' against returned properties during dry-run
 		return nil
 	}
 
@@ -657,22 +671,14 @@ func setupBucket(runParams *params, created *bool) error {
 	if err != nil {
 		return fmt.Errorf("failed to read bucket %s properties: %v", runParams.bck.String(), err)
 	}
+	requested := bpropsToSet(&runParams.bProps)
 	change := false
 	if runParams.bProps.EC.Enabled != oldProps.EC.Enabled {
-		propsToUpdate.EC = &cmn.ECConfToSet{
-			Enabled:      apc.Ptr(runParams.bProps.EC.Enabled),
-			ObjSizeLimit: apc.Ptr[int64](runParams.bProps.EC.ObjSizeLimit),
-			DataSlices:   apc.Ptr(runParams.bProps.EC.DataSlices),
-			ParitySlices: apc.Ptr(runParams.bProps.EC.ParitySlices),
-		}
+		propsToUpdate.EC = requested.EC
 		change = true
 	}
 	if runParams.bProps.Mirror.Enabled != oldProps.Mirror.Enabled {
-		propsToUpdate.Mirror = &cmn.MirrorConfToSet{
-			Enabled: apc.Ptr(runParams.bProps.Mirror.Enabled),
-			Copies:  apc.Ptr[int64](runParams.bProps.Mirror.Copies),
-			Burst:   apc.Ptr(runParams.bProps.Mirror.Burst),
-		}
+		propsToUpdate.Mirror = requested.Mirror
 		change = true
 	}
 	if change {
