@@ -1730,12 +1730,20 @@ func (t *target) decommission(action string, opts *apc.ActValRmNode) {
 func (t *target) disable() {
 	t.regstate.mu.Lock()
 
-	if t.regstate.disabled.Load() {
+	if t.regstate.disabled.Load() || nlog.Stopping() {
 		t.regstate.mu.Unlock()
 		return // nothing to do
 	}
 	smap := t.owner.smap.get()
+	startedUp := t.statsT.StartedUp()
+	suspend := startedUp && !t.keepalive.paused() // termKaliveX may have paused it
+	if suspend {
+		t.keepalive.ctrl(kaSuspendMsg)
+	}
 	if err := t.rmSelf(smap, false); err != nil {
+		if suspend {
+			t.keepalive.ctrl(kaResumeMsg)
+		}
 		t.regstate.mu.Unlock()
 		return
 	}
@@ -1748,7 +1756,7 @@ func (t *target) disable() {
 func (t *target) enable() error {
 	t.regstate.mu.Lock()
 
-	if !t.regstate.disabled.Load() {
+	if !t.regstate.disabled.Load() || nlog.Stopping() {
 		t.regstate.mu.Unlock()
 		return nil
 	}
@@ -1758,6 +1766,10 @@ func (t *target) enable() error {
 		return err
 	}
 	t.regstate.disabled.Store(false)
+	startedUp := t.statsT.StartedUp()
+	if startedUp {
+		t.keepalive.ctrl(kaResumeMsg)
+	}
 	t.regstate.mu.Unlock()
 	nlog.Infoln(t.String(), "is now active")
 	return nil

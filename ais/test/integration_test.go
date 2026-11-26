@@ -994,6 +994,7 @@ func TestMountpathDisableAll(t *testing.T) {
 		tassert.CheckFatal(t, err)
 		disabled.Add(mpath)
 	}
+	disabledAt := time.Now()
 
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (triggered by %s leaving the cluster after having lost all mountpaths)", tname)
@@ -1011,6 +1012,13 @@ func TestMountpathDisableAll(t *testing.T) {
 	if len(mountpaths.Disabled)+len(mountpaths.WaitingDD) != len(origMountpaths.Available) {
 		t.Fatalf("%s: not all mountpaths were disabled (%d, %d, %d)", tname,
 			len(mountpaths.Disabled), len(mountpaths.WaitingDD), len(origMountpaths.Available))
+	}
+
+	// a target with no mountpaths must not rejoin through keepalive
+	ival := tools.GetClusterConfig(t).Keepalive.Target.Interval.D()
+	time.Sleep(time.Until(disabledAt.Add(2*ival + 2*time.Second)))
+	if smap := tools.GetClusterMap(t, bp.URL); smap.GetTarget(target.ID()) != nil {
+		t.Fatalf("%s with no mountpaths is back in %s", tname, smap)
 	}
 
 	// Create ais bucket
