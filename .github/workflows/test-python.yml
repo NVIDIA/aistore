@@ -56,3 +56,23 @@ jobs:
           cd python
           make python_sdk_tests
           make python_botocore_tests
+
+  windows-sdk-import:
+    name: Windows SDK import
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Python SDK
+        run: python -m pip install ./python
+
+      - name: Import the Python SDK
+        run: python -I -c "from aistore import Client"
