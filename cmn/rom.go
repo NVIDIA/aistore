@@ -20,6 +20,7 @@ type readMostly struct {
 		keepalive time.Duration // MaxKeepalive
 		ecstreams time.Duration // EcStreams
 		sendfile  time.Duration // SendFile
+		rxtimeout time.Duration // Transport.RxTimeout or derived (see TransportConf.rxTimeout)
 	}
 	statsTime          time.Duration // Config.Periodic.StatsTime
 	features           feat.Flags
@@ -49,6 +50,9 @@ func (rom *readMostly) Set(cfg *ClusterConfig) {
 		rom.timeout.ecstreams = d.D()
 	}
 	rom.timeout.sendfile = cfg.Timeout.SendFile.D()
+	if t := cfg.Transport; t != nil {
+		rom.timeout.rxtimeout = t.rxTimeout(rom.timeout.sendfile)
+	}
 	if p := cfg.Periodic; p != nil && p.StatsTime != 0 {
 		rom.statsTime = p.StatsTime.D()
 	}
@@ -75,6 +79,7 @@ func (rom *readMostly) CplaneOperation() time.Duration { return rom.timeout.cpla
 func (rom *readMostly) MaxKeepalive() time.Duration    { return rom.timeout.keepalive }
 func (rom *readMostly) EcStreams() time.Duration       { return rom.timeout.ecstreams }
 func (rom *readMostly) SendFile() time.Duration        { return rom.timeout.sendfile }
+func (rom *readMostly) RxTimeout() time.Duration       { return rom.timeout.rxtimeout }
 func (rom *readMostly) StatsTime() time.Duration       { return rom.statsTime }
 func (rom *readMostly) Features() feat.Flags           { return rom.features }
 func (rom *readMostly) TestingEnv() bool               { return rom.testingEnv }

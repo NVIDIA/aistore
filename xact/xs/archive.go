@@ -46,8 +46,7 @@ import (
 
 // TODO:
 // 1. designated target: no time limit while a peer is alive and not 'done' (e.g., a lost work-item 'done'
-//    holds pending and wedges the job), and none for a receive in progress - a frozen sender (e.g., SIGSTOP)
-//    keeps the original of in-place TAR append in the work file until it resumes or its connection breaks
+//    holds pending and wedges the job)
 // 2. ContinueOnError: not implemented - a sender's list or send failure yields an incomplete shard
 // 3. hold pending from begin to commit - otherwise, idle can stop the job in between and drop the commit
 // 4. begin while stopping: renew and retry (ais/tgttxn.go) rather than fail the request
@@ -171,11 +170,12 @@ func (p *archFactory) Start() (err error) {
 
 	if nat > 1 {
 		dmxtra := bundle.Extra{
-			RecvAck:  nil, // no ACKs
-			Config:   r.config,
-			Smap:     r.smap,
-			XactConf: r.config.Arch.XactConf,
-			SizePDU:  0,
+			RecvAck:      nil, // no ACKs
+			Config:       r.config,
+			Smap:         r.smap,
+			XactConf:     r.config.Arch.XactConf,
+			SizePDU:      0,
+			UseRxTimeout: true,
 		}
 		if err := p.newDM(p.Args.UUID /*trname*/, r.recv, dmxtra, cmn.OwtPut); err != nil {
 			return err
@@ -421,7 +421,7 @@ func (r *XactArch) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) e
 		err = r.ctrl(hdr)
 	} else {
 		r.IncPending()
-		err = r._recv(hdr, objReader)
+		r._recv(hdr, objReader)
 		r.DecPending()
 	}
 	transport.DrainAndFreeReader(objReader)
@@ -437,7 +437,7 @@ func (r *XactArch) ctrl(hdr *transport.ObjHdr) error {
 }
 
 // data: archive an object
-func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
+func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) {
 	r.pending.mtx.Lock()
 	wi, ok := r.pending.m[cos.UnsafeS(hdr.Opaque)] // txnUUID
 	if ok {
@@ -445,15 +445,12 @@ func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
 	}
 	r.pending.mtx.Unlock()
 	if !ok {
-		if !r.IsRunning() {
-			return nil
+		// late data for a work item that is already finished or cleaned up (e.g., werr): drop it, keep the stream
+		// (the designated target accounts for objects sent vs received)
+		if cmn.Rom.V(4, cos.ModXs) {
+			nlog.Infoln(r.Name(), "drop", hdr.ObjName, "from", meta.Tname(hdr.SID), "wid", cos.UnsafeS(hdr.Opaque))
 		}
-		cnt, err := r.JoinErr()
-		if cnt == 0 { // see cleanup
-			err = fmt.Errorf("%s: recv: failed to begin(?)", r.Name())
-			nlog.Errorln(err)
-		}
-		return err
+		return
 	}
 	debug.AssertFunc(func() bool { return wi.tsi.ID() == core.T.SID() && wi.msg.TxnUUID == cos.UnsafeS(hdr.Opaque) })
 
@@ -469,7 +466,6 @@ func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
 		wi.cleanup() // completion or shutdown gave up
 		core.FreeLOM(wi.archlom)
 	}
-	return nil
 }
 
 // T2T control: 'done' from a peer
@@ -875,7 +871,7 @@ func (wi *archwi) quiesce() core.QuiRes {
 		lastProgress      time.Duration
 	)
 	return wi.r.Quiesce(cmn.Rom.CplaneOperation(), func(total time.Duration) core.QuiRes {
-		if wi.r.IsDone() {
+		if wi.r.IsDone() || wi.werr.Load() {
 			return core.QuiAborted
 		}
 		left, n := wi.peersLeft.Load(), wi.nrx.Load() // order: see _recv

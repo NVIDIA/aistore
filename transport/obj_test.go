@@ -96,6 +96,7 @@ func TestMain(t *testing.M) {
 	config.Transport.QuiesceTime = cos.Duration(10 * time.Second)
 	config.Log.Level = "3"
 	cmn.GCO.CommitUpdate(config)
+	cmn.Rom.Set(&config.ClusterConfig) // (CommitUpdate does not; see GCO.Put)
 	mock.NewTarget(nil).SO = &sowner{}
 	sc := transport.Init(&dummyStatsTracker{}, nil, nil, false /*useIPv6*/)
 	go sc.Run()

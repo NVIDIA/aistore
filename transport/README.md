@@ -2,6 +2,7 @@ Package `transport` provides streaming object-based transport over HTTP for mass
 
 - [Build](#build)
 - [Description](#description)
+- [Stream lifecycle and read deadlines](#stream-lifecycle-and-read-deadlines)
 - [Closing and completions](#closing-and-completions)
 - [Commented example](#commented-example)
 - [Registering HTTP endpoint](#registering-http-endpoint)
@@ -56,7 +57,7 @@ A stream preserves ordering: the objects posted for sending will get *completed*
 
 | Term | Description | Example |
 |--- | --- | ---|
-| Stream | A peer-to-peer flow over HTTP where a single HTTP request (and, therefore, a single TCP session) is used to transfer multiple objects | `transport.NewStream(client, "http://example.com", nil)` - creates a stream between the local client and the `example.com` host |
+| Stream | An ordered peer-to-peer object flow spanning one or more streaming HTTP requests; see [stream lifecycle](#stream-lifecycle-and-read-deadlines) | `transport.NewStream(client, "http://example.com", nil)` - creates a stream between the local client and the `example.com` host |
 | Stream bundle | Multiple streams (see previous) aggregating completions and preserving FIFO ordering; note that the number of streams in a _bundle_ is configurable - see `bundle_multiplier` | `transport.NewStreamBundle(smap, si, client, transport.SBArgs{Network: transport.cmn.NetworkPublic, Trname: "path-name", Extra: &extra, Ntype: cluster.Targets, Multiplier: 4})` |
 | Object | Any [io.ReadCloser](https://golang.org/pkg/io/#ReadCloser) that is accompanied by a transport header that specifies, in part, the object's size and the object's (bucket, name) at the destination | `transport.Header{"abc", "X", nil, 1024*1024}` - specifies a 1MB object that will be named `abc/X` at the destination |
 | Object Attributes | Objects are often associated with their attributes like size, access time, checksum and version. When sending the object it is often necessary to also send these attributes with the object so the receiver can update the object metadata. | `transport.ObjectAttrs{Atime: time.Now(), Size: 13, CksumType: "xxhash", Chksum: "s0m3ck5um", Version: "2"}`
@@ -65,6 +66,38 @@ A stream preserves ordering: the objects posted for sending will get *completed*
 | Registering receive callback | An API to establish the one-to-one correspondence between the stream sender and the stream receiver | For instance, to register the same receive callback `foo` with two different HTTP endpoints named "ep1" and "ep2", we could call `transport.Register("n1", "ep1", foo)` and `transport.Register("n1", "ep2", foo)`, where `n1` is an http request multiplexer ("muxer") that corresponds to one of the documented networking options - see [README, section Networking](README.md). The transport will then be calling `foo()` to separately deliver the "ep1" stream to the "ep1" endpoint and "ep2" - to, respectively, "ep2". Needless to say that a per-endpoint callback is also supported and permitted. To allow registering endpoints to different http request multiplexers, one can change network parameter `transport.Register("different-network", "ep1", foo)` |
 | Object-has-been-sent callback (not to be confused with the Receive callback above) | A function or a method of the following signature: `SendCallback func(Header, io.ReadCloser, error)`, where `transport.Header` and `io.ReadCloser` represent the object that has been transmitted and error is the send error or nil | This callback can optionally be defined on a) per-stream basis (via NewStream constructor) and/or b) for a given object that is being sent (for instance, to support some sort of batch semantics). Note that object callback *overrides* the per-stream one: when (object callback) is defined i.e., non-nil, the stream callback is ignored and skipped.<br/><br/>**BEWARE:**<br/>Latency of this callback adds to the latency of the entire stream operation on the send side. It is critically important, therefore, that user implementations do not take extra locks, do not execute system calls and, generally, return as soon as possible. |
 | Header-only objects | Header-only (data-less) objects are supported - when there's no data to send (that is, when the `transport.Header.Dsize` field is set to zero), the reader (`io.ReadCloser`) is not required and the corresponding argument in the `Send()` API can be set to nil | Header-only objects can be used to implement L6 control plane over streams, where the header's `Opaque` field gets utilized to transfer the entire (control message's) payload |
+
+## Stream lifecycle and read deadlines
+
+Intra-cluster transport is designed to sustain peer-to-peer traffic for hours or days. Active connections and individual streaming HTTP requests can remain open throughout a long transfer. Three lifetimes are involved:
+
+| Lifetime | Meaning |
+| --- | --- |
+| TCP connection | Carries HTTP traffic between peers. The HTTP client may reuse it for later requests or establish another connection. |
+| Streaming HTTP request | One PUT carrying a sequence of object headers, PDU frames, and payload bytes. A request can transfer arbitrarily many objects. |
+| `transport.Stream` | The logical object flow, with ordered send and completion queues. It survives idle request teardown and can span many HTTP requests. |
+
+On the sender, `transport.idle_teardown` lets the stream collector end an idle HTTP request and release resources associated with that request. The logical stream remains available: the next `Send` starts another request. `Fin` and abort/stop terminate the stream itself; see [closing and completions](#closing-and-completions). Receive-side quiescence coordinates teardown separately from the idle request policy.
+
+Since v5.3, receive endpoints can opt into the Rx timeout - a sliding read deadline - via `Handle(..., true)` or `bundle.Extra.UseRxTimeout`. This protects receivers from a stalled or frozen sender holding a request, receive goroutine, or partial write indefinitely. One window, `W`, covers all request-body reads: object headers, PDU framing, and payload. It is never cleared between objects.
+
+**The Rx timeout enforces a minimum transfer rate on reads in progress - the same 64 KiB/s as GET (see [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate)). Time between reads, including local processing, does not count. Waiting for the next object header is a read in progress and can time out. It sets no limit on object size or total object, request, connection, or stream duration.**
+
+On entry to each request-body `Read`, the receiver checks the remaining window. When less than `2W/3` remains, it advances the deadline to `now + W`, so a blocked read gets at least `2W/3`. Each read is limited to the renewal size for that time, `2W/3 x 64 KiB/s`, capped at 64 MiB - 12.5 MiB at the default 5m window. Unlike GET, short Rx windows have no 1 MiB minimum read size; rounding up would require a higher transfer rate. Above a 25.6m window, the 64 MiB cap lowers the minimum transfer rate.
+
+The limit matters because a read returns only after the layers underneath have what they need: HTTP chunked decoding fills the read buffer up to the end of the current chunk, and TLS assembles a whole record (up to 16 KiB). Either can take many socket reads under one deadline. A sender at or above the minimum transfer rate always completes a read in time; a much slower one can still pass - transfer units are typically far smaller than the renewal size - but is not guaranteed to.
+
+Each read checks the window again, so an object need not finish within `W`. A busy TA → TB request can run for hours, including while transferring one very large object.
+
+The deadline also imposes no timer on local processing between reads. With the HTTP/1.1 transport, an expired deadline that no read has observed can be renewed on the next read. Once a read returns a non-EOF error, that error stays sticky, including when a receive callback discards it.
+
+`transport.rx_timeout` selects `W`, snapshotted when the receiving request starts. Zero derives the window from the current configuration:
+
+```text
+W = max(timeout.send_file_time, 3 * (transport.idle_teardown + tick))
+```
+
+Here `tick` is the stream collector's one-second tick. Lazy renewal leaves a blocked read approximately `2W/3` to `W` before expiry. The derived window includes room for normal sender idle teardown; an explicit positive value is validated against that allowance as well. A healthy idle request should end normally on the sender before its read deadline expires, allowing the next send to reopen the request on the same logical stream.
 
 ## Closing and completions
 
@@ -97,8 +130,8 @@ stream := transport.NewStream(client, url, &transport.Extra{Burst: 10, Ctx: ctx}
 
 // NOTE: constructing a transport stream does not necessarily entail establishing TCP connection.
 // Actual connection establishment is delayed until the very first object gets posted for sending.
-// The underlying HTTP/TCP session will also terminate after a (configurable) period of inactivity
-// (`Extra.IdleTimeout`), only to be re-established when (and if) the traffic picks up again.
+// An idle HTTP request ends after a (configurable) period of inactivity (`Extra.IdleTeardown`).
+// The logical stream survives; the next send starts another request.
 
 for  {
 	hdr := transport.Header{...} 	// next object header
@@ -221,7 +254,7 @@ NewStreamBundle(
 ### A note on connection establishment and termination
 
 * For each of the individual transport streams in a bundle, constructing a stream (`transport.Stream`) does not necessarily entail establishing TCP connection. Actual connection establishment is delayed until arrival (via `Send` or `SendV`) of the very first object.
-* The underlying HTTP/TCP session will also terminate after a (configurable) period of inactivity, only to be re-established when (and if) the traffic picks up again.
+* An idle HTTP request ends according to `transport.idle_teardown`. The logical stream survives and starts another request when traffic resumes; see [stream lifecycle and read deadlines](#stream-lifecycle-and-read-deadlines).
 
 ### API
 

@@ -613,6 +613,29 @@ func (tt *archiveCloseFailTarget) IntraCtrlPost(*meta.Snode, string, []byte) ([]
 	return nil, errors.New("unexpected archive control after failed close")
 }
 
+// late data for an unknown (finished or cleaned up) work item: drop, keep the stream and the job
+func TestArchDropLateData(t *testing.T) {
+	r := &XactArch{}
+	r.Base.InitBase(t.Context(), cos.GenUUID(), apc.ActArchive, nil)
+	r._recv(&transport.ObjHdr{ObjName: "late", Opaque: []byte(cos.GenUUID())}, strings.NewReader("x"))
+	tassert.Fatalf(t, !r.IsAborted() && r.ErrCnt() == 0, "late data affected the job: %v", r.AbortErr())
+}
+
+func TestArchWriteErrorQuiesce(t *testing.T) {
+	r := &XactArch{}
+	r.Base.InitBase(t.Context(), cos.GenUUID(), apc.ActArchive, nil)
+	wi := &archwi{r: r}
+	wi.peersLeft.Store(1) // a failed entry must not keep waiting for this peer's done
+	wi.nrx.Store(1)
+	wi.werr.Store(true)
+	if q := wi.quiesce(); q != core.QuiAborted {
+		t.Fatalf("failed entry quiesce = %v, want aborted", q)
+	}
+	if r.IsAborted() || !r.EndTime().IsZero() {
+		t.Fatal("failed work item terminated the shared xaction")
+	}
+}
+
 func TestArchCloseDMError(t *testing.T) {
 	prev := core.T
 	tt := &archiveCloseFailTarget{Target: mock.NewTarget(mock.NewBaseBownerMock())}

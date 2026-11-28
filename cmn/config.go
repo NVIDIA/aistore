@@ -955,10 +955,22 @@ type (
 		Burst int `json:"burst_buffer"` // num sends with no back pressure
 
 		// two no-new-transmissions durations:
-		// * IdleTeardown: sender terminates the connection (to reestablish it upon the very first/next PDU)
+		// * IdleTeardown: sender ends an idle HTTP request (the next send starts another)
 		// * QuiesceTime:  safe to terminate or transition to the next (in re: rebalance) stage
 		IdleTeardown cos.Duration `json:"idle_teardown"`
 		QuiesceTime  cos.Duration `json:"quiescent"`
+
+		// RxTimeout: receive-side window for reads of a stream request (headers, PDU framing, payload) -
+		// applies to data movers that enable it (see bundle.Extra.UseRxTimeout)
+		// - minimum transfer rate XferMinRate per read in progress (max read size: 2/3 window * XferMinRate,
+		//   capped at XferMaxRenew); time between reads does not count
+		// - 0 (default): derived at use, max(timeout.send_file_time, 1.5 * (2*idle_teardown + 2s))
+		// - otherwise:   2/3 of the value must exceed 2*idle_teardown + 2s (a healthy idle request may
+		//                stay open that long before the sender ends it)
+		// - to effectively disable, set a large value, e.g. 1h
+		// see ../transport/README.md#stream-lifecycle-and-read-deadlines
+		RxTimeout cos.Duration `json:"rx_timeout,omitempty"`
+
 		// lz4
 		// max uncompressed block size, one of [64K, 256K(*), 1M, 4M]
 		// fastcompression.blogspot.com/2013/04/lz4-streaming-format-final.html
@@ -970,6 +982,7 @@ type (
 		Burst            *int          `json:"burst_buffer,omitempty"`
 		IdleTeardown     *cos.Duration `json:"idle_teardown,omitempty"`
 		QuiesceTime      *cos.Duration `json:"quiescent,omitempty"`
+		RxTimeout        *cos.Duration `json:"rx_timeout,omitempty"`
 		LZ4BlockMaxSize  *cos.SizeIEC  `json:"lz4_block,omitempty"`
 		LZ4FrameChecksum *bool         `json:"lz4_frame_checksum,omitempty"`
 	}
@@ -3291,6 +3304,18 @@ const (
 	DfltTransportLZ4Block     = 256 * cos.KiB
 )
 
+// max lifetime of a healthy idle stream request (sender: idle countdown restarted by a send, plus ticks)
+func (c *TransportConf) rxIdle() time.Duration { return 2*c.IdleTeardown.D() + 2*DfltTransportTick }
+
+// receive-side window: RxTimeout or, when zero, derived (see RxTimeout)
+func (c *TransportConf) rxTimeout(sendFile time.Duration) time.Duration {
+	if d := c.RxTimeout.D(); d > 0 {
+		return d
+	}
+	idle := c.rxIdle()
+	return max(sendFile, idle+idle/2)
+}
+
 func (c *TransportConf) Validate() (err error) {
 	if c.MaxHeaderSize == 0 {
 		c.MaxHeaderSize = DfltTransportHeader
@@ -3330,6 +3355,9 @@ func (c *TransportConf) Validate() (err error) {
 	}
 	if c.IdleTeardown.D() < DfltTransportTick {
 		return fmt.Errorf("invalid transport.idle_teardown %v (expecting >= 1s)", c.IdleTeardown)
+	}
+	if d := c.RxTimeout.D(); d < 0 || (d > 0 && d-d/3 <= c.rxIdle()) {
+		return fmt.Errorf("invalid transport.rx_timeout %v (expecting 0 (default) or 2/3 of the value > %v)", c.RxTimeout, c.rxIdle())
 	}
 	if c.QuiesceTime.D() < max(8*time.Second, 2*DfltTransportIdleTeardown) {
 		return fmt.Errorf("invalid transport.quiescent %v (expecting >= 8s)", c.QuiesceTime)

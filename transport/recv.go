@@ -12,6 +12,7 @@ import (
 	"path"
 	"runtime"
 	"strconv"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -33,24 +34,43 @@ import (
 // private types
 type (
 	handler struct {
-		rxObj  RecvObj
-		trname string
+		rxObj        RecvObj
+		trname       string
+		useRxTimeout bool // see Handle
 	}
 	iterator struct {
-		body    io.Reader
 		handler *handler
-		pdu     *rpdu
-		hbuf    []byte
-		sid     string
-		loghdr  string
-		prev    ObjHdr // previous header on this stream; best-effort string-reuse source
-		off     int64  // current object offset, valid after reader recycle
+		// read chain, bottom up: request body, Rx timeout (optional), lz4 (optional)
+		body io.Reader // top of the chain
+		rx   rxtout    // enabled when rx.ctrl != nil
+		lz4  *lz4.Reader
+		// current object
+		hbuf []byte
+		prev ObjHdr // previous header on this stream; best-effort string-reuse source
+		pdu  *rpdu
+		off  int64 // current object offset, valid after reader recycle
+		// logging
+		sid    string
+		loghdr string
 	}
 	objReader struct {
 		body   io.Reader
 		pdu    *rpdu
 		parent *iterator
 		hdr    ObjHdr
+	}
+)
+
+type (
+	// Rx timeout: request body with one lazily refreshed read deadline for the entire request
+	// (headers, PDU framing, payload); see README.md#stream-lifecycle-and-read-deadlines
+	rxtout struct {
+		body     io.Reader // http.Request.Body
+		ctrl     *http.ResponseController
+		err      error         // sticky (non-EOF) read error
+		deadline time.Time     // current read deadline
+		tout     time.Duration // window (see cmn.TransportConf.RxTimeout)
+		size     int           // renewal size: max bytes per read (see newRxtout)
 	}
 )
 
@@ -62,10 +82,8 @@ var (
 // main Rx objects
 func RxAnyStream(w http.ResponseWriter, r *http.Request) {
 	var (
-		reader    io.Reader = r.Body
-		lz4Reader *lz4.Reader
-		trname    = path.Base(r.URL.Path)
-		mm        = memsys.PageMM()
+		trname = path.Base(r.URL.Path)
+		mm     = memsys.PageMM()
 	)
 	// Rx handler
 	h, err := oget(trname)
@@ -102,36 +120,18 @@ func RxAnyStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// compression
-	if compressionType := r.Header.Get(apc.HdrCompress); compressionType != "" {
-		debug.Assert(compressionType == apc.LZ4Compression)
-		lz4Reader = lz4.NewReader(r.Body)
-		reader = lz4Reader
-	}
-
 	var (
 		config = cmn.GCO.Get()
-		it     = &iterator{
-			handler: h,
-			body:    reader,
-			sid:     r.Header.Get(apc.HdrSenderID),
-		}
+		it     = &iterator{handler: h, sid: r.Header.Get(apc.HdrSenderID)}
 	)
 	debug.Assert(config.Transport.IdleTeardown > 0, "invalid config ", config.Transport)
+	it.initBody(w, r)
 	it.hbuf, _ = mm.AllocSize(_sizeHdr(config, 0))
+	it.loghdr = _loghdr(h.trname, it.sid, core.T.SID(), false /*transmit*/, it.lz4 != nil)
 
 	// receive loop (until eof or error)
-	it.loghdr = _loghdr(h.trname, it.sid, core.T.SID(), false /*transmit*/, lz4Reader != nil)
 	err = it.rxloop(mm)
-
-	// cleanup
-	if lz4Reader != nil {
-		lz4Reader.Reset(nil)
-	}
-	if it.pdu != nil {
-		it.pdu.free(mm)
-	}
-	mm.Free(it.hbuf)
+	it.cleanup(mm)
 
 	if !cos.IsOkEOF(err) {
 		cmn.WriteErr(w, r, err)
@@ -150,6 +150,30 @@ func (h *handler) recv(hdr *ObjHdr, objReader io.Reader, err error) error {
 //////////////////////////////////
 // next(obj, msg, pdu) iterator //
 //////////////////////////////////
+
+// build the read chain, bottom up: request body, Rx timeout (optional), lz4 (optional)
+func (it *iterator) initBody(w http.ResponseWriter, r *http.Request) {
+	it.body = r.Body
+	if tout := cmn.Rom.RxTimeout(); it.handler.useRxTimeout && tout > 0 {
+		it.rx = newRxtout(r.Body, http.NewResponseController(w), tout)
+		it.body = &it.rx
+	}
+	if compressionType := r.Header.Get(apc.HdrCompress); compressionType != "" {
+		debug.Assert(compressionType == apc.LZ4Compression)
+		it.lz4 = lz4.NewReader(it.body)
+		it.body = it.lz4
+	}
+}
+
+func (it *iterator) cleanup(mm *memsys.MMSA) {
+	if it.lz4 != nil {
+		it.lz4.Reset(nil)
+	}
+	if it.pdu != nil {
+		it.pdu.free(mm)
+	}
+	mm.Free(it.hbuf)
+}
 
 func (it *iterator) Read(p []byte) (n int, err error) { return it.body.Read(p) }
 
@@ -228,10 +252,13 @@ func (it *iterator) rxObj(hlen int) (err error) {
 			pdu     = obj.pdu
 			control = obj.hdr.IsControl() // callback may recycle obj
 		)
+		// (the callback may have discarded the read error)
 		if errCb := h.recv(&obj.hdr, obj, err); errCb != nil {
 			err = errCb
 		} else if pdu != nil && pdu.err != nil {
-			err = pdu.err // (callback may have discarded the read error)
+			err = pdu.err
+		} else if it.rx.err != nil {
+			err = it.newErr(it.rx.err, sbrObjData, "payload read")
 		}
 		debug.DeadBeefSmall(it.hbuf[:hlen])
 
@@ -430,4 +457,42 @@ func DrainAndFreeReader(r io.Reader) {
 		cos.DrainReader(obj)
 	}
 	FreeRecv(obj)
+}
+
+////////////
+// rxtout //
+////////////
+
+// a blocked read gets at least 2/3 of the window (see Read); one read collects at most
+// the renewal size for that time => minimum transfer rate cmn.XferMinRate, until clamped
+// (lower layers, e.g. HTTP chunked decoding and TLS records, may assemble a read
+// from many socket reads under one deadline)
+func newRxtout(body io.Reader, ctrl *http.ResponseController, tout time.Duration) rxtout {
+	// no GET-specific 1MiB floor (rounding up would require a higher rate)
+	size := int64((tout - tout/3).Seconds() * cmn.XferMinRate)
+	return rxtout{body: body, ctrl: ctrl, tout: tout, size: int(cos.ClampI64(size, 1, cmn.XferMaxRenew))}
+}
+
+// refresh the read deadline lazily (compare w/ x-moss write deadline; compare with GET minimum transfer rate)
+// - an expired, unobserved deadline can be refreshed (HTTP/1.1, net.Conn)
+// - local processing between reads therefore does not fail the next read
+// - a blocked read gets at least 2/3 of tout (see cmn.TransportConf.RxTimeout)
+func (r *rxtout) Read(p []byte) (n int, err error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	// refresh when less than 2/3 of the window remains (the initial zero deadline is always refreshed)
+	if now := time.Now(); r.deadline.Sub(now) < r.tout-r.tout/3 {
+		r.deadline = now.Add(r.tout)
+		erd := r.ctrl.SetReadDeadline(r.deadline)
+		debug.AssertNoErr(erd)
+	}
+	if len(p) > r.size {
+		p = p[:r.size]
+	}
+	n, err = r.body.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
 }

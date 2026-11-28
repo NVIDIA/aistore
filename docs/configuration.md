@@ -502,6 +502,13 @@ Changes apply to new transfers. The flag disables the write and read deadlines o
 
 Disabling is not recommended. Without these deadlines, a stalled client can hold the object's read lock, an open file, and a goroutine indefinitely. A stalled cold-GET backend can hold the object's *write* lock, blocking every access to that object unless another timeout or cancellation ends the operation.
 
+**Intra-cluster transport (optional).** Since v5.3, data movers that opt in (currently, archiving) apply the same minimum transfer rate on the receive side of intra-cluster streams, with two differences:
+
+- window: `transport.rx_timeout` - zero (default) derives it from `timeout.send_file_time`, extended if needed to cover sender idle teardown;
+- the rate applies only to reads in progress: time between reads does not count; waiting for the next object header does count, but a healthy idle request ends on the sender (`transport.idle_teardown`) before the window expires - the window is validated against that.
+
+A stream request that misses the read deadline fails with an i/o timeout. See [transport: stream lifecycle and read deadlines](/transport/README.md#stream-lifecycle-and-read-deadlines).
+
 ### Network settings
 
 The `net` section requires a restart to take effect (see [Changing configuration](#changing-configuration)). Two of its settings bear on HTTPS performance and node-to-node TLS:
