@@ -634,6 +634,132 @@ func TestArchLargeLast(t *testing.T) {
 	}
 }
 
+// finish naturally on every target, with multiple DTs and data streams
+func TestArchXactQuiesce(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, MinTargets: 3})
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		smap     = tools.GetClusterMap(t, proxyURL)
+		from     = cmn.Bck{Name: "arch-qui-from-" + cos.GenTie(), Provider: apc.AIS}
+		to       = cmn.Bck{Name: "arch-qui-to-" + cos.GenTie(), Provider: apc.AIS}
+		config   = tools.GetClusterConfig(t)
+	)
+	const progressTimeout = time.Minute
+	t.Cleanup(func() {
+		tools.SetClusterConfig(t, cos.StrKVs{
+			"arch.bundle_multiplier": strconv.Itoa(config.Arch.SbundleMult),
+			"timeout.send_file_time": config.Timeout.SendFile.String(),
+		})
+	})
+	tools.SetClusterConfig(t, cos.StrKVs{
+		"arch.bundle_multiplier": "2", "timeout.send_file_time": progressTimeout.String(),
+	})
+	tools.CreateBucket(t, proxyURL, from, nil, true /*cleanup*/)
+	tools.CreateBucket(t, proxyURL, to, nil, true /*cleanup*/)
+
+	targets := make(meta.Nodes, 0, smap.CountActiveTs())
+	for _, tsi := range smap.Tmap {
+		if !tsi.InMaintOrDecomm() {
+			targets = append(targets, tsi)
+		}
+	}
+	var (
+		names = make([]string, 0, 6)
+		want  = make(map[string][]byte, 6)
+	)
+	// the remaining targets have no source objects but still participate in completion
+	tlog.Logfln("PUT 6 source objects on %s and %s => %s", targets[0].StringEx(), targets[1].StringEx(), from.String())
+	for _, tsi := range targets[:2] {
+		for i := range 3 {
+			name := tools.GenerateObjectNameOnTarget(fmt.Sprintf("src-%d-", i), from, smap, tsi)
+			data := bytes.Repeat([]byte(name), 64)
+			_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: from, ObjName: name, Reader: readers.NewBytes(data)})
+			tassert.CheckFatal(t, err)
+			names = append(names, name)
+			want[name] = data
+		}
+	}
+	var (
+		xid      string
+		finished bool
+		archs    []string
+	)
+	t.Cleanup(func() {
+		if xid != "" && !finished {
+			tassert.CheckError(t, api.AbortXaction(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActArchive}))
+		}
+	})
+	for n, tsi := range targets[:2] {
+		var archName string
+		for i := 0; ; i++ {
+			archName = fmt.Sprintf("shard-%d-%d.tar", n, i)
+			dt, err := smap.HrwObjName2T(meta.CloneBck(&to), archName)
+			tassert.CheckFatal(t, err)
+			if dt.ID() == tsi.ID() {
+				break
+			}
+		}
+		msg := cmn.ArchiveBckMsg{ToBck: to, ArchiveMsg: apc.ArchiveMsg{
+			ArchName: archName, ListRange: apc.ListRange{ObjNames: names},
+		}}
+		id, err := api.ArchiveMultiObj(bp, from, &msg)
+		tassert.CheckFatal(t, err)
+		if xid == "" {
+			xid = id
+		}
+		tassert.Fatalf(t, id == xid, "expected a shared archive job: %s vs %s", id, xid)
+		archs = append(archs, archName)
+		tlog.Logfln("[%s] arch %d objects => %s (DT %s)", xid, len(names), to.Cname(archName), tsi.StringEx())
+	}
+	args := &xact.ArgsMsg{ID: xid, Kind: apc.ActArchive, Timeout: 2*xact.IdleDefault + 2*progressTimeout}
+	started := time.Now()
+	lastLog := started
+	tlog.Logfln("[%s] waiting for natural completion on %d targets (idle timeout %s)", xid, len(targets), xact.IdleDefault)
+	snaps, err := api.WaitForSnaps(bp, args, func(snaps xact.MultiSnap) (bool, bool, error) {
+		if time.Since(lastLog) >= 10*time.Second {
+			n := 0
+			for _, tsnaps := range snaps {
+				if len(tsnaps) == 1 && tsnaps[0].IsFinished() {
+					n++
+				}
+			}
+			tlog.Logfln("[%s] finished %d/%d targets, elapsed %s", xid, n, len(targets), time.Since(started).Round(time.Second))
+			lastLog = time.Now()
+		}
+		return allTargetsFinished(snaps, smap.CountActiveTs()), false, nil
+	})
+	tassert.CheckFatal(t, err)
+	finished = true
+	tlog.Logfln("[%s] all %d targets finished after %s; verifying archives", xid, len(targets), time.Since(started).Round(time.Second))
+	for tid, tsnaps := range snaps {
+		snap := tsnaps[0]
+		tassert.Errorf(t, !snap.AbortedX && snap.Err == "", "%s: archive failed: %s %s", meta.Tname(tid), snap.AbortErr, snap.Err)
+	}
+	for _, archName := range archs {
+		var buf bytes.Buffer
+		_, err := api.GetObject(bp, to, archName, &api.GetArgs{Writer: &buf})
+		tassert.CheckFatal(t, err)
+		tr := tar.NewReader(&buf)
+		seen := make(map[string]bool, len(want))
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			tassert.CheckFatal(t, err)
+			expected, ok := want[hdr.Name]
+			tassert.Fatalf(t, ok && !seen[hdr.Name], "%s: unexpected or duplicate entry %q", archName, hdr.Name)
+			data, err := io.ReadAll(tr)
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, bytes.Equal(data, expected), "%s: corrupt entry %q", archName, hdr.Name)
+			seen[hdr.Name] = true
+		}
+		tassert.Errorf(t, len(seen) == len(want), "%s: expected %d entries, got %d", archName, len(want), len(seen))
+		tlog.Logfln("%s: checked %d archived objects", to.Cname(archName), len(seen))
+	}
+}
+
 // the original shard (for TAR append in place)
 func (a *archLarge) makeOrig(t *testing.T, archName string, objNames []string) (orig []byte) {
 	baseParams := tools.BaseAPIParams()

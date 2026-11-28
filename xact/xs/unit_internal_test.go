@@ -9,10 +9,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -485,6 +488,169 @@ func TestTCOPeerControl(t *testing.T) {
 				"accepted in-band done (wid %q): %v", wid, err)
 		}
 	})
+}
+
+// xaction-level T2T 'done'; reject in-band 'done' (older peer)
+func TestArchPeerDone(t *testing.T) {
+	const a, b = "peerA", "peerB"
+	prev := core.T
+	mock.NewTarget(mock.NewBaseBownerMock())
+	t.Cleanup(func() { core.T = prev })
+	newXact := func() *XactArch {
+		r := &XactArch{streamingX: streamingX{p: &streamingF{dm: &bundle.DM{}}}}
+		r.Base.InitBase(t.Context(), cos.GenUUID(), apc.ActArchive, nil)
+		smap := &meta.Smap{Tmap: meta.NodeMap{a: {DaeID: a}, b: {DaeID: b}}}
+		r.sntl.init(r, &r.Base, r.p.dm, cmn.GCO.Get(), smap, 3)
+		r.sntl.initLast(1)
+		return r
+	}
+
+	t.Run("done", func(t *testing.T) {
+		r := newXact()
+		done := func(sid string) error { return r.RecvCtrl(xact.NoneWID, sid, xact.OpcodeDone, nil) }
+		tassert.Fatalf(t, done("unknown") != nil, "accepted unknown peer")
+		tassert.Fatalf(t, done(core.T.SID()) != nil, "accepted self")
+		tassert.Fatalf(t, r.RecvCtrl(xact.NoneWID, a, xact.OpcodeStatus, nil) != nil, "accepted wrong opcode")
+		tassert.Fatalf(t, r.RecvCtrl(xact.NoneWID, a, xact.OpcodeDone, []byte("1")) != nil, "accepted body")
+		tassert.Fatalf(t, len(r.sntl.pend.last) == 2, "rejected control changed pending peers")
+		tassert.Fatalf(t, r.StatusFlags() == 0, "premature done-sending flag")
+
+		r.SetStopping()
+		r.sntl.txDone.Store(true)
+		rs, flags, cause, err := xact.ParseStatusReply(xact.StatusReply(r))
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, rs == core.RunStateRunning && flags.IsSet(xact.StatusDoneSending) && cause == "",
+			"invalid stopping status: %s, %d, %q", rs, flags, cause)
+		tassert.CheckFatal(t, done(a))
+		tassert.CheckFatal(t, done(a))
+		r.sntl.onStatus(a, core.RunStateRunning, 0, "") // stale reply must not resurrect a
+		tassert.Fatalf(t, len(r.sntl.pend.last) == 1, "duplicate done or stale status changed pending peers")
+		r.sntl.onStatus(b, rs, flags, cause) // recover b's missing push while it is still stopping
+		tassert.Fatalf(t, r.sntl.qcb(0) == core.QuiDone, "still waiting for peers")
+		r.sntl.cleanup()
+		tassert.CheckFatal(t, done(b)) // late push after cleanup
+	})
+
+	t.Run("work-item", func(t *testing.T) {
+		r := newXact()
+		wid := cos.GenUUID()
+		wi := &archwi{r: r, tsi: core.T.Snode()}
+		wi.peersLeft.Store(2)
+		r.pending.m = map[string]*archwi{wid: wi}
+		tassert.CheckFatal(t, r.RecvCtrl(wid, a, xact.OpcodeDone, []byte("3")))
+		tassert.Fatalf(t, wi.peersLeft.Load() == 1 && wi.nrx.Load() == 3 && len(r.sntl.pend.last) == 2,
+			"work-item done changed xaction completion")
+		tassert.CheckFatal(t, r.RecvCtrl(xact.NoneWID, b, xact.OpcodeDone, nil))
+		tassert.Fatalf(t, wi.peersLeft.Load() == 1 && wi.nrx.Load() == 3 && r.pending.m[wid] == wi,
+			"xaction done changed the pending work item")
+		tassert.CheckFatal(t, r.RecvCtrl(wid, b, xact.OpcodeDone, []byte("0")))
+		tassert.Fatalf(t, wi.peersLeft.Load() == 0 && wi.nrx.Load() == 3 && len(r.sntl.pend.last) == 1,
+			"completed work-item reports completed the xaction")
+		tassert.CheckFatal(t, r.RecvCtrl(xact.NoneWID, a, xact.OpcodeDone, nil))
+		tassert.Fatalf(t, r.sntl.qcb(0) == core.QuiDone && wi.nrx.Load() == 3,
+			"xaction completion consumed outstanding work-item receives")
+	})
+
+	t.Run("abort-status", func(t *testing.T) {
+		const cause = "peer failed to drain archive data"
+		source, r := newXact(), newXact()
+		source.SetStopping()
+		source.sntl.txDone.Store(true)
+		source.AbortByOwner(errors.New(cause))
+		rs, flags, got, err := xact.ParseStatusReply(xact.StatusReply(source))
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, rs == core.RunStateAborted && flags == 0 && got == cause,
+			"invalid aborted status: %s, %d, %q", rs, flags, got)
+		r.SetStopping()
+		r.sntl.onStatus(a, rs, flags, got)
+		err = r.AbortErr()
+		tassert.Fatalf(t, err != nil && err.Error() == cause && xact.IsErrRecvAbortXact(err), "lost peer abort cause: %v", err)
+		tassert.Fatalf(t, r.SkipAbortBcast(err), "received abort would be re-broadcast")
+		tassert.Fatalf(t, r.EndTime().IsZero() && len(r.sntl.pend.last) == 2, "peer abort finished the owner or completed a peer")
+	})
+
+	t.Run("in-band", func(t *testing.T) {
+		for _, wid := range []string{"", cos.GenUUID()} {
+			r := newXact()
+			err := r.ctrl(&transport.ObjHdr{Opcode: transport.OpcDone, SID: a, Opaque: []byte(wid)})
+			tassert.Fatalf(t, err != nil && strings.Contains(err.Error(), "mixed-version") && r.IsAborted(),
+				"accepted in-band done (wid %q): %v", wid, err)
+		}
+	})
+}
+
+type archiveCloseFailTarget struct {
+	core.Target
+	ctrlCalls atomic.Int64
+}
+
+func (tt *archiveCloseFailTarget) IntraCtrlPost(*meta.Snode, string, []byte) ([]byte, error) {
+	tt.ctrlCalls.Add(1)
+	return nil, errors.New("unexpected archive control after failed close")
+}
+
+func TestArchCloseDMError(t *testing.T) {
+	prev := core.T
+	tt := &archiveCloseFailTarget{Target: mock.NewTarget(mock.NewBaseBownerMock())}
+	core.Tinit(tt, nil, false /*run HK*/)
+	t.Cleanup(func() { core.T = prev })
+	sc := transport.Init(mock.NewStatsTracker(), nil, nil, false /*useIPv6*/)
+	collected := make(chan struct{})
+	go func() {
+		_ = sc.Run()
+		close(collected)
+	}()
+	t.Cleanup(func() {
+		sc.Stop(nil)
+		<-collected
+	})
+
+	var fins atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n, _ := io.Copy(io.Discard, req.Body)
+		if n > 0 {
+			fins.Add(1)
+			w.WriteHeader(http.StatusConflict)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	netinfo := meta.NetInfo{URL: ts.URL}
+	peer := &meta.Snode{DaeID: "peer-close", PubNet: netinfo, ControlNet: netinfo, DataNet: netinfo}
+	smap := &meta.Smap{Tmap: meta.NodeMap{tt.SID(): tt.Snode(), peer.ID(): peer}}
+	config := *cmn.GCO.Get()
+	config.Timeout.SendFile = cos.Duration(5 * time.Second)
+	config.Transport.MaxHeaderSize = cmn.DfltTransportHeader
+	config.Transport.Burst = cmn.TransportBurstMin
+	config.Transport.IdleTeardown = cos.Duration(cmn.DfltTransportIdleTeardown)
+	r := &XactArch{streamingX: streamingX{p: &streamingF{}}}
+	r.Base.InitBase(t.Context(), cos.GenUUID(), apc.ActArchive, nil)
+	dm := bundle.NewDM("arch-close-"+cos.GenUUID(), func(_ *transport.ObjHdr, reader io.Reader, err error) error {
+		transport.DrainAndFreeReader(reader)
+		return err
+	}, cmn.OwtPut, bundle.Extra{Config: &config, Smap: smap, XactConf: cmn.XactConf{SbundleMult: 2}})
+	r.p.dm = dm
+	dm.SetXact(r)
+	tassert.CheckFatal(t, dm.RegRecv())
+	dm.Open()
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			dm.Close(errors.New("test cleanup"))
+			dm.UnregRecv()
+		}
+	})
+	r.sntl.init(r, &r.Base, dm, &config, smap, 2)
+	r.SetStopping()
+	r.sntl.closeDM(dm)
+	closed = true
+
+	err := r.AbortErr()
+	herr := cmn.AsErrHTTP(err)
+	tassert.Fatalf(t, r.IsAborted() && herr != nil && herr.Status == http.StatusConflict, "lost graceful-close error: %v", err)
+	tassert.Fatalf(t, r.StatusFlags() == 0 && tt.ctrlCalls.Load() == 0, "failed close advertised completion")
+	tassert.Fatalf(t, r.EndTime().IsZero(), "closeDM finished before its owner")
+	tassert.Fatalf(t, !dm.IsOpen() && fins.Load() == 2, "closed %d of 2 data streams", fins.Load())
+	r.sntl.cleanup()
 }
 
 func TestMossAbortAfterStopping(t *testing.T) {

@@ -849,7 +849,7 @@ func SetClusterConfig(t *testing.T, nvs cos.StrKVs) {
 	proxyURL := GetPrimaryURL()
 	bp := BaseAPIParams(proxyURL)
 	err := api.SetClusterConfig(bp, nvs, false /*transient*/)
-	tassert.CheckError(t, err)
+	tassert.CheckFatal(t, err)
 }
 
 func SetClusterConfigUsingMsg(t *testing.T, toUpdate *cmn.ConfigToSet) {
