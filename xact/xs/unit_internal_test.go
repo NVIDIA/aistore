@@ -493,6 +493,8 @@ func TestTCOPeerControl(t *testing.T) {
 // xaction-level T2T 'done'; reject in-band 'done' (older peer)
 func TestArchPeerDone(t *testing.T) {
 	const a, b = "peerA", "peerB"
+	fs.NewTestMFS(mock.NewIOS())
+	xreg.Init()
 	prev := core.T
 	mock.NewTarget(mock.NewBaseBownerMock())
 	t.Cleanup(func() { core.T = prev })
