@@ -666,6 +666,8 @@ func TestShutdownListObjects(t *testing.T) {
 		origEntries = make(map[string]*cmn.LsoEnt, m.num)
 	)
 
+	tools.WaitForRebalAndResil(t, bp)
+
 	m.initAndSaveState(true /*cleanup*/)
 	origTargetCount := m.smap.CountActiveTs()
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
@@ -694,17 +696,13 @@ func TestShutdownListObjects(t *testing.T) {
 		tassert.CheckFatal(t, err)
 
 		err = tools.RestoreNode(cmd, false, apc.Target)
-		tassert.CheckError(t, err)
+		tassert.CheckFatal(t, err)
 
 		// first, activate target, second, wait-for-cluster-state
 		time.Sleep(time.Second)
 
-		_, err = api.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: tsi.ID()})
-		if err != nil {
-			time.Sleep(3 * time.Second)
-			_, err = api.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: tsi.ID()})
-		}
-		tassert.CheckError(t, err)
+		_, err = stopMaintenanceRetry(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID()})
+		tassert.CheckFatal(t, err)
 		_, err = tools.WaitForClusterState(proxyURL, "remove node from maintenance", m.smap.Version, 0, origTargetCount)
 		tassert.CheckError(t, err)
 

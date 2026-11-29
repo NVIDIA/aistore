@@ -707,61 +707,50 @@ func EvictObjects(t *testing.T, proxyURL string, bck cmn.Bck, prefix string) {
 }
 
 func WaitForRebalAndResil(t testing.TB, bp api.BaseParams, timeouts ...time.Duration) {
-	var (
-		wg    = &sync.WaitGroup{}
-		errCh = make(chan error, 2)
-	)
+	t.Helper()
 	smap, err := api.GetClusterMap(bp)
 	tassert.CheckFatal(t, err)
 
 	if nat := smap.CountActiveTs(); nat < 1 {
 		s := "No targets"
 		tlog.Logfln("%s, %s - cannot rebalance", s, smap)
-		_waitResil(t, bp, controlPlaneSleep)
+		tassert.CheckFatal(t, _waitResil(bp, controlPlaneSleep))
 		return
 	}
 
-	_waitReToStart(bp)
 	timeout := RebalanceTimeout
 	if len(timeouts) > 0 {
 		timeout = timeouts[0]
 	}
-	tlog.Logfln("Waiting for rebalance and resilver to complete (timeout %v)", timeout)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	var group errgroup.Group
+	group.Go(func() error {
+		// query the primary: other proxies may not have the rebalance listener yet
+		params := bp
+		params.URL = smap.Primary.URL(cmn.NetPublic)
 		xargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: timeout}
+		// avoid the single-status lookup's server-side retry when nothing is running
+		statuses, err := api.GetAllXactionStatus(params, &xargs)
+		if err == nil && len(statuses) == 0 {
+			return nil
+		}
+		tlog.Logfln("Waiting for rebalance to complete (timeout %v)", timeout)
 		// Wait for an empty running set (404), not just one finished rebalance.
-		_, err := api.WaitForStatus(bp, &xargs, func(status *nl.Status) (bool, bool, error) {
+		_, err = api.WaitForStatus(params, &xargs, func(status *nl.Status) (bool, bool, error) {
 			return false, status.IsFinished(), nil
 		})
-		if err != nil {
-			if cmn.IsStatusNotFound(err) {
-				return
-			}
-			errCh <- err
+		if cmn.IsStatusNotFound(err) {
+			return nil
 		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		_waitResil(t, bp, timeout)
-	}()
-
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		tassert.CheckFatal(t, err)
-		return
-	}
+		return err
+	})
+	group.Go(func() error { return _waitResil(bp, timeout) })
+	tassert.CheckFatal(t, group.Wait())
 }
 
-func _waitResil(t testing.TB, bp api.BaseParams, timeout time.Duration) {
+func _waitResil(bp api.BaseParams, timeout time.Duration) error {
 	xargs := xact.ArgsMsg{Kind: apc.ActResilver, OnlyRunning: true, Timeout: timeout}
 	_, err := api.WaitForSnaps(bp, &xargs, xargs.NotRunning())
-	if err != nil {
-		tassert.CheckError(t, err)
-	}
+	return err
 }
 
 func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeouts ...time.Duration) {
@@ -777,27 +766,6 @@ func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeout
 	xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, OnlyRunning: true, Timeout: timeout}
 	_, err := api.WaitForXactionIC(bp, &xargs)
 	tassert.CheckFatal(t, err)
-}
-
-func _waitReToStart(bp api.BaseParams) {
-	var (
-		kinds   = []string{apc.ActRebalance, apc.ActResilver}
-		timeout = max(10*xactPollSleep, MaxCplaneTimeout)
-		retries = int(timeout / xactPollSleep)
-	)
-	for range retries {
-		for _, kind := range kinds {
-			args := xact.ArgsMsg{Timeout: xactPollSleep, OnlyRunning: true, Kind: kind}
-			status, err := api.GetOneXactionStatus(bp, &args)
-			if err == nil {
-				if !status.IsFinished() {
-					return
-				}
-			}
-		}
-		time.Sleep(xactPollSleep)
-	}
-	tlog.Logfln("Warning: timed out (%v) waiting for rebalance or resilver to start", timeout)
 }
 
 func GetClusterStats(t *testing.T, proxyURL string) stats.Cluster {

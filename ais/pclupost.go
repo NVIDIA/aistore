@@ -492,8 +492,7 @@ func (c *clupost) inferRestarted() {
 		return
 	}
 	osi := c.smap.GetTarget(c.nsi.ID())
-	if osi == nil || len(osi.VerifyingKey) == 0 || len(c.nsi.VerifyingKey) == 0 ||
-		cos.CryptoEqual(osi.VerifyingKey, c.nsi.VerifyingKey) {
+	if osi == nil || !_newVerifyingKey(osi.VerifyingKey, c.nsi.VerifyingKey) || osi.InMaintPostReb() {
 		return
 	}
 	nlog.Warningln(c.p.String(), "self-join:", c.nsi.StringEx(), "new incarnation w/o restart flag - assuming restarted")
@@ -762,7 +761,7 @@ func (c *clupost) kalive(osi *meta.Snode) (bool, error) {
 	}
 
 	debug.Func(func() {
-		if len(osi.VerifyingKey) == 0 || len(nsi.VerifyingKey) == 0 || cos.CryptoEqual(osi.VerifyingKey, nsi.VerifyingKey) {
+		if !_newVerifyingKey(osi.VerifyingKey, nsi.VerifyingKey) {
 			return
 		}
 		ofp, _ := cos.NodeVerifyingKeyFingerprint(osi.VerifyingKey)
@@ -1227,4 +1226,8 @@ func _logPutNode(nsi, old *meta.Snode, smap *smapX, silent bool) {
 	if !silent {
 		nlog.Infoln("joined", nsi.String(), "->", smap.StringEx())
 	}
+}
+
+func _newVerifyingKey(o, n []byte) bool {
+	return len(o) != 0 && len(n) != 0 && !cos.CryptoEqual(o, n)
 }

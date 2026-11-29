@@ -88,9 +88,11 @@ func (bctx *bctx) init() (int, error) {
 			if uuid := p.a2u(bck.Ns.UUID); uuid != bck.Ns.UUID {
 				// substitute the remote AIS cluster alias with its UUID
 				// update both the API's `bck` and original query
+				if cmn.Rom.V(5, cos.ModAIS) {
+					nlog.Infoln(p.String(), "remais-subst", bck.String(), "query", bck.Ns.UUID, "=>", uuid)
+				}
 				bck.Ns.UUID = uuid
 				bctx.setNamespace()
-				debug.Infof("%s: remais-subst %s query '%s=%s'", p, bck.String(), apc.QparamNamespace, bck.Ns.Uname())
 			}
 		}
 	}

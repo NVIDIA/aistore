@@ -231,6 +231,7 @@ func TestLifecycleBatchShutdown(t *testing.T) {
 		}
 		bp = tools.BaseAPIParams(proxyURL)
 	)
+	tools.WaitForRebalAndResil(t, bp)
 	m.initAndSaveState(true /*cleanup*/)
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 	m.puts()
