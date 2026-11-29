@@ -12,6 +12,8 @@ const (
 	StreamsOutObjSize  = "stream.out.size"
 	StreamsInObjCount  = "stream.in.n"
 	StreamsInObjSize   = "stream.in.size"
+
+	ErrStreamsInSlowPeerCount = "err.stream.in.slow.peer.n" // see cmn.ErrSlowSendingPeer
 )
 
 type (

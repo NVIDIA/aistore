@@ -299,6 +299,11 @@ type (
 		tout      time.Duration
 		renewSize int64
 	}
+	ErrSlowSendingPeer struct {
+		err       error // (os.ErrDeadlineExceeded)
+		tout      time.Duration
+		renewSize int64
+	}
 )
 
 var (
@@ -1540,6 +1545,24 @@ func (e *ErrRemoteGetTimeout) Error() string {
 
 func IsErrRemoteGetTimeout(err error) bool {
 	_, ok := errors.AsType[*ErrRemoteGetTimeout](err)
+	return ok
+}
+
+// ErrSlowSendingPeer (intra-cluster receive; compare w/ ErrSlowReadingClient)
+
+func NewErrSlowSendingPeer(err error, tout time.Duration, renewSize int64) *ErrSlowSendingPeer {
+	return &ErrSlowSendingPeer{err: err, tout: tout, renewSize: renewSize}
+}
+
+func (e *ErrSlowSendingPeer) Error() string {
+	return fmt.Sprintf("slow sending peer: read deadline exceeded (transport.rx_timeout window %v, renewal size %s): %v",
+		e.tout, cos.IEC(e.renewSize, 1), e.err)
+}
+
+func (e *ErrSlowSendingPeer) Unwrap() error { return e.err }
+
+func IsErrSlowSendingPeer(err error) bool {
+	_, ok := errors.AsType[*ErrSlowSendingPeer](err)
 	return ok
 }
 

@@ -169,11 +169,12 @@ func (r *XactTCB) newDM(sizePDU int32, smap *meta.Smap) error {
 	const trname = "tcb-"
 	config := r.BckJog.Config
 	extra := bundle.Extra{
-		RecvAck:  nil, // no ACKs
-		Config:   config,
-		Smap:     smap,
-		XactConf: config.TCB.XactConf,
-		SizePDU:  sizePDU,
+		RecvAck:      nil, // no ACKs
+		Config:       config,
+		Smap:         smap,
+		XactConf:     config.TCB.XactConf,
+		SizePDU:      sizePDU,
+		UseRxTimeout: true,
 	}
 	// in re cmn.OwtPut: see comment inside _recv()
 	dm := bundle.NewDM(trname+r.ID(), r.recv, r.owt, extra)
@@ -349,7 +350,7 @@ func (r *XactTCB) do(lom *core.LOM, buf []byte) error {
 // NOTE: strict(est) error handling: abort on any of the errors below
 func (r *XactTCB) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 	if err != nil && !cos.IsOkEOF(err) {
-		nlog.Errorln(err)
+		r.AddErr(err, 5, cos.ModXs) // logged by transport (compare w/ archive)
 		return err
 	}
 
@@ -393,7 +394,11 @@ func (r *XactTCB) _recv(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LO
 	erp := core.T.PutObject(lom, params)
 	core.FreePutParams(params)
 	if erp != nil {
-		r.AddErr(erp, 0)
+		if cmn.IsErrSlowSendingPeer(erp) {
+			r.AddErr(erp, 5, cos.ModXs) // logged (sparsely) by transport
+		} else {
+			r.AddErr(erp, 0)
+		}
 		return erp // NOTE: non-nil signals transport to terminate
 	}
 

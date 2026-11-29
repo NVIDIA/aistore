@@ -20,8 +20,8 @@ func TestTransportRxTimeout(t *testing.T) {
 		wantErr  bool
 		want     time.Duration
 	}{
-		{name: "derived: send_file_time", sendFile: 5 * time.Minute, want: 5 * time.Minute},
-		{name: "derived: idle term", sendFile: time.Second, want: 15 * time.Second}, // 1.5*(2*4s + 2s)
+		{name: "derived: send_file_time", sendFile: 5 * time.Minute, want: 7*time.Minute + 30*time.Second}, // 1.5*5m
+		{name: "derived: idle term", sendFile: time.Second, want: 15 * time.Second},                        // 1.5*(2*4s + 2s)
 		{name: "negative", rx: -time.Second, wantErr: true},
 		{name: "too small", rx: 15 * time.Second, wantErr: true}, // 2/3*15s == 2*4s + 2s
 		{name: "smallest", rx: 16 * time.Second, sendFile: time.Minute, want: 16 * time.Second},

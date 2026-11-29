@@ -197,6 +197,7 @@ For convenience, a table that summarizes target metrics follows below.
 | `stream.out.size` | `stream_out_bytes` | size | intra-cluster streaming communications: total cumulative size (bytes) of all transmitted objects | default |
 | `stream.in.n` | `stream_in_count` | counter | intra-cluster streaming communications: number of received objects | default |
 | `stream.in.size` | `stream_in_bytes` | size | intra-cluster streaming communications: total cumulative size (bytes) of all received objects | default |
+| `err.stream.in.slow.peer.n` | `err_stream_in_slow_peer_count` | counter | intra-cluster streaming communications: number of receive requests aborted upon read deadline (peer sending below minimum transfer rate; see transport.rx_timeout) | default |
 | `dl.size` | `dl_bytes` | size | total downloaded size (bytes) | default |
 | `dl.ns.total` | `dl_ns_total` | total | total downloading time (nanoseconds) | default |
 | `lcache.collision.n` | `lcache_collision_count` | counter | number of LOM cache collisions (core, internal) | default |

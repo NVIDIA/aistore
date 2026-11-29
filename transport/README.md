@@ -83,7 +83,7 @@ Since v5.3, receive endpoints can opt into the Rx timeout - a sliding read deadl
 
 **The Rx timeout enforces a minimum transfer rate on reads in progress - the same 64 KiB/s as GET (see [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate)). Time between reads, including local processing, does not count. Waiting for the next object header is a read in progress and can time out. It sets no limit on object size or total object, request, connection, or stream duration.**
 
-On entry to each request-body `Read`, the receiver checks the remaining window. When less than `2W/3` remains, it advances the deadline to `now + W`, so a blocked read gets at least `2W/3`. Each read is limited to the renewal size for that time, `2W/3 x 64 KiB/s`, capped at 64 MiB - 12.5 MiB at the default 5m window. Unlike GET, short Rx windows have no 1 MiB minimum read size; rounding up would require a higher transfer rate. Above a 25.6m window, the 64 MiB cap lowers the minimum transfer rate.
+On entry to each request-body `Read`, the receiver checks the remaining window. When less than `2W/3` remains, it advances the deadline to `now + W`, so a blocked read gets at least `2W/3`. Each read is limited to the renewal size for that time, `2W/3 x 64 KiB/s`, capped at 64 MiB - 18.75 MiB with the default window (`timeout.send_file_time` 5m), same as the GET renewal size. Unlike GET, short Rx windows have no 1 MiB minimum read size; rounding up would require a higher transfer rate. Above a 25.6m window, the 64 MiB cap lowers the minimum transfer rate.
 
 The limit matters because a read returns only after the layers underneath have what they need: HTTP chunked decoding fills the read buffer up to the end of the current chunk, and TLS assembles a whole record (up to 16 KiB). Either can take many socket reads under one deadline. A sender at or above the minimum transfer rate always completes a read in time; a much slower one can still pass - transfer units are typically far smaller than the renewal size - but is not guaranteed to.
 
@@ -94,10 +94,10 @@ The deadline also imposes no timer on local processing between reads. With the H
 `transport.rx_timeout` selects `W`, snapshotted when the receiving request starts. Zero derives the window from the current configuration:
 
 ```text
-W = max(timeout.send_file_time, 3 * (transport.idle_teardown + tick))
+W = 1.5 * max(timeout.send_file_time, 2 * (transport.idle_teardown + tick))
 ```
 
-Here `tick` is the stream collector's one-second tick. Lazy renewal leaves a blocked read approximately `2W/3` to `W` before expiry. The derived window includes room for normal sender idle teardown; an explicit positive value is validated against that allowance as well. A healthy idle request should end normally on the sender before its read deadline expires, allowing the next send to reopen the request on the same logical stream.
+Here `tick` is the stream collector's one-second tick. With the 1.5 factor, a blocked read gets at least `timeout.send_file_time` - no less than the backend read deadline allows when the sender relays a remote source (e.g., copying a remote bucket) straight into the stream. An explicit `transport.rx_timeout` below `1.5 * timeout.send_file_time` can be stricter than that. Lazy renewal leaves a blocked read approximately `2W/3` to `W` before expiry. The derived window includes room for normal sender idle teardown; an explicit positive value is validated against that allowance as well. A healthy idle request should end normally on the sender before its read deadline expires, allowing the next send to reopen the request on the same logical stream.
 
 ## Closing and completions
 

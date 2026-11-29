@@ -964,9 +964,12 @@ type (
 		// applies to data movers that enable it (see bundle.Extra.UseRxTimeout)
 		// - minimum transfer rate XferMinRate per read in progress (max read size: 2/3 window * XferMinRate,
 		//   capped at XferMaxRenew); time between reads does not count
-		// - 0 (default): derived at use, max(timeout.send_file_time, 1.5 * (2*idle_teardown + 2s))
+		// - 0 (default): derived at use, 1.5 * max(timeout.send_file_time, 2*idle_teardown + 2s) -
+		//                a blocked read gets at least send_file_time, same as the backend read deadline
+		//                of a remote source relayed by the sender (e.g., copying a remote bucket)
 		// - otherwise:   2/3 of the value must exceed 2*idle_teardown + 2s (a healthy idle request may
-		//                stay open that long before the sender ends it)
+		//                stay open that long before the sender ends it); below 1.5 * send_file_time,
+		//                may be stricter than the backend read deadline of a relayed remote source
 		// - to effectively disable, set a large value, e.g. 1h
 		// see ../transport/README.md#stream-lifecycle-and-read-deadlines
 		RxTimeout cos.Duration `json:"rx_timeout,omitempty"`
@@ -3312,8 +3315,8 @@ func (c *TransportConf) rxTimeout(sendFile time.Duration) time.Duration {
 	if d := c.RxTimeout.D(); d > 0 {
 		return d
 	}
-	idle := c.rxIdle()
-	return max(sendFile, idle+idle/2)
+	d := max(sendFile, c.rxIdle())
+	return d + d/2
 }
 
 func (c *TransportConf) Validate() (err error) {

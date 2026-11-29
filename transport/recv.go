@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"runtime"
 	"strconv"
@@ -133,7 +134,12 @@ func RxAnyStream(w http.ResponseWriter, r *http.Request) {
 	err = it.rxloop(mm)
 	it.cleanup(mm)
 
-	if !cos.IsOkEOF(err) {
+	switch {
+	case cos.IsOkEOF(err):
+	case cmn.IsErrSlowSendingPeer(err): // (not it.rx.err - an earlier callback error takes precedence)
+		it.slowPeer(err)
+		cmn.WriteErr(w, r, err, http.StatusRequestTimeout, 1 /*silent*/)
+	default:
 		cmn.WriteErr(w, r, err)
 	}
 }
@@ -176,6 +182,12 @@ func (it *iterator) cleanup(mm *memsys.MMSA) {
 }
 
 func (it *iterator) Read(p []byte) (n int, err error) { return it.body.Read(p) }
+
+// peer sending below minimum transfer rate: count and (sparsely) log
+func (it *iterator) slowPeer(err error) {
+	g.tstats.Inc(cos.ErrStreamsInSlowPeerCount)
+	cmn.SparseWarn(cos.ModTransport, g.tstats.Get(cos.ErrStreamsInSlowPeerCount), "(receive)", it.loghdr, "err:", err)
+}
 
 func (it *iterator) rxloop(mm *memsys.MMSA) (err error) {
 	for err == nil {
@@ -492,6 +504,9 @@ func (r *rxtout) Read(p []byte) (n int, err error) {
 	}
 	n, err = r.body.Read(p)
 	if err != nil && err != io.EOF {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			err = cmn.NewErrSlowSendingPeer(err, r.tout, int64(r.size))
+		}
 		r.err = err
 	}
 	return n, err

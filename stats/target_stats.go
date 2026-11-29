@@ -158,6 +158,7 @@ const (
 	_ = cos.StreamsOutObjSize
 	_ = cos.StreamsInObjCount
 	_ = cos.StreamsInObjSize
+	_ = cos.ErrStreamsInSlowPeerCount
 )
 
 // variable label used for prometheus disk metrics
@@ -497,6 +498,11 @@ func (r *Trunner) RegMetrics(snode *meta.Snode) {
 	r.reg(snode, cos.StreamsInObjSize, KindSize,
 		&Extra{
 			Help: "intra-cluster streaming communications: total cumulative size (bytes) of all received objects",
+		},
+	)
+	r.reg(snode, cos.ErrStreamsInSlowPeerCount, KindCounter,
+		&Extra{
+			Help: "intra-cluster streaming communications: number of receive requests aborted upon read deadline (peer sending below minimum transfer rate; see transport.rx_timeout)",
 		},
 	)
 

@@ -5,6 +5,7 @@
 package transport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 
 	"github.com/pierrec/lz4/v4"
@@ -886,27 +888,85 @@ func TestRxTimeoutIdleReopen(t *testing.T) {
 
 // minimum transfer rate: one HTTP chunk carries the object; chunked decoding fills each read
 // from many socket reads under one deadline (see newRxtout)
+type rxSlowPeerStats struct {
+	cos.StatsUpdater
+	cnt atomic.Int64
+}
+
+func (s *rxSlowPeerStats) Inc(name string) {
+	if name == cos.ErrStreamsInSlowPeerCount {
+		s.cnt.Add(1)
+	}
+}
+
+func (s *rxSlowPeerStats) Get(name string) int64 {
+	if name == cos.ErrStreamsInSlowPeerCount {
+		return s.cnt.Load()
+	}
+	return s.StatsUpdater.Get(name)
+}
+
 func TestRxTimeoutChunkProgress(t *testing.T) {
 	const window = 600 * time.Millisecond // blocked read: >= 400ms
+	readAll := func(r io.Reader, size int) (int64, error) {
+		n, err := io.ReadFull(r, make([]byte, size))
+		return int64(n), err
+	}
 	t.Run("above", func(t *testing.T) {
 		// 2KiB every 20ms (100KiB/s): one 128KiB read must split at the cap to avoid timing out
-		n, err := rxTestChunked(t, window, 128*cos.KiB, 2*cos.KiB, 20*time.Millisecond)
-		if err != nil || n != 128*cos.KiB {
-			t.Fatalf("progress above the rate: received %d/%d, err=%v", n, 128*cos.KiB, err)
+		n, status, err := rxTestChunked(t, window, 128*cos.KiB, 2*cos.KiB, 20*time.Millisecond, readAll)
+		if err != nil || n != 128*cos.KiB || status != http.StatusOK {
+			t.Fatalf("progress above the rate: received %d/%d, HTTP %d, err=%v", n, 128*cos.KiB, status, err)
 		}
 	})
 	t.Run("below", func(t *testing.T) {
+		stats := rxTestSlowPeerStats(t)
+
 		// 128B every 75ms (~1.7KiB/s): filling a 4KiB read takes ~2.4s
-		n, err := rxTestChunked(t, window, 4*cos.KiB, 128, 75*time.Millisecond)
+		n, status, err := rxTestChunked(t, window, 4*cos.KiB, 128, 75*time.Millisecond, readAll)
 		var timeoutErr net.Error
 		if !errors.As(err, &timeoutErr) || !timeoutErr.Timeout() || n >= 4*cos.KiB {
 			t.Fatalf("progress below the rate: received %d/%d, err=%v (want timeout)", n, 4*cos.KiB, err)
 		}
+		if !cmn.IsErrSlowSendingPeer(err) || status != http.StatusRequestTimeout {
+			t.Fatalf("expected slow sending peer and HTTP %d, got HTTP %d, err=%v", http.StatusRequestTimeout, status, err)
+		}
+		if cnt := stats.cnt.Load(); cnt != 1 {
+			t.Fatalf("%s = %d, want 1", cos.ErrStreamsInSlowPeerCount, cnt)
+		}
+	})
+	t.Run("local-error-first", func(t *testing.T) {
+		stats := rxTestSlowPeerStats(t)
+
+		// destination write fails first (e.g., ENOSPC); draining the rest then times out
+		errLocal := errors.New("no space left on device")
+		_, status, err := rxTestChunked(t, window, 4*cos.KiB, 128, 75*time.Millisecond, func(r io.Reader, _ int) (int64, error) {
+			cos.DrainReader(r)
+			return 0, errLocal
+		})
+		if err != errLocal || status == http.StatusRequestTimeout {
+			t.Fatalf("expected the original error and HTTP status other than %d, got HTTP %d, err=%v",
+				http.StatusRequestTimeout, status, err)
+		}
+		if cnt := stats.cnt.Load(); cnt != 0 {
+			t.Fatalf("%s = %d, want 0 (the callback's error takes precedence)", cos.ErrStreamsInSlowPeerCount, cnt)
+		}
 	})
 }
 
+func rxTestSlowPeerStats(t *testing.T) *rxSlowPeerStats {
+	orig := g.tstats
+	stats := &rxSlowPeerStats{StatsUpdater: orig}
+	g.tstats = stats
+	t.Cleanup(func() { g.tstats = orig })
+	return stats
+}
+
 // send one object in a single HTTP chunk over a raw connection; trickle its payload
-func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every time.Duration) (int64, error) {
+// - read: receive callback body
+// - return its result and the HTTP status, once the request has ended
+func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every time.Duration,
+	read func(io.Reader, int) (int64, error)) (int64, int, error) {
 	t.Helper()
 	type result struct {
 		n   int64
@@ -915,6 +975,7 @@ func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every ti
 	var (
 		resCh   = make(chan result, 1)
 		started = make(chan struct{})
+		ended   = make(chan struct{})
 		name    = "rx-chunked-" + cos.GenTie()
 	)
 	err := Handle(name, func(_ *ObjHdr, reader io.Reader, err error) error {
@@ -925,8 +986,8 @@ func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every ti
 		rx := &reader.(*objReader).parent.rx
 		*rx = newRxtout(rx.body, rx.ctrl, window)
 		close(started)
-		n, err := io.ReadFull(reader, make([]byte, size))
-		resCh <- result{int64(n), err}
+		n, err := read(reader, size)
+		resCh <- result{n, err}
 		return err
 	}, true)
 	if err != nil {
@@ -937,7 +998,10 @@ func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every ti
 			t.Error(err)
 		}
 	})
-	ts := httptest.NewServer(http.HandlerFunc(RxAnyStream))
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		RxAnyStream(w, req)
+		close(ended)
+	}))
 	t.Cleanup(ts.Close)
 	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
 	if err != nil {
@@ -978,16 +1042,29 @@ func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every ti
 		fmt.Fprint(conn, "\r\n0\r\n\r\n")
 	}()
 
+	var r result
 	select {
-	case r := <-resCh:
-		if r.err == nil {
-			<-done // let the sender finish the HTTP chunk before closing the connection
-		}
-		return r.n, r.err
+	case r = <-resCh:
 	case <-time.After(10 * time.Second):
 		t.Fatal("read did not return")
 	}
-	return 0, nil
+	if r.err == nil {
+		<-done // let the sender finish the HTTP chunk
+	}
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not end")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return r.n, resp.StatusCode, r.err
 }
 
 func rxTestReceived(t *testing.T, received <-chan string, want string) {
