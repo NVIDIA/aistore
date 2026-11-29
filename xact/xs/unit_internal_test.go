@@ -480,6 +480,28 @@ func TestTCOPeerControl(t *testing.T) {
 		tassert.Fatalf(t, err != nil && err.Error() == cause && !xact.IsErrRecvAbortXact(err), "invalid abort cause: %v", err)
 	})
 
+	t.Run("txn-pages", func(t *testing.T) {
+		// list-then-copy: one txn, pages 2+ via continueTCO w/out BeginMsg (ref050724)
+		txn := cos.GenUUID()
+		r := newXact()
+		r.workCh = make(chan *cmn.TCOMsg, 4)
+		r.pend.m = make(map[string]*tcowi, 1)
+		page := func() *cmn.TCOMsg { return &cmn.TCOMsg{TxnUUID: txn} }
+
+		r.BeginMsg(page())
+		r.ContMsg(page()) // page 1
+		r.ContMsg(page()) // page 2, queued while page 1 runs
+		r.wiDone(txn)
+		tassert.Fatalf(t, r.pend.m[txn] != nil, "removed txn with a queued page")
+		r.wiDone(txn)
+		tassert.Fatalf(t, len(r.pend.m) == 0, "txn not removed after its last page")
+
+		r.ContMsg(page()) // page 3, after the work item was removed
+		tassert.Fatalf(t, r.pend.m[txn] != nil, "lost page of a removed txn")
+		r.wiDone(txn)
+		tassert.Fatalf(t, len(r.pend.m) == 0, "txn not removed after its last page")
+	})
+
 	t.Run("in-band", func(t *testing.T) {
 		for _, wid := range []string{"", cos.GenUUID()} {
 			r := newXact()

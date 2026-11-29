@@ -681,7 +681,20 @@ func loadCredentials(t *testing.T) (f func(*config.LoadOptions) error) {
 	case os.Getenv("AWS_PROFILE") != "":
 		f = config.WithSharedConfigProfile(os.Getenv("AWS_PROFILE"))
 	default:
-		t.Skip("Failed to load credentials, none of AWS_PROFILE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY are set")
+		// SDK default chain (e.g., ~/.aws default profile); skip only if it has no credentials
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cfg, err := config.LoadDefaultConfig(ctx)
+		if err == nil {
+			if cfg.Credentials == nil {
+				err = errors.New("no credentials provider")
+			} else {
+				_, err = cfg.Credentials.Retrieve(ctx)
+			}
+		}
+		if err != nil {
+			t.Skipf("Failed to load AWS credentials (none of AWS_PROFILE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY set; default chain: %v)", err)
+		}
 		f = func(*config.LoadOptions) error { return nil }
 	}
 	return f

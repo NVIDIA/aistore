@@ -57,6 +57,7 @@ type (
 		r   *XactTCO
 		msg *cmn.TCOMsg
 		lrp atomic.Int32
+		cnt int // queued and running messages (pages) of this work item
 	}
 	tcoCtlStats struct {
 		begin  atomic.Int64
@@ -210,10 +211,32 @@ func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) {
 func (r *XactTCO) ContMsg(msg *cmn.TCOMsg) {
 	r.IncPending()
 
+	r.pend.mtx.Lock()
+	wi, ok := r.pend.m[msg.TxnUUID]
+	if !ok {
+		// next page of the same work item after the previous one is done (ref050724)
+		wi = &tcowi{r: r, msg: msg}
+		r.pend.m[msg.TxnUUID] = wi
+	}
+	wi.cnt++
+	r.pend.mtx.Unlock()
+
 	l, c := len(r.workCh), cap(r.workCh)
 	r.chanFull.Check(l, c)
 
 	r.workCh <- msg
+}
+
+// remove the work item when its last queued message is done
+func (r *XactTCO) wiDone(txnUUID string) {
+	r.pend.mtx.Lock()
+	if wi, ok := r.pend.m[txnUUID]; ok {
+		wi.cnt--
+		if wi.cnt <= 0 {
+			delete(r.pend.m, txnUUID)
+		}
+	}
+	r.pend.mtx.Unlock()
 }
 
 func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
@@ -226,7 +249,7 @@ func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
 		if r.ErrCnt() > 0 {
 			return true // stop
 		}
-		nlog.Errorf("%s: expecting errors in %s, missing txn %q", core.T.String(), r.String(), msg.TxnUUID) // (unlikely)
+		nlog.Errorf("%s: expecting errors in %s, missing work item %q", core.T.String(), r.String(), msg.TxnUUID) // (unlikely)
 		return false
 	}
 
@@ -307,9 +330,7 @@ outer:
 		select {
 		case msg := <-r.workCh:
 			stop := r.doMsg(msg)
-			r.pend.mtx.Lock()
-			delete(r.pend.m, msg.TxnUUID)
-			r.pend.mtx.Unlock()
+			r.wiDone(msg.TxnUUID)
 			r.ctl.done.Inc()
 			r.DecPending()
 			if stop {
