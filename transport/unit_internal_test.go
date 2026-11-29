@@ -600,6 +600,73 @@ func TestRxTimeoutReadSize(t *testing.T) {
 	}
 }
 
+type rxtoutFailWriter struct {
+	http.ResponseWriter
+	err error
+}
+
+func (w *rxtoutFailWriter) SetReadDeadline(time.Time) error { return w.err }
+
+// failed renewal (e.g., connection closed): fail the read and keep the error (compare w/ GET wdlWriter)
+func TestRxTimeoutRenewError(t *testing.T) {
+	want := net.ErrClosed
+	body := strings.NewReader("x")
+	r := newRxtout(body, &rxtoutFailWriter{err: want}, time.Hour)
+	for range 2 {
+		if n, err := r.Read(make([]byte, 1)); n != 0 || err != want {
+			t.Fatalf("read after failed renewal: n=%d, err=%v, want %v", n, err, want)
+		}
+	}
+	if body.Len() != 1 {
+		t.Fatal("read the body after failed renewal")
+	}
+}
+
+// writer w/o read deadline support: proceed w/o Rx timeout (compare w/ GET initWdl)
+func TestRxTimeoutNotSupported(t *testing.T) {
+	name := "rx-unsupp-" + cos.GenTie()
+	received := make(chan string, 1)
+	err := Handle(name, func(_ *ObjHdr, reader io.Reader, err error) error {
+		if err != nil {
+			return err
+		}
+		defer FreeRecv(reader)
+		if rx := &reader.(*objReader).parent.rx; rx.ctrl != nil {
+			return errors.New("expecting no Rx timeout")
+		}
+		data, err := io.ReadAll(reader)
+		received <- string(data)
+		return err
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := Unhandle(name); err != nil {
+			t.Error(err)
+		}
+	})
+	// hide SetReadDeadline and Unwrap
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		RxAnyStream(struct{ http.ResponseWriter }{w}, req)
+	}))
+	t.Cleanup(ts.Close)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+ObjURLPath(name),
+		bytes.NewReader(rxTestFrame("unsupp", "abc", false)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	rxTestReceived(t, received, "abc")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP %d w/o read deadline support", resp.StatusCode)
+	}
+}
+
 func TestRxTimeoutReadError(t *testing.T) {
 	for _, want := range []error{&net.DNSError{IsTimeout: true}, io.ErrUnexpectedEOF, io.EOF} {
 		t.Run(want.Error(), func(t *testing.T) {
@@ -650,6 +717,9 @@ func TestRxTimeoutStalledPayload(t *testing.T) {
 					var timeoutErr net.Error
 					if !errors.As(err, &timeoutErr) || !timeoutErr.Timeout() {
 						t.Fatalf("payload error %v, want timeout", err)
+					}
+					if !cmn.IsErrSlowSendingPeer(err) {
+						t.Fatalf("payload error %v, want slow sending peer", err)
 					}
 				case <-time.After(5 * time.Second):
 					t.Fatal("stalled payload did not time out")

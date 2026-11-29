@@ -507,6 +507,8 @@ Disabling is not recommended. Without these deadlines, a stalled client can hold
 - window: `transport.rx_timeout` - zero (default) derives 1.5 x `timeout.send_file_time` (7.5m by default), extended if needed to cover sender idle teardown; a blocked read then gets at least `timeout.send_file_time` - the backend read deadline of a remote source that the sender relays (e.g., copying a remote bucket);
 - the rate applies only to reads in progress: time between reads does not count; waiting for the next object header does count, but a healthy idle request ends on the sender (`transport.idle_teardown`) before the window expires - the window is validated against that.
 
+Feature flag `Disable-GET-Deadline` does not apply: to effectively disable, set a large `transport.rx_timeout` (e.g., 1h).
+
 A stream request that misses the read deadline fails with `slow sending peer: read deadline exceeded (transport.rx_timeout window <window>, renewal size <renewal size>)`. Each such request is counted once in `err.stream.in.slow.peer.n` (Prometheus: `err_stream_in_slow_peer_count`) and logged (sparsely) on the receiving target; the data mover reports the failure through its job error counters. See [transport: stream lifecycle and read deadlines](/transport/README.md#stream-lifecycle-and-read-deadlines).
 
 ### Network settings

@@ -63,11 +63,14 @@ type (
 )
 
 type (
+	rdeadliner interface {
+		SetReadDeadline(time.Time) error // *http.response, *http.ResponseController
+	}
 	// Rx timeout: request body with one lazily refreshed read deadline for the entire request
 	// (headers, PDU framing, payload); see README.md#stream-lifecycle-and-read-deadlines
 	rxtout struct {
 		body     io.Reader // http.Request.Body
-		ctrl     *http.ResponseController
+		ctrl     rdeadliner
 		err      error         // sticky (non-EOF) read error
 		deadline time.Time     // current read deadline
 		tout     time.Duration // window (see cmn.TransportConf.RxTimeout)
@@ -161,14 +164,30 @@ func (h *handler) recv(hdr *ObjHdr, objReader io.Reader, err error) error {
 func (it *iterator) initBody(w http.ResponseWriter, r *http.Request) {
 	it.body = r.Body
 	if tout := cmn.Rom.RxTimeout(); it.handler.useRxTimeout && tout > 0 {
-		it.rx = newRxtout(r.Body, http.NewResponseController(w), tout)
-		it.body = &it.rx
+		it.initRx(w, r.Body, tout)
 	}
 	if compressionType := r.Header.Get(apc.HdrCompress); compressionType != "" {
 		debug.Assert(compressionType == apc.LZ4Compression)
 		it.lz4 = lz4.NewReader(it.body)
 		it.body = it.lz4
 	}
+}
+
+// initial read deadline: one window (compare w/ ais/tgtobj.go initWdl)
+// - net/http resets the read deadline for the next request (keep-alive safe)
+// - not supported (wrapped writer w/o Unwrap(), test recorder): proceed w/o Rx timeout
+func (it *iterator) initRx(w http.ResponseWriter, body io.Reader, tout time.Duration) {
+	// *http.response implements it directly - no allocation; otherwise, ResponseController to unwrap
+	rd, ok := w.(rdeadliner)
+	if !ok {
+		rd = http.NewResponseController(w)
+	}
+	rx := newRxtout(body, rd, tout)
+	if err := rx.renew(time.Now()); err != nil {
+		return
+	}
+	it.rx = rx
+	it.body = &it.rx
 }
 
 func (it *iterator) cleanup(mm *memsys.MMSA) {
@@ -479,7 +498,7 @@ func DrainAndFreeReader(r io.Reader) {
 // the renewal size for that time => minimum transfer rate cmn.XferMinRate, until clamped
 // (lower layers, e.g. HTTP chunked decoding and TLS records, may assemble a read
 // from many socket reads under one deadline)
-func newRxtout(body io.Reader, ctrl *http.ResponseController, tout time.Duration) rxtout {
+func newRxtout(body io.Reader, ctrl rdeadliner, tout time.Duration) rxtout {
 	// no GET-specific 1MiB floor (rounding up would require a higher rate)
 	size := int64((tout - tout/3).Seconds() * cmn.XferMinRate)
 	return rxtout{body: body, ctrl: ctrl, tout: tout, size: int(cos.ClampI64(size, 1, cmn.XferMaxRenew))}
@@ -493,11 +512,12 @@ func (r *rxtout) Read(p []byte) (n int, err error) {
 	if r.err != nil {
 		return 0, r.err
 	}
-	// refresh when less than 2/3 of the window remains (the initial zero deadline is always refreshed)
+	// refresh when less than 2/3 of the window remains (a zero deadline is always refreshed)
 	if now := time.Now(); r.deadline.Sub(now) < r.tout-r.tout/3 {
-		r.deadline = now.Add(r.tout)
-		erd := r.ctrl.SetReadDeadline(r.deadline)
-		debug.AssertNoErr(erd)
+		if err = r.renew(now); err != nil {
+			r.err = err // e.g., connection closed (compare w/ ais/tgtobj.go wdlWriter)
+			return 0, err
+		}
 	}
 	if len(p) > r.size {
 		p = p[:r.size]
@@ -510,4 +530,13 @@ func (r *rxtout) Read(p []byte) (n int, err error) {
 		r.err = err
 	}
 	return n, err
+}
+
+func (r *rxtout) renew(now time.Time) error {
+	deadline := now.Add(r.tout)
+	if err := r.ctrl.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	r.deadline = deadline
+	return nil
 }
