@@ -43,15 +43,16 @@ func rgetstats(bp core.Backend, vlabs map[string]string, size, started int64) {
 // TODO:
 // - support RateLimitConf.Verbs, here and elsewhere
 // - `nat` with no respect to num-workers, ditto
-// - acquire: return on abort
 
 type tcrate struct {
-	src *cos.BurstRateLim
-	dst *cos.BurstRateLim
+	src     *cos.BurstRateLim
+	dst     *cos.BurstRateLim
+	abortCh <-chan error
 }
 
-func (rate *tcrate) init(src, dst *meta.Bck, nat int) {
+func (rate *tcrate) init(src, dst *meta.Bck, nat int, abortCh <-chan error) {
 	var err error
+	rate.abortCh = abortCh
 	rate.src, err = src.NewFrontendRateLim(nat)
 	if err == nil {
 		if dst != nil && dst.Props != nil { // destination may not exist
@@ -64,13 +65,12 @@ func (rate *tcrate) init(src, dst *meta.Bck, nat int) {
 	}
 }
 
-func (rate *tcrate) acquire() {
-	if rate.src != nil {
-		rate.src.RetryAcquire(time.Second)
+// return false iff aborted (on max wait proceed without a token)
+func (rate *tcrate) acquire() bool {
+	if rate.src != nil && !rate.src.RetryAcquire(time.Second, rate.abortCh) {
+		return false
 	}
-	if rate.dst != nil {
-		rate.dst.RetryAcquire(time.Second)
-	}
+	return rate.dst == nil || rate.dst.RetryAcquire(time.Second, rate.abortCh)
 }
 
 // in-band 'done' from a peer that predates T2T 'done' (v5.3): mixed-version jobs are not supported

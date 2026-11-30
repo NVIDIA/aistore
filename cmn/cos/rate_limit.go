@@ -370,12 +370,24 @@ func (brl *BurstRateLim) recompute(factor float64) {
 	brl.minBtwn = time.Duration(float64(brl.minBtwn) * factor)
 }
 
-// with exponential backoff
-func (brl *BurstRateLim) RetryAcquire(sleep time.Duration) {
+// with exponential backoff (false if aborted while waiting, no token on max wait)
+func (brl *BurstRateLim) RetryAcquire(sleep time.Duration, abortCh <-chan error) bool {
+	var timer *time.Timer
 	for ; sleep < DfltRateMaxWait; sleep += sleep >> 1 {
 		if brl.TryAcquire() {
-			return
+			return true
 		}
-		time.Sleep(sleep)
+		if timer == nil {
+			timer = time.NewTimer(sleep)
+			defer timer.Stop()
+		} else {
+			timer.Reset(sleep)
+		}
+		select {
+		case <-abortCh:
+			return false
+		case <-timer.C:
+		}
 	}
+	return true
 }

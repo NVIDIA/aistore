@@ -223,7 +223,7 @@ func (r *XactTCB) init(uuid, kind string, config *cmn.Config, smap *meta.Smap, n
 	toCname := args.BckTo.Cname(msg.Prepend)
 	r._name(fromCname, toCname, r.NumJoggers())
 
-	r.rate.init(args.BckFrom, args.BckTo, nat)
+	r.rate.init(args.BckFrom, args.BckTo, nat, r.ChanAbort())
 
 	if msg.Sync {
 		debug.Assert(msg.Prepend == "", msg.Prepend) // validated (cli, P)

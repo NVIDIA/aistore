@@ -2688,6 +2688,63 @@ func TestCopyBucketSlowPeer(t *testing.T) {
 	}
 }
 
+// abort must interrupt frontend token waits
+func TestCopyAbortRateLim(t *testing.T) {
+	const (
+		perObj    = time.Minute
+		abortWait = 10 * time.Second
+	)
+	var (
+		bckFrom       = cmn.Bck{Name: "cp-rl-from" + cos.GenTie(), Provider: apc.AIS}
+		bckTo         = cmn.Bck{Name: "cp-rl-to" + cos.GenTie(), Provider: apc.AIS}
+		proxyURL      = tools.RandomProxyURL(t)
+		bp            = tools.BaseAPIParams(proxyURL)
+		smap          = tools.GetClusterMap(t, proxyURL)
+		perTarget, rl = frontendRateLim(smap, perObj)
+		numPerTarget  = perTarget + 4
+	)
+	tools.CreateBucket(t, proxyURL, bckFrom, nil, true /*cleanup*/)
+	p, err := api.HeadBucket(bp, bckFrom, false /*don't add*/)
+	tassert.CheckFatal(t, err)
+	for _, tsi := range smap.Tmap.ActiveNodes() {
+		for i := range numPerTarget {
+			name := tools.GenerateObjectNameOnTarget(fmt.Sprintf("rl-%d-", i), bckFrom, smap, tsi)
+			tassert.CheckFatal(t, tools.PutObjRR(bp, bckFrom, name, cos.KiB, p.Cksum.Type))
+		}
+	}
+	tlog.Logfln("%s: %d objects and %d frontend tokens for each %v on each target", bckFrom.Cname(""),
+		numPerTarget, perTarget, time.Duration(perTarget)*perObj)
+	_, err = api.SetBucketProps(bp, bckFrom, &cmn.BpropsToSet{RateLimit: rl})
+	tassert.CheckFatal(t, err)
+
+	xid, err := api.CopyBucket(bp, bckFrom, bckTo, &apc.TCBMsg{})
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { tools.DestroyBucket(t, proxyURL, bckTo) })
+
+	args := &xact.ArgsMsg{ID: xid, Kind: apc.ActCopyBck, Timeout: time.Minute}
+	_, err = api.WaitForSnaps(bp, args, func(snaps xact.MultiSnap) (bool, bool, error) {
+		locObjs, outObjs, _ := snaps.ObjCounts(xid)
+		return locObjs+outObjs > 0, false, nil
+	})
+	tassert.CheckFatal(t, err)
+
+	tlog.Logfln("aborting %s[%s]", apc.ActCopyBck, xid)
+	started := time.Now()
+	tassert.CheckFatal(t, api.AbortXaction(bp, &xact.ArgsMsg{ID: xid}))
+
+	args.Timeout = abortWait
+	snaps, err := api.WaitForSnaps(bp, args, func(snaps xact.MultiSnap) (bool, bool, error) {
+		return allTargetsFinished(snaps, smap.CountActiveTs()), false, nil
+	})
+	tlog.Logfln("%s[%s]: %v from abort to finish on all targets", apc.ActCopyBck, xid, time.Since(started))
+	tassert.Fatalf(t, err == nil, "%s[%s] did not finish within %v after the abort: %v", apc.ActCopyBck, xid, abortWait, err)
+
+	for tid, ts := range snaps {
+		tassert.Errorf(t, len(ts) == 1 && ts[0].IsAborted() && ts[0].AbortErr == cmn.ErrXactUserAbort.Error(),
+			"%s[%s]: expected user abort on target %s", apc.ActCopyBck, xid, tid)
+	}
+}
+
 func testCopyBucketStats(t *testing.T, srcBck cmn.Bck, m *ioContext) {
 	dstBck := cmn.Bck{Name: "cpybck_dst" + cos.GenTie(), Provider: apc.AIS}
 

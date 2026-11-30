@@ -138,7 +138,7 @@ func (p *tcoFactory) Start() error {
 		return err
 	}
 	nat := smap.CountActiveTs()
-	r.rate.init(p.args.BckFrom, p.args.BckTo, nat)
+	r.rate.init(p.args.BckFrom, p.args.BckTo, nat, r.ChanAbort())
 
 	// TODO: add ETL capability to provide Size(transformed-result)
 	var sizePDU int32

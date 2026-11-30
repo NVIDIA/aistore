@@ -168,7 +168,7 @@ func (p *archFactory) Start() (err error) {
 	r.DemandBase.Init(p.UUID(), p.kind, p.Bck /*from*/, xact.IdleDefault)
 
 	nat := r.smap.CountActiveTs()
-	r.rate.init(p.Bck, nil /*source only*/, nat)
+	r.rate.init(p.Bck, nil /*source only*/, nat, r.ChanAbort())
 
 	if nat > 1 {
 		dmxtra := bundle.Extra{
@@ -837,7 +837,9 @@ func (wi *archwi) do(lom *core.LOM, lrit *lrit, _ []byte) {
 		}
 	}
 
-	wi.r.rate.acquire()
+	if !wi.r.rate.acquire() {
+		return
+	}
 
 	if coldGet {
 		// cold

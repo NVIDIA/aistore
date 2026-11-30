@@ -78,7 +78,11 @@ func (tc *copier) prepare(lom *core.LOM, bckTo *meta.Bck, msg *apc.TCBMsg, confi
 	}
 
 	// apply frontend rate-limit, if any
-	tc.rate.acquire()
+	if !tc.rate.acquire() {
+		err = tc.r.AbortErr()
+		debug.Assert(err != nil, tc.r.Name())
+		return nil, err
+	}
 
 	a = AllocCOI()
 	{

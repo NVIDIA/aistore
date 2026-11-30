@@ -59,7 +59,7 @@ type (
 		config *cmn.Config
 		msg    *apc.PrefetchMsg
 		xlabs  map[string]string
-		brl    *cos.BurstRateLim
+		rate   tcrate
 		pages  *lrpages // R-flow: designated target (DT) lists remote prefix
 		pebl   pebl
 		stats  prfStats
@@ -141,10 +141,11 @@ func newPrefetch(xargs *xreg.Args, kind string, bck *meta.Bck, args *xreg.Prefet
 	r.InitBase(context.Background(), xargs.UUID, kind, bck)
 
 	nat := smap.CountActiveTs()
-	r.brl, err = bck.NewFrontendRateLim(nat) // TODO: support RateLimitConf.Verbs - here and elsewhere; `nat` vs num-workers
+	r.rate.src, err = bck.NewFrontendRateLim(nat)
 	if err != nil {
 		return nil, err
 	}
+	r.rate.abortCh = r.ChanAbort()
 
 	if msg.NonRecurs {
 		lsflags = apc.LsNoRecursion
@@ -280,8 +281,8 @@ func (r *prefetch) do(lom *core.LOM, lrit *lrit, _ []byte) {
 	}
 
 	// apply frontend rate-limit, if any
-	if r.brl != nil {
-		r.brl.RetryAcquire(time.Second)
+	if !r.rate.acquire() {
+		return
 	}
 	if blobOK && size >= r.msg.BlobThreshold {
 		ecode, err = r.blobdl(lom, oa)
