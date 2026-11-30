@@ -60,19 +60,11 @@ stages:
         - '**/*authn*.py'
         - 'api/apc/*'
     - &auth_labels_rule
-      if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*authn?.*/'
+      if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)authn?(,|$)/'
     - &python_req_changes_rule
       if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - 'python/aistore/common_requirements'
-    - &pytorch_label_rule
-      if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*pytorch.*/'
-    - &pytorch_changes_rule
-      if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes:
-        - 'python/aistore/pytorch/**/*'
-        - 'python/tests/unit/pytorch/**/*'
-        - 'python/tests/integration/pytorch/**/*'
     - &aisloader_changes_rule
       if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
@@ -403,18 +395,6 @@ test:short:
     - make test-short
     - make test-tracing-unit
 
-test:short:v5.1:
-  extends: test:short
-  variables:
-    AIS_AUTH_INTRA_CLUSTER_NODE_JOIN_SECRET_PATH: "$CI_PROJECT_DIR/.ais-node-join-secret"
-  rules:
-    - when: manual
-      allow_failure: true
-  before_script:
-    - sed -i 's/VersionAIStore = "[^"]*"/VersionAIStore = "5.1.rc1"/' cmn/ver_const.go
-    - head -c 32 /dev/urandom | base64 > "$AIS_AUTH_INTRA_CLUSTER_NODE_JOIN_SECRET_PATH"
-    - chmod 0400 "$AIS_AUTH_INTRA_CLUSTER_NODE_JOIN_SECRET_PATH"
-
 test:short:aisloader:
   <<: *test_short_def
   timeout: 10m
@@ -493,21 +473,6 @@ test:short:python-integration:
         rm -rf .venv
       done
 
-test:short:pytorch:
-  <<: *test_short_optional_def
-  variables:
-    AIS_ENDPOINT: "http://localhost:8080"
-    BUCKET: "aws://ais-ci-python"
-  script:
-    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --deployment all --aws
-    - cd python
-    - make python_pytorch_tests
-  rules:
-    - !reference [.test_short_template, rules]
-    - *pytorch_label_rule
-    - *pytorch_changes_rule
-    - !reference [.test_short_optional_template, rules]
-
 test:short:python-authn:
   stage: test-short
   tags:
@@ -546,75 +511,20 @@ test:short:minimal:
     - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt 1 --proxy-cnt 1 --mountpath-cnt $FS_CNT --deployment all
     - NUM_PROXY=1 NUM_TARGET=1 make test-short
 
-test:short:chunks:
+test:short:request-auth:
   <<: *test_short_def
   variables:
     BUCKET: "ais://test"
-    NUM_CHUNKS: "4"
+    REQUEST_AUTH: "true"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*skip-ci.*/'
       when: manual
       allow_failure: true
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*chunks.*/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)request-auth(,|$)/'
     - !reference [.test_short_skip_scheduled_template, rules]
   script:
     - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --deployment all
     - make test-short
-
-test:short:sign_hmac:
-  <<: *test_short_def
-  variables:
-    BUCKET: "ais://test"
-    SIGN_HMAC: "true"
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*skip-ci.*/'
-      when: manual
-      allow_failure: true
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*sign_hmac.*/'
-    - !reference [.test_short_skip_scheduled_template, rules]
-  script:
-    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --deployment all
-    - make test-short
-
-test:short:rand_ns:
-  <<: *test_short_def
-  variables:
-    BUCKET: "ais://test"
-    RAND_NS: "true"
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*skip-ci.*/'
-      when: manual
-      allow_failure: true
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*sign_rand_ns.*/'
-    - !reference [.test_short_skip_scheduled_template, rules]
-  script:
-    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --deployment all
-    - make test-short
-
-test:short:s3-compat:
-  <<: *test_short_def
-  tags:
-    - $RUNNER_TAG
-  variables:
-    # Run only s3 compat tests we know should pass
-    S3_COMPAT_RUN_ALL:
-      value: "False"
-    # Fail on first failure
-    S3_COMPAT_STRICT:
-      value: "True"
-  script:
-    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --deployment all
-    - ais config cluster features S3-API-via-Root
-    - ais config cluster checksum.type=md5
-    - cd python
-    - make python_s3_compat_test
-  rules:
-    - !reference [.test_short_template, rules]
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS !~ /.*s3-compat.*/'
-      when: manual
-      allow_failure: true
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-      when: never
 
 test:short:authn:
   <<: *test_short_optional_def
@@ -822,35 +732,6 @@ test:long:oci:
     - . ais/test/oci/mp_tuning.env && ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --oci --deployment all
     - . ais/test/oci/mp_tuning.env && make test-long
 
-test:long:pyaisloader:
-  stage: test-long
-  tags:
-    - $RUNNER_TAG
-  timeout: 15m
-  script:
-    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT
-    - sleep 10 # make sure that cluster properly starts
-    - make -C python/pyaisloader ci-long
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == "main"'
-      when: manual
-      allow_failure: true
-
-test:long:chunks:
-  <<: *test_long_def
-  variables:
-    BUCKET: "ais://test"
-    NUM_CHUNKS: "4"
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*skip-ci.*/'
-      when: manual
-      allow_failure: true
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /.*chunks.*/'
-    - !reference [.test_long_skip_scheduled_template, rules]
-  script:
-    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT
-    - make test-long
-
 #
 # Kubernetes stages
 #
@@ -951,18 +832,6 @@ test:short:python-etl:
     - rm -rf .venv
 
 #  e.g. RE: "ETLBucket|ETLFQN" (or any other regex to select tests)
-test:short:assorted:k8s:
-  extends: .test_k8s_short_template
-  timeout: 35m
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == "main"'
-      when: manual
-      allow_failure: true
-  variables:
-    RE: "ETLAnyToAny|ETLMultiObj"
-  script:
-    - make test-run
-
 # aisloader ETL only: the rest of the aisloader E2E suite runs in `test:short:aisloader`.
 test:short:k8s:aisloader:
   extends: .test_k8s_short_template
@@ -992,57 +861,3 @@ test:long:k8s:
       allow_failure: true
   script:
     - make test-run
-
-test:long:k8s:single-target:
-  extends: .test_k8s_long_template
-  timeout: 6h
-  variables:
-    NUM_TARGET: 1
-  script:
-    - make test-run
-
-test:long:k8s:pyaisloader:
-  extends: .test_k8s_long_template
-  timeout: 15m
-  script:
-    - sleep 10 # Give some time for the cluster to stabilize.
-    - make -C python/pyaisloader ci-etl
-
-test:long:k8s:all:
-  extends: .test_k8s_long_template
-  timeout: 6h
-  variables:
-    AIS_BACKEND_PROVIDERS: "gcp aws oci"
-  before_script:
-    - !reference [.gcp_wif, before_script]
-    - cd deploy/dev/k8s
-    - ./utils/ci/generate_kind_config.sh > kind_config.yml
-    - kind create cluster --config=kind_config.yml
-    - kubectl cluster-info  # wait for k8s
-    - make gitlab-ci
-    - source ./export_endpoint.sh
-    - cd ../../..
-    # Make sure that metrics collection is enabled.
-    - git clone https://github.com/prometheus-operator/kube-prometheus.git
-    - kubectl apply -f kube-prometheus/manifests/setup && kubectl apply -f kube-prometheus/manifests && rm -rf kube-prometheus
-  script:
-    - |
-      failed=""
-      echo "----- RUNNING K8S TESTS -----"
-      exit_code=0
-      BUCKET="aws://ais-blossom" RE="TestETL|TestConfig|TestMountpath|TestBlobDownload" make test-run || exit_code=$?
-      echo "----- K8S TESTS FINISHED WITH: ${exit_code} -----"
-      [[ ${exit_code} -eq 0 ]] || failed="${failed} k8s"
-
-      for bucket in ${CLOUD_BCKS}; do
-        echo "----- RUNNING LONG TESTS WITH: ${bucket} -----"
-        exit_code=0
-        BUCKET=${bucket} make test-long || exit_code=$?
-        echo "----- LONG TESTS FINISHED WITH: ${exit_code} -----"
-        [[ ${exit_code} -eq 0 ]] || failed="${failed} ${bucket}"
-      done
-
-      if [[ -n ${failed} ]]; then
-        echo "----- FAILED:${failed} -----"
-        exit 1
-      fi

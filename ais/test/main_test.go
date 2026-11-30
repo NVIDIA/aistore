@@ -84,7 +84,7 @@ func TestMain(m *testing.M) {
 		goto fail
 	}
 
-	if err := setSignHMAC(); err != nil {
+	if err := setReqAuth(); err != nil {
 		goto fail
 	}
 
@@ -195,8 +195,8 @@ func setIOCtxChunksConf() (*ioCtxChunksConf, error) {
 	}, nil
 }
 
-func setSignHMAC() error {
-	s := os.Getenv(env.TestSignHMAC)
+func setReqAuth() error {
+	s := os.Getenv(env.TestReqAuth)
 	if s == "" {
 		return nil
 	}

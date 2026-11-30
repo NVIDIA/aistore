@@ -12,7 +12,7 @@ const (
 	TestNumTarget = "NUM_TARGET"
 	TestNumProxy  = "NUM_PROXY"
 	TestNumChunks = "NUM_CHUNKS"
-	TestSignHMAC  = "SIGN_HMAC"
+	TestReqAuth   = "REQUEST_AUTH" // enable intra-cluster request authentication (auth.intra_cluster.request_auth)
 	TestRandNs    = "RAND_NS"
 
 	// set this env var for runProviderTests to include erasure-coded-bucket test cases

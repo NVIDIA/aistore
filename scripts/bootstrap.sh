@@ -4,7 +4,7 @@
 #   NUM_TARGET   - number of targets in CI/local test cluster
 #   NUM_PROXY    - number of proxies in CI/local test cluster
 #   NUM_CHUNKS   - when >0, number of PUT chunks for io contexts
-#   SIGN_HMAC    - when "true", enables redirect HMAC signing
+#   REQUEST_AUTH - when "true", enables intra-cluster request authentication (auth.intra_cluster.request_auth)
 #   RAND_NS      - when "true", generate buckets with random namespaces, e.g.: `ais://#ns123/bucket1`, `s3://#ns456/bucket2`, etc.
 #   TEST_TAGS    - additional Go build tags used by integration tests
 # See also:
