@@ -1334,6 +1334,7 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 			writeXid(w, xid)
 		} else if xs.IsErrBlobDlAdmission(err) {
 			ecode = http.StatusTooManyRequests // (explicit ecode: WriteErr skips type-based status)
+			err = cmn.NewErrTooManyRequests(err, ecode)
 		}
 	case apc.ActMptUpload:
 		lom := &core.LOM{ObjName: apireq.items[1]}

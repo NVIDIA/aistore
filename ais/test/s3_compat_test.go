@@ -1678,7 +1678,7 @@ func testOCICopyAttributes(t *testing.T, client *s3.Client, src string, data []b
 func testOCIBlobAttributes(t *testing.T, client *s3.Client, objName string, data []byte) {
 	t.Helper()
 	tassert.CheckFatal(t, api.EvictObject(baseParams, cliBck, objName))
-	xid, err := api.BlobDownload(baseParams, cliBck, objName, &apc.BlobMsg{
+	xid, err := blobDownload(baseParams, cliBck, objName, &apc.BlobMsg{
 		FullSize: int64(len(data)), ChunkSize: cmn.ChunkSizeMin, NumWorkers: 4,
 	})
 	tassert.CheckFatal(t, err)

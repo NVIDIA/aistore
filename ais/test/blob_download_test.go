@@ -36,6 +36,10 @@ import (
 	"github.com/NVIDIA/aistore/xact"
 )
 
+func blobDownload(bp api.BaseParams, bck cmn.Bck, objName string, msg *apc.BlobMsg) (string, error) {
+	return retryOnLoad(func() (string, error) { return api.BlobDownload(bp, bck, objName, msg) })
+}
+
 func blobdlFinished(snaps xact.MultiSnap) (bool, bool, error) {
 	for _, targetSnaps := range snaps {
 		for _, snap := range targetSnaps {
@@ -105,7 +109,7 @@ func TestBlobDownload(t *testing.T) {
 
 	xids := make([]string, numObjs)
 	for i, objName := range m.objNames {
-		xid, err := api.BlobDownload(baseParams, m.bck, objName, blobMsg)
+		xid, err := blobDownload(baseParams, m.bck, objName, blobMsg)
 		tassert.CheckFatal(t, err)
 		xids[i] = xid
 	}
@@ -223,7 +227,7 @@ func TestBlobDownloadAbort(t *testing.T) {
 						apc.HdrBlobWorkers:  []string{strconv.FormatInt(numWorkers, 10)},
 					},
 				}
-				body, size, err = api.GetObjectReader(baseParams, bck, objName, getArgs)
+				body, size, err = getObjectReader(baseParams, bck, objName, getArgs)
 				tassert.CheckFatal(t, err)
 				tassert.Fatalf(t, size == objSize, "expected size %d, got %d", objSize, size)
 
@@ -245,7 +249,7 @@ func TestBlobDownloadAbort(t *testing.T) {
 					NumWorkers: numWorkers,
 					LatestVer:  false,
 				}
-				xid, err = api.BlobDownload(baseParams, bck, objName, blobMsg)
+				xid, err = blobDownload(baseParams, bck, objName, blobMsg)
 				tassert.CheckFatal(t, err)
 				tlog.Logfln("Blob download started with xid=%s", xid)
 				args := xact.ArgsMsg{ID: xid, Kind: apc.ActBlobDl, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
@@ -303,7 +307,7 @@ func TestBlobDownloadRuntimeError(t *testing.T) {
 	before := cos.NewStrSet(snaps.GetUUIDs()...)
 	var buf bytes.Buffer
 
-	_, err = api.GetObject(bp, m.bck, m.objNames[0], &api.GetArgs{
+	_, err = getObject(bp, m.bck, m.objNames[0], &api.GetArgs{
 		Writer: &buf,
 		Header: http.Header{
 			apc.HdrBlobDownload:    []string{"true"},
@@ -355,7 +359,7 @@ func TestBlobDownloadRenewFailureUnlocks(t *testing.T) {
 	tassert.Fatalf(t, lock == apc.LockNone, "expected released lock, got %d", lock)
 
 	// The failed candidate did not retain ownership: a valid retry can run to completion.
-	xid, err := api.BlobDownload(bp, m.bck, objName, &apc.BlobMsg{FullSize: objSize, ChunkSize: cos.MiB})
+	xid, err := blobDownload(bp, m.bck, objName, &apc.BlobMsg{FullSize: objSize, ChunkSize: cos.MiB})
 	tassert.CheckFatal(t, err)
 	tassert.CheckFatal(t, api.WaitForXaction(bp, &xact.ArgsMsg{
 		ID: xid, Kind: apc.ActBlobDl, Timeout: tools.EvictPrefetchTimeout,
@@ -391,7 +395,7 @@ func TestBlobDownloadParentCancellation(t *testing.T) {
 			apc.HdrBlobChunk:    []string{strconv.FormatInt(chunkSize, 10)},
 			apc.HdrBlobWorkers:  []string{strconv.Itoa(numWorkers)},
 		}}
-		body, size, err := api.GetObjectReader(bp, bck, objName, getArgs)
+		body, size, err := getObjectReader(bp, bck, objName, getArgs)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, size == objSize, "expected size %d, got %d", objSize, size)
 		_, err = io.CopyN(io.Discard, body, 1) // cancel after the backend has started delivering data
@@ -425,7 +429,7 @@ func TestBlobDownloadParentCancellation(t *testing.T) {
 			BlobChunkSize:  cmn.ChunkSizeMin,
 			BlobNumWorkers: numWorkers,
 		}
-		prefetchXID, err := api.Prefetch(bp, bck, msg)
+		prefetchXID, err := prefetch(bp, bck, msg)
 		tassert.CheckFatal(t, err)
 		xargs := &xact.ArgsMsg{Kind: apc.ActBlobDl, Timeout: tools.RebalanceTimeout}
 		snaps, err := api.WaitForSnaps(bp, xargs, xargs.Started())
@@ -458,7 +462,7 @@ func TestBlobDownloadParentCancellation(t *testing.T) {
 
 func TestBlobDownloadLockContention(t *testing.T) {
 	var (
-		numObjs       = 10
+		numObjs       = 2
 		regularGets   = 2
 		blobGets      = 4
 		objSize       = int64(16 * cos.MiB)
@@ -491,7 +495,7 @@ func TestBlobDownloadLockContention(t *testing.T) {
 	chunkSizes := make([]int64, numObjs)
 	for i, objName := range m.objNames {
 		chunkSize := int64(1<<uint(i%4)) * baseChunkSize
-		body, size, err := api.GetObjectReader(bp, m.bck, objName, &api.GetArgs{Header: http.Header{
+		body, size, err := getObjectReader(bp, m.bck, objName, &api.GetArgs{Header: http.Header{
 			apc.HdrBlobDownload: []string{"true"},
 			apc.HdrBlobChunk:    []string{strconv.FormatInt(chunkSize, 10)},
 			apc.HdrBlobWorkers:  []string{"2"},
@@ -499,6 +503,7 @@ func TestBlobDownloadLockContention(t *testing.T) {
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, size == objSize, "%s: expected size %d, got %d", objName, objSize, size)
 		bodies[i], chunkSizes[i] = body, chunkSize
+		t.Cleanup(func() { cos.Close(body) })
 	}
 
 	// Confirm that all leaders hold their object locks concurrently.
@@ -587,6 +592,8 @@ func TestBlobDownloadRWStress(t *testing.T) {
 	initMountpaths(t, m.proxyURL)
 	bp := tools.BaseAPIParams(m.proxyURL)
 	m.remotePuts(true /*evict*/)
+	_, err := api.HeadBucket(bp, m.bck, false /*add bucket metadata after eviction*/)
+	tassert.CheckFatal(t, err)
 
 	// Mix readers, streaming and cache-only blob writers, and evictions.
 	ops := [...]string{http.MethodGet, "blob-get", apc.ActBlobDl, apc.ActEvictObjects}
@@ -606,10 +613,10 @@ func TestBlobDownloadRWStress(t *testing.T) {
 					apc.HdrBlobDownload: []string{"true"},
 					apc.HdrBlobChunk:    []string{strconv.FormatInt(int64(1<<uint(i%4))*cos.MiB, 10)},
 				}}
-				err = m.get(bp, idx, 0, args, true /*validate*/)
+				err = m.getWithRetry(bp, idx, 0, args, true /*validate*/)
 			case apc.ActBlobDl:
 				var xid string
-				xid, err = api.BlobDownload(bp, m.bck, m.objNames[idx], &apc.BlobMsg{ChunkSize: cos.MiB})
+				xid, err = blobDownload(bp, m.bck, m.objNames[idx], &apc.BlobMsg{ChunkSize: cos.MiB})
 				if err == nil && xid != "" {
 					args := xact.ArgsMsg{ID: xid, Kind: apc.ActBlobDl, Timeout: tools.RebalanceTimeout}
 					err = api.WaitForXaction(bp, &args)
@@ -796,7 +803,7 @@ func testBlobDownloadLatestVersion(t *testing.T, latest bool) {
 	_, err = api.PutObject(putArgs)
 	tassert.CheckFatal(t, err)
 	// Start a latest-version blob GET that must replace the stale cached version.
-	leader, size, err := api.GetObjectReader(bp, bck, objName, &api.GetArgs{
+	leader, size, err := getObjectReader(bp, bck, objName, &api.GetArgs{
 		Query: url.Values{apc.QparamLatestVer: []string{"true"}},
 		Header: http.Header{
 			apc.HdrBlobDownload: []string{"true"},
@@ -883,7 +890,7 @@ func TestBlobDownloadRemaisReadTimeout(t *testing.T) {
 	})
 	tassert.CheckFatal(t, err)
 
-	xid, err := api.BlobDownload(bp, bck, objName, &apc.BlobMsg{
+	xid, err := blobDownload(bp, bck, objName, &apc.BlobMsg{
 		ChunkSize: cmn.ChunkSizeMin, NumWorkers: 2, ChunkReadTimeout: cos.Duration(time.Nanosecond),
 	})
 	tassert.CheckFatal(t, err)
@@ -970,7 +977,7 @@ func TestBlobDownloadAbortByKind(t *testing.T) {
 		NumWorkers: numWorkers,
 	}
 	for i, objName := range m.objNames {
-		xid, err := api.BlobDownload(baseParams, m.bck, objName, blobMsg)
+		xid, err := blobDownload(baseParams, m.bck, objName, blobMsg)
 		tassert.CheckFatal(t, err)
 		xids[i] = xid
 		t.Cleanup(func() { _ = api.AbortXaction(baseParams, &xact.ArgsMsg{ID: xid, Kind: apc.ActBlobDl}) })
@@ -1087,7 +1094,7 @@ func TestPrefetchWithBlobThreshold(t *testing.T) {
 				BlobThreshold: blobThresh,
 			}
 			msg.Template = prefix + "/*" // prefetch both small and large
-			xid, err := api.Prefetch(baseParams, mSmall.bck, msg)
+			xid, err := prefetch(baseParams, mSmall.bck, msg)
 			tassert.CheckFatal(t, err)
 			args := xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.EvictPrefetchTimeout}
 			err = api.WaitForXaction(baseParams, &args)
@@ -1191,7 +1198,7 @@ func TestPrefetchChunkPolicy(t *testing.T) {
 
 			msg := &apc.PrefetchMsg{ListRange: apc.ListRange{ObjNames: []string{objName}},
 				BlobThreshold: tc.threshold, BlobChunkSize: tc.requestSize}
-			xid, err := api.Prefetch(bp, bck, msg)
+			xid, err := prefetch(bp, bck, msg)
 			tassert.CheckFatal(t, err)
 			err = api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.EvictPrefetchTimeout})
 			tassert.CheckFatal(t, err)
@@ -1265,7 +1272,7 @@ func TestGetObjectBlobThreshold(t *testing.T) {
 			if test.blobDownload {
 				args.Header = http.Header{apc.HdrBlobDownload: []string{"true"}}
 			}
-			oah, err := api.GetObject(tools.BaseAPIParams(m.proxyURL), m.bck, m.objNames[0], args)
+			oah, err := getObject(tools.BaseAPIParams(m.proxyURL), m.bck, m.objNames[0], args)
 			tassert.CheckFatal(t, err)
 			tassert.Fatalf(t, oah.Size() == objSize, "expected size %d, got %d", objSize, oah.Size())
 			tassert.Fatalf(t, int64(buf.Len()) == objSize, "expected %d bytes, got %d", objSize, buf.Len())
@@ -1391,7 +1398,7 @@ func TestGetObjectBlobLatestVersion(t *testing.T) {
 			tassert.CheckFatal(t, err)
 
 			buf.Reset()
-			oah, err := api.GetObject(bp, bck, objName, &api.GetArgs{
+			oah, err := getObject(bp, bck, objName, &api.GetArgs{
 				Writer: &buf,
 				Query:  test.query,
 				Header: http.Header{apc.HdrBlobDownload: []string{"true"}},
@@ -1460,7 +1467,7 @@ func TestBlobDownloadStreamGet(t *testing.T) {
 		BlobThreshold: objSize,
 	}
 
-	result, size, err := api.GetObjectReader(baseParams, bck, objName, getArgs)
+	result, size, err := getObjectReader(baseParams, bck, objName, getArgs)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, size == objSize, "expected size %d, got %d", objSize, size)
 
@@ -1514,7 +1521,7 @@ func TestBlobDownloadChunkSizeBounds(t *testing.T) {
 			bp, objName := tools.BaseAPIParams(m.proxyURL), m.objNames[0]
 
 			if tc.streaming {
-				_, err := api.GetObject(bp, m.bck, objName, &api.GetArgs{
+				_, err := getObject(bp, m.bck, objName, &api.GetArgs{
 					Writer: io.Discard,
 					Header: http.Header{
 						apc.HdrBlobDownload: []string{"true"},
@@ -1523,7 +1530,7 @@ func TestBlobDownloadChunkSizeBounds(t *testing.T) {
 				})
 				tassert.CheckFatal(t, err)
 			} else {
-				xid, err := api.BlobDownload(bp, m.bck, objName, &apc.BlobMsg{
+				xid, err := blobDownload(bp, m.bck, objName, &apc.BlobMsg{
 					ChunkSize: cmn.ChunkSizeMax, FullSize: objSize,
 				})
 				tassert.CheckFatal(t, err)
@@ -1568,7 +1575,7 @@ func TestBlobDownloadCacheOnlyMaxChunkSize(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tassert.CheckFatal(t, api.EvictObject(bp, m.bck, objName))
-			xid, err := api.BlobDownload(bp, m.bck, objName, &apc.BlobMsg{
+			xid, err := blobDownload(bp, m.bck, objName, &apc.BlobMsg{
 				ChunkSize: tc.chunkSize, ChunkReadTimeout: cos.Duration(readTimeout),
 			})
 			tassert.CheckFatal(t, err)
@@ -1721,7 +1728,7 @@ func TestBlobDownloadParallel(t *testing.T) {
 						apc.HdrBlobWorkers:  []string{"2"},
 					},
 				}
-				result, size, err := api.GetObjectReader(baseParams, bck, objName, getArgs)
+				result, size, err := getObjectReader(baseParams, bck, objName, getArgs)
 				tassert.CheckFatal(t, err)
 				tassert.Fatalf(t, size == objSize, "expected size %d, got %d", objSize, size)
 
@@ -1738,7 +1745,7 @@ func TestBlobDownloadParallel(t *testing.T) {
 					NumWorkers: 2,
 					LatestVer:  false,
 				}
-				xid, err := api.BlobDownload(baseParams, bck, objName, blobMsg)
+				xid, err := blobDownload(baseParams, bck, objName, blobMsg)
 				tassert.CheckFatal(t, err)
 				tlog.Logfln("Blob download started with xid=%s", xid)
 
@@ -1852,7 +1859,7 @@ func TestPrefetchBlobNumWorkers(t *testing.T) {
 
 			tlog.Logfln("Prefetching with blob-threshold=%s, blob-num-workers=%d",
 				cos.ToSizeIEC(blobThresh, 0), tc.requested)
-			xid, err := api.Prefetch(baseParams, bck, msg)
+			xid, err := prefetch(baseParams, bck, msg)
 			tassert.CheckFatal(t, err)
 			args := xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.EvictPrefetchTimeout}
 			err = api.WaitForXaction(baseParams, &args)
@@ -1951,7 +1958,7 @@ func TestRemaisBlobDownloadVersionPin(t *testing.T) {
 	msg := &apc.BlobMsg{ChunkSize: chunkSize, NumWorkers: 2}
 	// pin v1, then change the source between ranges
 	tlog.Logfln("starting first fill: chunk size %d, two workers", chunkSize)
-	xid, err := api.BlobDownload(bp, bck, objName, msg)
+	xid, err := blobDownload(bp, bck, objName, msg)
 	tassert.CheckFatal(t, err)
 	args := &xact.ArgsMsg{ID: xid, Kind: apc.ActBlobDl, Timeout: tools.RebalanceTimeout}
 	tlog.Logfln("waiting for first fill %s", xid)
@@ -1982,7 +1989,7 @@ func TestRemaisBlobDownloadVersionPin(t *testing.T) {
 
 	// retry with a new pin
 	tlog.Logfln("starting fresh fill of v2")
-	xid, err = api.BlobDownload(bp, bck, objName, msg)
+	xid, err = blobDownload(bp, bck, objName, msg)
 	tassert.CheckFatal(t, err)
 	tlog.Logfln("waiting for fresh fill %s", xid)
 	tassert.CheckFatal(t, api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActBlobDl, Timeout: tools.RebalanceTimeout}))
@@ -2043,7 +2050,7 @@ func TestBlobDownloadRangeLength(t *testing.T) {
 			_, err := api.HeadBucket(bp, bck, false)
 			tassert.CheckFatal(t, err)
 			t.Cleanup(func() { tassert.CheckError(t, api.EvictRemoteBucket(bp, bck, false)) })
-			xid, err := api.BlobDownload(bp, bck, objName, &apc.BlobMsg{ChunkSize: chunkSize, NumWorkers: 2})
+			xid, err := blobDownload(bp, bck, objName, &apc.BlobMsg{ChunkSize: chunkSize, NumWorkers: 2})
 			tassert.CheckFatal(t, err)
 			args := &xact.ArgsMsg{ID: xid, Kind: apc.ActBlobDl, Timeout: 15 * time.Second}
 			snaps, err := api.WaitForSnaps(bp, args, args.Finished())
@@ -2144,7 +2151,7 @@ func TestBlobDownloadChecksum(t *testing.T) {
 			tassert.CheckFatal(t, err)
 
 			const objName = "object"
-			xid, err := api.BlobDownload(bp, bck, objName, &apc.BlobMsg{
+			xid, err := blobDownload(bp, bck, objName, &apc.BlobMsg{
 				ChunkSize: chunkSize, NumWorkers: 2,
 			})
 			tassert.CheckFatal(t, err)

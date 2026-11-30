@@ -648,7 +648,7 @@ func TestChunkingRWStress(t *testing.T) {
 				err = api.EvictObject(bp, objects.bck, src)
 				if err == nil || api.HTTPStatus(err) == http.StatusNotFound {
 					var xid string
-					xid, err = api.BlobDownload(bp, objects.bck, src, &apc.BlobMsg{
+					xid, err = blobDownload(bp, objects.bck, src, &apc.BlobMsg{
 						ChunkSize: chunkSize, FullSize: objSize,
 					})
 					if err == nil && xid != "" {

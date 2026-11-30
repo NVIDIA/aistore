@@ -387,7 +387,7 @@ func TestAuthRechunk(t *testing.T) {
 				bp.Token = ""
 			}
 
-			xid, err := api.RechunkBucket(bp, bck, &apc.RechunkMsg{})
+			xid, err := rechunkBucket(bp, bck, &apc.RechunkMsg{})
 			if err == nil && xid != "" {
 				_, err = api.WaitForXactionIC(aisBP, &xact.ArgsMsg{
 					ID: xid, Kind: apc.ActRechunk, Bck: bck, Timeout: time.Minute,

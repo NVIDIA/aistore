@@ -7,6 +7,7 @@ package xact_test
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -89,6 +91,29 @@ func TestTuneNumWorkers(t *testing.T) {
 			t.Fatalf("explicit large: expected workers <= sys cap %d, got %d", sysCap, n)
 		}
 	})
+}
+
+func TestTuneNumWorkersMemoryPressure(t *testing.T) {
+	mm := memsys.PageMM()
+	minFree := mm.MinFree
+	mm.MinFree = math.MaxUint64
+	t.Cleanup(func() { mm.MinFree = minFree })
+	for _, tc := range []struct {
+		name    string
+		workers int
+		retry   bool
+	}{
+		{"admission", 2, true},
+		{"invalid-workers", -2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := xact.TuneNumWorkers("test", tc.workers, 1)
+			tassert.Fatalf(t, err != nil, "expected worker rejection")
+			tassert.Errorf(t, cmn.IsErrXactAdmission(err) == tc.retry, "unexpected admission error type: %T (%v)", err, err)
+			tassert.Errorf(t, cmn.IsErrXactAdmission(fmt.Errorf("wrapped: %w", err)) == tc.retry, "lost wrapped admission error")
+			tassert.Errorf(t, !cmn.IsErrTooManyRequests(err), "worker admission returned an HTTP error: %T", err)
+		})
+	}
 }
 
 // TestBckJogRunnerVisitAll is a (numObjs × numWorkers) table-driven test.

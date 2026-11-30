@@ -257,6 +257,11 @@ type (
 		act string
 	}
 
+	ErrXactAdmission struct {
+		Xact   string
+		Reason string
+	}
+
 	ErrTooManyRequests struct {
 		err    error
 		status int // not (yet) used
@@ -1081,6 +1086,15 @@ func IsErrXactNonIC(err error) bool {
 	return ok
 }
 
+// ErrXactAdmission
+
+func (e *ErrXactAdmission) Error() string { return e.Xact + ": " + e.Reason }
+
+func IsErrXactAdmission(err error) bool {
+	_, ok := errors.AsType[*ErrXactAdmission](err)
+	return ok
+}
+
 // ErrTooManyRequests (429, 503)
 
 func NewErrTooManyRequests(err error, status int) *ErrTooManyRequests {
@@ -1487,7 +1501,7 @@ func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[
 			status = http.StatusNotImplemented
 		case IsErrBusy(err) || isErrLimitedCoexistence(err):
 			status = http.StatusConflict
-		case IsErrTooManyRequests(err):
+		case IsErrTooManyRequests(err), IsErrXactAdmission(err):
 			status = http.StatusTooManyRequests
 		}
 	}

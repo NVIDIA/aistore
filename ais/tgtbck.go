@@ -840,6 +840,9 @@ func (t *target) runPrefetch(xactID string, bck *meta.Bck, args *xreg.PrefetchAr
 	}
 	rns := xreg.RenewPrefetch(xactID, bck, args)
 	if rns.Err != nil {
+		if cmn.IsErrXactAdmission(rns.Err) {
+			return http.StatusTooManyRequests, rns.Err
+		}
 		return http.StatusBadRequest, rns.Err
 	}
 	if !rns.IsNew() {

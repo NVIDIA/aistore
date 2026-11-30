@@ -152,7 +152,7 @@ var (
 )
 
 var (
-	errBlobDlAdmission  = errors.New(apc.ActBlobDl + " admission rejected")
+	errBlobDlAdmission  = &cmn.ErrXactAdmission{Xact: apc.ActBlobDl, Reason: "admission rejected"}
 	errBlobDlChunkLimit = errors.New(apc.ActBlobDl + " exceeds manifest chunk limit")
 	errBlobDlEmpty      = errors.New(apc.ActBlobDl + " zero-size object")
 	errBlobDlOneChunk   = errors.New(apc.ActBlobDl + " single-chunk object")

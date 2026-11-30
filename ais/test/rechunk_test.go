@@ -28,6 +28,13 @@ import (
 	"github.com/NVIDIA/aistore/xact"
 )
 
+// TODO: on partial admission failure, have the proxy abort the failed attempt's UUID
+// on started targets and confirm stopping before returning a retryable error.
+// Otherwise, a retry can collide with the surviving job and fail with ErrXactUsePrev.
+func rechunkBucket(bp api.BaseParams, bck cmn.Bck, msg *apc.RechunkMsg) (string, error) {
+	return retryOnLoad(func() (string, error) { return api.RechunkBucket(bp, bck, msg) })
+}
+
 func TestRechunk(t *testing.T) {
 	runProviderTests(t, testRechunk)
 }
@@ -114,7 +121,7 @@ func startRechunk(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objSizeL
 		if err := setRechunkPropsAndWait(baseParams, bck, objSizeLimit, chunkSize); err != nil {
 			return "", err
 		}
-		return api.RechunkBucket(baseParams, bck, &apc.RechunkMsg{Prefix: prefix})
+		return rechunkBucket(baseParams, bck, &apc.RechunkMsg{Prefix: prefix})
 
 	default:
 		t.Fatalf("unknown rechunk approach: %q (must be 'xaction' or 'post')", approach)
@@ -347,7 +354,7 @@ func TestRechunkPeerAbort(t *testing.T) {
 	// keep the peers running until the IC abort
 	rcs := holdPeerObjs(t, bp, m.smap, bck, tsi.ID())
 
-	xid, err := api.RechunkBucket(bp, bck, &apc.RechunkMsg{})
+	xid, err := rechunkBucket(bp, bck, &apc.RechunkMsg{})
 	tassert.CheckFatal(t, err)
 	args := &xact.ArgsMsg{ID: xid, Kind: apc.ActRechunk, Timeout: 30 * time.Second}
 	_, err = api.WaitForSnaps(bp, args, func(snaps xact.MultiSnap) (bool, bool, error) {
@@ -663,7 +670,7 @@ func TestRechunkPrefix(t *testing.T) {
 	// Run rechunk with prefix filter using api.RechunkBucket
 	tlog.Logfln("Starting rechunk with prefix filter %q (limit=%s, chunkSize=%s)...",
 		targetPrefix, cos.ToSizeIEC(sizeLimit, 0), cos.ToSizeIEC(int64(chunkSize), 0))
-	xid, err := api.RechunkBucket(baseParams, bck, &apc.RechunkMsg{Prefix: targetPrefix})
+	xid, err := rechunkBucket(baseParams, bck, &apc.RechunkMsg{Prefix: targetPrefix})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, xid != "", "rechunk xaction ID should not be empty")
 	tlog.Logfln("Rechunk xaction started with ID: %s", xid)
@@ -823,7 +830,7 @@ func TestRechunkIdempotent(t *testing.T) {
 
 	// Second rechunk (idempotent - same config, xaction approach)
 	tlog.Logln("Starting second rechunk xaction (idempotent)...")
-	xid2, err := api.RechunkBucket(baseParams, bck, &apc.RechunkMsg{Prefix: testPrefix})
+	xid2, err := rechunkBucket(baseParams, bck, &apc.RechunkMsg{Prefix: testPrefix})
 	tassert.CheckFatal(t, err)
 	tlog.Logfln("Second rechunk xaction started with ID: %s", xid2)
 
@@ -1045,7 +1052,7 @@ func testRechunkSyncRemote(t *testing.T, bck *meta.Bck) {
 	// Rechunk with SyncRemote=true (only objects with our test prefix)
 	tlog.Logfln("Rechunking with SyncRemote=true (limit=%s, chunkSize=%s, prefix=%s)...",
 		cos.ToSizeIEC(sizeLimit, 0), cos.ToSizeIEC(chunkSize, 0), testPrefix)
-	xid, err := api.RechunkBucket(baseParams, bck.Clone(), &apc.RechunkMsg{
+	xid, err := rechunkBucket(baseParams, bck.Clone(), &apc.RechunkMsg{
 		Prefix:     testPrefix, // only rechunk objects with our test prefix
 		SyncRemote: true,       // sync to remote backend
 	})
@@ -1207,7 +1214,7 @@ func TestRechunkErrorCapture(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			xid, err := api.RechunkBucket(baseParams, bck, &apc.RechunkMsg{ContinueOnError: tc.continueOnError})
+			xid, err := rechunkBucket(baseParams, bck, &apc.RechunkMsg{ContinueOnError: tc.continueOnError})
 			tassert.CheckFatal(t, err)
 			aborted, errMsg, abortErr := tools.WaitForXactionErrors(t, baseParams,
 				&xact.ArgsMsg{ID: xid, Kind: apc.ActRechunk, Bck: bck, Timeout: time.Minute})

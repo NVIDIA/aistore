@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -1762,5 +1763,40 @@ func TestStressDeleteRange(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	if len(lst.Entries) != 0 {
 		t.Errorf("Incorrect number of remaining files: %d, should be 0", len(lst.Entries))
+	}
+}
+
+func TestRetryOnLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		retry bool
+	}{
+		{name: "success"},
+		{name: "reader-budget", retry: true, err: &cmn.ErrHTTP{Status: http.StatusTooManyRequests}},
+		{name: "worker-memory", retry: true, err: &cmn.ErrHTTP{Status: http.StatusTooManyRequests, TypeCode: "ErrXactAdmission"}},
+		{name: "frontend-rate-limit", retry: true, err: &cmn.ErrHTTP{Status: http.StatusTooManyRequests, TypeCode: "ErrRateLimitFrontend"}},
+		{name: "object-busy", err: &cmn.ErrHTTP{Status: http.StatusConflict, TypeCode: "ErrBusy"}},
+		{name: "invalid-request", err: &cmn.ErrHTTP{Status: http.StatusBadRequest}},
+		{name: "untyped-message", err: &cmn.ErrHTTP{Status: http.StatusBadRequest, Message: "rechunk: extreme memory pressure - not starting"}},
+		{name: "server-error", err: &cmn.ErrHTTP{Status: http.StatusInternalServerError}},
+		{name: "partial-stream", err: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			value, err := retryOnLoad(func() (int, error) {
+				calls++
+				if calls == 1 {
+					return calls, tc.err
+				}
+				return calls, nil
+			})
+			if tc.retry {
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, calls == 2 && value == 2, "expected successful retry, got %d calls and value %d", calls, value)
+			} else {
+				tassert.Fatalf(t, calls == 1 && err == tc.err, "expected original result without retry, got %d calls and %v", calls, err)
+			}
+		})
 	}
 }

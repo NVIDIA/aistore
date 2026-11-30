@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
 	"maps"
 	"math/rand/v2"
@@ -717,6 +718,14 @@ func (m *ioContext) _delOne(baseParams api.BaseParams, obj *cmn.LsoEnt, errCnt, 
 }
 
 func (m *ioContext) get(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate bool) error {
+	return m._get(baseParams, idx, totalGets, getArgs, validate, false /*retry*/)
+}
+
+func (m *ioContext) getWithRetry(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate bool) error {
+	return m._get(baseParams, idx, totalGets, getArgs, validate, true /*retry*/)
+}
+
+func (m *ioContext) _get(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate, retry bool) error {
 	if getArgs != nil {
 		// gets shares arguments across goroutines; API request setup adds auxiliary headers.
 		args := *getArgs
@@ -728,10 +737,16 @@ func (m *ioContext) get(baseParams api.BaseParams, idx, totalGets int, getArgs *
 		err     error
 		objName = m.objNames[idx%len(m.objNames)]
 	)
+	get := api.GetObject
 	if validate {
-		_, err = api.GetObjectWithValidation(baseParams, m.bck, objName, getArgs)
+		get = api.GetObjectWithValidation
+	}
+	if retry {
+		_, err = retryOnLoad(func() (api.ObjAttrs, error) {
+			return get(baseParams, m.bck, objName, getArgs)
+		})
 	} else {
-		_, err = api.GetObject(baseParams, m.bck, objName, getArgs)
+		_, err = get(baseParams, m.bck, objName, getArgs)
 	}
 	if err != nil {
 		if m.getErrIsFatal {
@@ -975,6 +990,39 @@ func (m *ioContext) setNonDefaultBucketProps() {
 	tassert.CheckFatal(m.t, err)
 }
 
+// Retry admission under transient load, never errors after work has started.
+func retryOnLoad[T any](call func() (T, error)) (value T, err error) {
+	args := cmn.RetryArgs{
+		Call: func() (int, error) {
+			value, err = call()
+			return api.HTTPStatus(err), err
+		},
+		IsFatal: func(err error) bool { return api.HTTPStatus(err) != http.StatusTooManyRequests },
+		HardErr: 10, Sleep: time.Second, BackOff: true, IsClient: true,
+		Verbosity: cmn.RetryLogVerbose,
+	}
+	_, err = args.Do()
+	return value, err
+}
+
+func prefetch(bp api.BaseParams, bck cmn.Bck, msg *apc.PrefetchMsg) (string, error) {
+	return retryOnLoad(func() (string, error) { return api.Prefetch(bp, bck, msg) })
+}
+
+func getObject(bp api.BaseParams, bck cmn.Bck, objName string, args *api.GetArgs) (api.ObjAttrs, error) {
+	return retryOnLoad(func() (api.ObjAttrs, error) { return api.GetObject(bp, bck, objName, args) })
+}
+
+func getObjectReader(bp api.BaseParams, bck cmn.Bck, objName string, args *api.GetArgs) (reader io.ReadCloser, size int64, err error) {
+	reader, err = retryOnLoad(func() (io.ReadCloser, error) {
+		reader, size, err = api.GetObjectReader(bp, bck, objName, args)
+		return reader, err
+	})
+	return reader, size, err
+}
+
+// TODO: admit rechunk before committing bucket properties to make this retriable.
+// Currently, rejection can leave the new properties committed, so retrying them will not start rechunk.
 func setBucketChunks(bp api.BaseParams, bck cmn.Bck, chunks *cmn.ChunksConfToSet) (string, error) {
 	return api.SetBucketProps(bp, bck, &cmn.BpropsToSet{Chunks: chunks})
 }

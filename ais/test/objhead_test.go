@@ -419,7 +419,7 @@ func TestObjHeadV2Selective(t *testing.T) {
 		tassert.CheckFatal(t, err)
 
 		// Run rechunk job
-		xid, err := api.RechunkBucket(baseParams, bck, &apc.RechunkMsg{})
+		xid, err := rechunkBucket(baseParams, bck, &apc.RechunkMsg{})
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, xid != "", "rechunk xaction ID should not be empty")
 

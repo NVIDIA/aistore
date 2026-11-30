@@ -5,7 +5,6 @@
 package xact
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -119,7 +118,7 @@ func TuneNumWorkers(xname string, numWorkers, numMpaths int) (int, error) {
 	case load.Critical:
 		oom.FreeToOS(true)
 		if !cmn.Rom.TestingEnv() {
-			return 0, errors.New(xname + ": " + memExtremeMsg + " - not starting")
+			return 0, &cmn.ErrXactAdmission{Xact: xname, Reason: memExtremeMsg + " - not starting"}
 		}
 		return NwpNone, nil
 	case load.High:
