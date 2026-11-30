@@ -224,7 +224,7 @@ type (
 		// archive (e.g. `"A.tar/tutorials/"`).
 		Prefix string `json:"prefix"` // +gen:optional
 		// Start listing strictly after this name (exclusive).
-		// When listing from a remote backend, this is supported only for S3.
+		// When listing from a remote backend, this is supported for S3 and Google Cloud Storage.
 		// Cannot be combined with LsDiff.
 		StartAfter string `json:"start_after,omitempty"` // +gen:optional
 		// Opaque token returned by the previous page; pass it back to

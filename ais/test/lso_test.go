@@ -606,7 +606,7 @@ func TestLsoStartAfter(t *testing.T) {
 		lst, err = api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
 
 		switch {
-		case bck.IsAIS() || bck.IsRemoteS3():
+		case bck.IsAIS() || bck.IsRemoteS3() || bck.IsRemoteGCP():
 			tassert.CheckFatal(t, err)
 			tassert.Errorf(
 				t, len(lst.Entries) == m.num/2,
@@ -624,17 +624,19 @@ func TestLsoStartAfter(t *testing.T) {
 
 // start-after w/ no recursion (S3 delimiter): skip directories with no names past start-after
 // - ais:// bucket (A-flow)
-// - optional: s3:// cliBck (R-flow, ListObjectsV2 StartAfter)
+// - optional: s3:// or gs:// cliBck (R-flow)
 func TestLsoStartAfterNoRecursion(t *testing.T) {
 	t.Run("ais", func(t *testing.T) {
 		bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
 		tools.CreateBucket(t, tools.RandomProxyURL(t), bck, nil, true /*cleanup*/)
 		testLsoStartAfterNoRecursion(t, bck)
 	})
-	t.Run("s3", func(t *testing.T) {
-		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredCloudProvider: apc.AWS, Bck: cliBck})
-		testLsoStartAfterNoRecursion(t, cliBck)
-	})
+	for _, provider := range []string{apc.AWS, apc.GCP} {
+		t.Run(apc.ToScheme(provider), func(t *testing.T) {
+			tools.CheckSkip(t, &tools.SkipTestArgs{RequiredCloudProvider: provider, Bck: cliBck})
+			testLsoStartAfterNoRecursion(t, cliBck)
+		})
+	}
 }
 
 func testLsoStartAfterNoRecursion(t *testing.T, bck cmn.Bck) {
@@ -682,6 +684,56 @@ func testLsoStartAfterNoRecursion(t *testing.T, bck cmn.Bck) {
 	}
 
 	tlog.Logfln("start-after %q: listed %d entries", after, len(lst.Entries))
+}
+
+// Page boundaries after an object marker, with and without a directory delimiter.
+func TestLsoStartAfterPages(t *testing.T) {
+	t.Run("ais", func(t *testing.T) {
+		bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+		tools.CreateBucket(t, tools.RandomProxyURL(t), bck, nil, true /*cleanup*/)
+		testLsoStartAfterPages(t, bck)
+	})
+	for _, provider := range []string{apc.AWS, apc.GCP} {
+		t.Run(apc.ToScheme(provider), func(t *testing.T) {
+			tools.CheckSkip(t, &tools.SkipTestArgs{RequiredCloudProvider: provider, Bck: cliBck})
+			testLsoStartAfterPages(t, cliBck)
+		})
+	}
+}
+
+func testLsoStartAfterPages(t *testing.T, bck cmn.Bck) {
+	var (
+		bp     = tools.BaseAPIParams()
+		prefix = trand.String(8) + "/"
+	)
+	for _, key := range []string{"a/1", "b/1", "b/2", "c", "d/1", "e"} {
+		name := prefix + key
+		_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: name, Reader: readers.NewBytes([]byte("x"))})
+		tassert.CheckFatal(t, err)
+		if bck.IsRemote() {
+			t.Cleanup(func() { tassert.CheckError(t, api.DeleteObject(bp, bck, name)) })
+		}
+	}
+	for _, tc := range []struct {
+		after     string
+		flags     uint64
+		firstPage []string
+	}{
+		{after: "b/2", firstPage: []string{prefix + "c", prefix + "d/1"}},
+		// Without recursion, "b/" sorts before the marker "b/1" even though its child "b/2" sorts after it.
+		{after: "b/1", flags: apc.LsNoRecursion, firstPage: []string{prefix + "c", prefix + "d/"}},
+		// The backend can return "c" before "a/" and "b/". The proxy sorts the surviving entries.
+		{after: "a/1", flags: apc.LsNoRecursion, firstPage: []string{prefix + "b/", prefix + "c", prefix + "d/"}},
+	} {
+		msg := &apc.LsoMsg{Prefix: prefix, StartAfter: prefix + tc.after, PageSize: int64(len(tc.firstPage)), Flags: tc.flags}
+		for i, want := range [][]string{tc.firstPage, {prefix + "e"}} {
+			page, err := api.ListObjectsPage(bp, bck, msg, api.ListArgs{})
+			tassert.CheckFatal(t, err)
+			names := _lsoNames(page.Entries)
+			tassert.Fatalf(t, slices.Equal(names, want), "after %q page %d: got %q, expected %q", tc.after, i+1, names, want)
+			tassert.Fatalf(t, (page.ContinuationToken != "") == (i == 0), "after %q page %d: unexpected continuation token", tc.after, i+1)
+		}
+	}
 }
 
 func TestLsoProps(t *testing.T) {

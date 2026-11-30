@@ -172,7 +172,8 @@ class Bucket(AISSource):
             props (str, optional): Comma-separated list of object properties to return. Default value is "name,size".
                 Properties: "name", "size", "atime", "version", "checksum", "target_url", "copies".
             start_after (str, optional): List objects whose names are strictly greater than this
-                value (exclusive marker). Supported only for native AIS and general-purpose S3 buckets.
+                value (exclusive marker). Supported for native AIS buckets. AIStore v5.3 and later also support
+                general-purpose S3 and Google Cloud Storage buckets.
 
         Returns:
             Iterable[Object]: Objects matching the prefix with the specified properties.
@@ -594,8 +595,8 @@ class Bucket(AISSource):
             start_after (str, optional): List objects whose names are strictly greater than this
                 value (exclusive marker). Useful for sharding a flat bucket across parallel
                 listers. Applied to the first page only; subsequent pages continue via the
-                server-issued continuation token. Supported for native AIS buckets, general-purpose S3 buckets,
-                and inventory listings. S3 buckets and inventory listings require AIStore v5.3 or later.
+                server-issued continuation token. Supported for native AIS buckets. AIStore v5.3 and later
+                also support general-purpose S3 buckets, Google Cloud Storage buckets, and inventory listings.
                 Cannot be combined with `ListObjectFlag.DIFF`.
 
         Returns:
@@ -674,8 +675,8 @@ class Bucket(AISSource):
                 See `list_objects` for details.
             start_after (str, optional): List objects whose names are strictly greater than this
                 value (exclusive marker). Applied to the first page only.
-                Supported for native AIS buckets, general-purpose S3 buckets, and inventory listings.
-                S3 buckets and inventory listings require AIStore v5.3 or later.
+                Supported for native AIS buckets. AIStore v5.3 and later also support general-purpose S3
+                buckets, Google Cloud Storage buckets, and inventory listings.
                 Cannot be combined with `ListObjectFlag.DIFF`.
 
         Returns:
@@ -738,8 +739,8 @@ class Bucket(AISSource):
                 See `list_objects` for details.
             start_after (str, optional): List objects whose names are strictly greater than this
                 value (exclusive marker). Applied to the first page only.
-                Supported for native AIS buckets, general-purpose S3 buckets, and inventory listings.
-                S3 buckets and inventory listings require AIStore v5.3 or later.
+                Supported for native AIS buckets. AIStore v5.3 and later also support general-purpose S3
+                buckets, Google Cloud Storage buckets, and inventory listings.
                 Cannot be combined with `ListObjectFlag.DIFF`.
 
         Returns:

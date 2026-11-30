@@ -43,7 +43,7 @@ from tests.const import (
     SUFFIX_NAME,
     TEST_TIMEOUT,
 )
-from tests.integration import REMOTE_SET, AWS_BUCKET
+from tests.integration import REMOTE_SET, AWS_BUCKET, GCP_BUCKET
 
 INNER_DIR = "directory"
 DATASET_DIR = "dataset"
@@ -455,7 +455,8 @@ class TestBucketOps(ParallelTestBase):
         self.assertEqual(sorted(set(obj_names) - set(cached)), sorted(listed))
 
     @unittest.skipIf(
-        REMOTE_SET and not AWS_BUCKET, "start_after requires an AIS or S3 bucket"
+        REMOTE_SET and not (AWS_BUCKET or GCP_BUCKET),
+        "start_after requires an AIS, S3, or GCS bucket",
     )
     def test_list_objects_start_after(self):
         all_names = sorted(self._create_objects(num_obj=10))

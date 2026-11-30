@@ -201,8 +201,8 @@ func (c *lsoCtx) lsPage() (*cmn.LsoRes, error) {
 	}
 
 	if c.listRemote {
-		// R-flow // TODO -- FIXME: currently, added only ais/backend/aws
-		if lsmsg.StartAfter != "" && !bck.IsRemoteS3() {
+		// TODO: support StartAfter for other live remote listings, including OCI, Azure, and remote AIS.
+		if lsmsg.StartAfter != "" && !bck.IsRemoteS3() && !bck.IsRemoteGCP() {
 			return nil, fmt.Errorf("%s option --start_after (%s) not yet supported for remote buckets (%s)",
 				lsotag, lsmsg.StartAfter, bck)
 		}

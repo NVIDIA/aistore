@@ -12,6 +12,7 @@ package backend
 // - use generation, not ETag, for preconditions (see gcpPin)
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -192,7 +193,7 @@ func (gsbp *gsbp) HeadBucket(ctx context.Context, bck *meta.Bck) (cos.StrKVs, in
 
 func (gsbp *gsbp) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
 	var (
-		query    *storage.Query
+		query    = storage.Query{Prefix: msg.Prefix}
 		h        = cmn.BackendHelpers.Google
 		cloudBck = bck.RemoteBck()
 	)
@@ -208,66 +209,72 @@ func (gsbp *gsbp) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMs
 	// in re: `apc.LsNoDirs` and `apc.LsNoRecursion`, see:
 	// https://github.com/NVIDIA/aistore/blob/main/docs/howto_virt_dirs.md
 
-	if prefix := msg.Prefix; prefix != "" {
-		query = &storage.Query{Prefix: prefix}
-		if msg.IsFlagSet(apc.LsNoRecursion) {
-			query.Delimiter = "/"
-		}
-	} else if msg.IsFlagSet(apc.LsNoRecursion) {
-		query = &storage.Query{Delimiter: "/"}
+	if msg.IsFlagSet(apc.LsNoRecursion) {
+		query.Delimiter = "/"
+	}
+	if msg.ContinuationToken == "" {
+		query.StartOffset = msg.StartAfter
 	}
 
 	var (
-		it    = gcsBucket(ctx, client, cloudBck.Name).Objects(ctx, query)
-		pager = iterator.NewPager(it, int(msg.PageSize), msg.ContinuationToken)
-		objs  = make([]*storage.ObjectAttrs, 0, msg.PageSize)
+		it         = gcsBucket(ctx, client, cloudBck.Name).Objects(ctx, &query)
+		pager      = iterator.NewPager(it, int(msg.PageSize), msg.ContinuationToken)
+		objs       = make([]*storage.ObjectAttrs, 0, msg.PageSize)
+		entries    = lst.Entries[:0]
+		wantCustom = msg.WantProp(apc.GetPropsCustom)
 	)
 	nextPageToken, errPage := pager.NextPage(&objs)
+	for i, skipped := 0, 0; errPage == nil && i < len(objs); i++ {
+		attrs := objs[i]
+		// GCS includes StartOffset and can return a directory prefix below it.
+		switch {
+		case query.StartOffset != "" && cmp.Or(attrs.Name, attrs.Prefix) <= query.StartOffset:
+			skipped++
+		case attrs.Prefix != "":
+			if !msg.IsFlagSet(apc.LsNoDirs) {
+				debug.Assert(attrs.Name == "", attrs.Prefix, " vs ", attrs.Name)
+				debug.Assert(query.Delimiter != "")
+				entries = append(entries, &cmn.LsoEnt{Name: attrs.Prefix, Size: attrs.Size, Flags: apc.EntryIsDir})
+			}
+		default:
+			en := cmn.LsoEnt{Name: attrs.Name, Size: attrs.Size}
+			if !msg.IsFlagSet(apc.LsNameOnly) && !msg.IsFlagSet(apc.LsNameSize) {
+				if v, ok := h.EncodeCksum(attrs.MD5); ok {
+					en.Checksum = v
+				}
+				if v, ok := h.EncodeVersion(attrs.Generation); ok {
+					en.Version = v
+				}
+				if wantCustom {
+					etag, _ := h.EncodeETag(attrs.Etag)
+					custom := []string{cmn.ETag, etag, cmn.LsoLastModified, fmtLsoTime(attrs.Updated)}
+					// S3 listings only use ETag and LastModified.
+					if !msg.IsFlagSet(apc.LsIsS3) {
+						custom = append(custom, cos.HdrContentType, attrs.ContentType)
+					}
+					en.Custom = cmn.CustomProps2S(custom...)
+				}
+			}
+			entries = append(entries, &en)
+		}
+		if skipped == 0 {
+			continue
+		}
+		if i+1 == len(objs) && nextPageToken != "" {
+			// NewPager sets the iterator's token and limits this fetch to the skipped count.
+			// NextPage appends the replacements for this loop to process.
+			pager = iterator.NewPager(it, skipped, nextPageToken)
+			nextPageToken, errPage = pager.NextPage(&objs)
+			skipped = 0
+		}
+	}
 	if errPage != nil {
 		if cmn.Rom.V(4, cos.ModBackend) {
 			nlog.Infof("list_objects %s: %v", cloudBck.Name, errPage)
 		}
 		return gcpErrorToAISError(errPage, cloudBck)
 	}
-
-	lst.ContinuationToken = nextPageToken
-
-	var (
-		wantCustom = msg.WantProp(apc.GetPropsCustom)
-	)
-	lst.Entries = lst.Entries[:0]
-	for _, attrs := range objs {
-		en := cmn.LsoEnt{Name: attrs.Name, Size: attrs.Size}
-		if attrs.Prefix != "" {
-			// see "Prefix"
-			// ref: https://github.com/googleapis/google-cloud-go/blob/main/storage/storage.go#L1407-L1411
-			debug.Assert(attrs.Name == "", attrs.Prefix, " vs ", attrs.Name)
-			debug.Assert(query != nil && query.Delimiter != "")
-
-			if msg.IsFlagSet(apc.LsNoDirs) { // do not return virtual subdirectories
-				continue
-			}
-			en.Name = attrs.Prefix
-			en.Flags = apc.EntryIsDir
-		} else if !msg.IsFlagSet(apc.LsNameOnly) && !msg.IsFlagSet(apc.LsNameSize) {
-			if v, ok := h.EncodeCksum(attrs.MD5); ok {
-				en.Checksum = v
-			}
-			if v, ok := h.EncodeVersion(attrs.Generation); ok {
-				en.Version = v
-			}
-			if wantCustom {
-				etag, _ := h.EncodeETag(attrs.Etag)
-				custom := []string{cmn.ETag, etag, cmn.LsoLastModified, fmtLsoTime(attrs.Updated)}
-				// S3 listings only use ETag and LastModified.
-				if !msg.IsFlagSet(apc.LsIsS3) {
-					custom = append(custom, cos.HdrContentType, attrs.ContentType)
-				}
-				en.Custom = cmn.CustomProps2S(custom...)
-			}
-		}
-		lst.Entries = append(lst.Entries, &en)
-	}
+	lst.Entries, lst.ContinuationToken = entries, nextPageToken
 
 	if cmn.Rom.V(4, cos.ModBackend) {
 		nlog.Infof("[list_objects] count %d", len(lst.Entries))
