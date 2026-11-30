@@ -403,18 +403,24 @@ func (n *notifs) done(nl nl.Listener) {
 				!smap.IsIC(smap.Primary) // never happens but ok
 		}
 		if doSend {
-			// NOTE: we accept finished notifications even after
-			// `nl` is aborted. Handle locks carefully.
-			args := allocBcArgs()
-			args.req = abortReq(nl)
-			args.network = cmn.NetIntraControl
-			args.timeout = cmn.Rom.MaxKeepalive()
-			args.nodes = []meta.NodeMap{nl.Notifiers()}
-			args.nodeCount = len(args.nodes[0])
-			args.smap = smap
-			args.noResults = true
-			_ = n.p.bcastNodes(args) // (results already discarded)
-			freeBcArgs(args)
+			// skip finished notifiers
+			nl.RLock()
+			nodes := nl.ActiveNotifiers().ActiveMap()
+			nl.RUnlock()
+			if len(nodes) > 0 {
+				args := allocBcArgs()
+				{
+					args.req = abortReq(nl)
+					args.network = cmn.NetIntraControl
+					args.timeout = cmn.Rom.MaxKeepalive()
+					args.nodes = []meta.NodeMap{nodes}
+					args.nodeCount = len(nodes)
+					args.smap = smap
+					args.noResults = true
+				}
+				_ = n.p.bcastNodes(args) // (results already discarded)
+				freeBcArgs(args)
+			}
 		}
 	}
 	// may race vs notifs.apply (benign)
@@ -556,7 +562,7 @@ func (n *notifs) bcastGetStats(nl nl.Listener, dur time.Duration) {
 			err := cos.NewErrNotFoundFmt(res.si, "%s at %s", nl, res.si.StringEx())
 
 			nl.Lock()
-			done = done || n.markFinished(nl, res.si, err, true) // NOTE: not-found at one ==> all done
+			done = done || n.markFinished(nl, res.si, err, true)
 			nl.Unlock()
 		} else if cmn.Rom.V(4, cos.ModAIS) {
 			nlog.Errorln(n.p.String(), nl.String(), "node", res.si.StringEx(), res.unwrap())

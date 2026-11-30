@@ -8,7 +8,9 @@ package ais
 import (
 	"bytes"
 	"errors"
+	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -118,6 +120,58 @@ func TestNotifAbortSameCause(t *testing.T) {
 			tassert.Errorf(t, rcv.nl.IsAborted() && rcv.nl.Err() != nil && rcv.nl.Err().Error() == cause,
 				"IC handoff: expected cause %q, got %v", cause, rcv.nl.Err())
 		})
+	}
+}
+
+// IC abort goes to unfinished notifiers only
+func TestNotifAbortActiveNotifiers(t *testing.T) {
+	cos.InitShortID(0)
+
+	p := &proxy{}
+	p.si = newSnode("primary", apc.Proxy)
+	p.svs.init()
+	smap := newSmap()
+	tsis := make([]*meta.Snode, 0, 4)
+	for i := range 4 {
+		tsi := newSnode("t"+strconv.Itoa(i), apc.Target)
+		tsi.ControlNet.Init("http", tsi.ID(), "9080")
+		smap.addTarget(tsi)
+		tsis = append(tsis, tsi)
+	}
+	p.owner.smap = &smapOwner{}
+	p.owner.smap.smap.Store(smap)
+
+	n := newTestNotifs()
+	n.p = p
+	xnl := xact.NewXactNL(cos.GenUUID(), apc.ActCopyBck, &smap.Smap, nil)
+	tassert.CheckFatal(t, n.add(xnl))
+
+	var (
+		mu      sync.Mutex
+		aborted = make(map[string]int, len(tsis)) // (read after bcast returns)
+		apath   = xact.T2TCtrlPath(xnl.Kind(), xnl.UUID(), xact.NoneWID, xact.OpcodeAbortXact)
+	)
+	tr := lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && r.URL.Path == apath {
+			mu.Lock()
+			aborted[r.URL.Hostname()]++
+			mu.Unlock()
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+	})
+	prev := g.client
+	t.Cleanup(func() { g.client = prev })
+	client := &http.Client{Transport: tr, Timeout: time.Minute}
+	g.client.control, g.client.controlLong, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client, client
+
+	notifFin(n, xnl, tsis[1], finRep{}, false /*pull*/)
+	notifFin(n, xnl, tsis[0], finRep{errMsg: "out of space", aborted: true}, false /*pull*/)
+
+	want := tsis[2:]
+	tassert.Fatalf(t, xnl.IsAborted() && xnl.IsFinished(), "listener not done (aborted %t)", xnl.IsAborted())
+	tassert.Fatalf(t, len(aborted) == len(want), "expected IC abort to %d targets %v, got %v", len(want), want, aborted)
+	for _, tsi := range want {
+		tassert.Errorf(t, aborted[tsi.ID()] == 1, "expected one IC abort to %s, got %v", tsi, aborted)
 	}
 }
 
@@ -334,7 +388,6 @@ func TestNotifRebPostRebLateReply(t *testing.T) {
 				snap := &core.Snap{ID: nl.UUID(), EndTime: time.Now(), AbortedX: true, AbortErr: "late abort"}
 				done = n.reconcilePulledStats(nl, t2, snap, true, true)
 			} else {
-				// bcastGetStats handles a late 404 under the listener lock.
 				nl.Lock()
 				done = n.markFinished(nl, t2, errors.New("late not-found"), true)
 				nl.Unlock()
