@@ -152,18 +152,25 @@ class TestObjectOps(ParallelTestBase):
     def test_set_custom_props(self):
         obj, _ = self._create_object_with_content()
 
-        obj.get_writer().set_custom_props(
-            custom_metadata={"testkey1": "testval1", "testkey2": "testval2"}
-        )
-        self.assertTrue(
-            {"testkey1": "testval1", "testkey2": "testval2"}.items()
-            <= obj.head("custom").custom_metadata.items()
-        )
+        metadata = {"testkey1": "one two", "testkey2": "testval2"}
+        obj.get_writer().set_custom_props(custom_metadata=metadata)
+        self.assertTrue(metadata.items() <= obj.head("custom").custom_metadata.items())
+        listing = {"prefix": obj.name, "props": "name,custom"}
+        (entry,) = self.bucket.list_objects(
+            **listing, flags=[ListObjectFlag.CACHED]
+        ).entries
+        self.assertTrue(metadata.items() <= entry.custom_metadata.items())
+
+        if REMOTE_SET:
+            # The iterator uses a live backend listing, which can return different metadata.
+            (entry,) = self.bucket.list_objects(**listing).entries
+        (listed_obj,) = self.bucket.list_all_objects_iter(**listing)
+        self.assertEqual(entry.custom_metadata, listed_obj.props_cached.custom_metadata)
 
         obj.get_writer().set_custom_props(custom_metadata={"testkey3": "testval3"})
         self.assertTrue(
             {
-                "testkey1": "testval1",
+                "testkey1": "one two",
                 "testkey2": "testval2",
                 "testkey3": "testval3",
             }.items()

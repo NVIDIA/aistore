@@ -27,7 +27,7 @@ from aistore.sdk.const import (
     CHANNEL_COUNT_MASK,
     CHANNEL_COUNT_SHIFT,
 )
-from aistore.sdk.utils import get_digest, xoshiro256_hash
+from aistore.sdk.utils import decode_listing_metadata, get_digest, xoshiro256_hash
 
 
 # pylint: disable=too-few-public-methods,unused-variable,missing-function-docstring,too-many-lines
@@ -117,6 +117,9 @@ class Smap(BaseModel):
         return selected_node
 
 
+_EMPTY_LISTING_METADATA = msgspec.Raw(msgspec.msgpack.encode(""))
+
+
 class BucketEntry(msgspec.Struct):
     """
     Represents a single entry in a bucket -- an object
@@ -132,6 +135,13 @@ class BucketEntry(msgspec.Struct):
     c: int = 0
     f: int = 0
     object: Any = None
+    m: msgspec.Raw = _EMPTY_LISTING_METADATA
+
+    def __post_init__(self):
+        if self.m is not _EMPTY_LISTING_METADATA:
+            # Raw references the page buffer. Copy just the metadata so keeping
+            # one entry does not keep the whole listing page in memory.
+            self.m = self.m.copy()
 
     def generate_object_props(self) -> ObjectProps:
         """
@@ -153,7 +163,21 @@ class BucketEntry(msgspec.Struct):
                 AIS_MIRROR_COPIES: self.copies,
             }
         )
-        return ObjectProps(headers)
+        if self.m is _EMPTY_LISTING_METADATA:
+            return ObjectProps(headers)
+        return ObjectProps(headers, custom_metadata=self.custom_metadata)
+
+    @property
+    def custom_metadata(self) -> Dict[str, str]:
+        """Custom metadata returned by a listing with `props="name,custom"`."""
+        if self.m is _EMPTY_LISTING_METADATA:
+            return {}
+        try:
+            custom = msgspec.msgpack.decode(self.m, type=str)
+        except UnicodeDecodeError as err:
+            # Go metadata strings can contain arbitrary bytes.
+            custom = err.object.decode("utf-8", errors="surrogateescape")
+        return decode_listing_metadata(custom, self.version)
 
     @property
     def name(self):

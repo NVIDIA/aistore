@@ -6,7 +6,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Iterator, Optional, Tuple, Type, TypeVar, Union, Dict, List
-from urllib.parse import urlparse, ParseResult, parse_qsl
+from urllib.parse import urlparse, ParseResult, parse_qsl, unquote_to_bytes
 
 import braceexpand
 import humanize
@@ -19,7 +19,9 @@ from requests import PreparedRequest
 from urllib3.exceptions import MaxRetryError, ReadTimeoutError
 
 from aistore.sdk.const import (
+    CUSTOM_MD_VERSION,
     HEADER_CONTENT_TYPE,
+    HEADER_LAST_MODIFIED,
     MSGPACK_CONTENT_TYPE,
     DEFAULT_LOG_FORMAT,
     XX_HASH_SEED,
@@ -59,6 +61,57 @@ class HttpError(BaseModel):
     remote_addr: str = ""
     caller: str = ""
     node: str = ""
+
+
+# In a legacy "note:one two ETag:abc", the space before "ETag:" ends the value "one two".
+_LEGACY_BOUNDARY = re.compile(r" (?=[^ :]*:)")
+# Keep "Fri, 20 Nov 2026 12:34:56 GMT" together even though "12:34:56" looks like a key.
+_HTTP_DATE = re.compile(rb".{25} GMT(?= |\Z)", re.DOTALL)
+# In an escaped pair such as ":note:a%2G", "%2G" is invalid because G is not a hex digit.
+_INVALID_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+
+
+def _unescape_listing_field(field: str) -> str:
+    if "%" not in field:
+        return field
+    # Join literal and escaped bytes before decoding them as UTF-8.
+    raw = unquote_to_bytes(field.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def decode_listing_metadata(custom: str, version: str) -> Dict[str, str]:
+    """Decode current and legacy listings as in cmn/objlist_utils.go (S2CustomMD)."""
+    metadata = {}
+    if not (custom.startswith("[") and custom.endswith("]")):
+        return metadata
+
+    rest = custom[1:-1]
+    while rest:
+        escaped = rest.startswith(":")
+        key, sep, tail = rest.removeprefix(":").partition(":")
+        if not key or not sep:
+            break
+        if escaped:
+            value, _, rest = tail.partition(" ")
+            if _INVALID_ESCAPE.search(key) or _INVALID_ESCAPE.search(value):
+                break
+            key = _unescape_listing_field(key)
+            value = _unescape_listing_field(value)
+        else:
+            # Go measures the HTTP date in bytes.
+            if key == HEADER_LAST_MODIFIED and (
+                date := _HTTP_DATE.match(tail.encode("utf-8", "surrogateescape"))
+            ):
+                value = date[0].decode("utf-8", "surrogateescape")
+            else:
+                boundary = _LEGACY_BOUNDARY.search(tail)
+                value = tail[: boundary.start()] if boundary else tail
+            rest = tail[len(value) + 1 :]
+        metadata.setdefault(key, value)
+
+    if metadata and version and not metadata.get(CUSTOM_MD_VERSION):
+        metadata[CUSTOM_MD_VERSION] = version
+    return metadata
 
 
 _TRUE_VALUES = frozenset(("1", "t", "true", "y", "yes", "on"))

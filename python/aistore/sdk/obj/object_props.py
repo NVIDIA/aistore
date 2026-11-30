@@ -2,6 +2,10 @@
 # Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
 #
 
+from typing import Dict, Optional
+
+from requests.structures import CaseInsensitiveDict
+
 from aistore.sdk.const import (
     AIS_BCK_NAME,
     AIS_BCK_PROVIDER,
@@ -18,8 +22,25 @@ class ObjectProps(ObjectAttributes):
     fields are defined by `ObjectAttributes`.
 
     Args:
-        response_headers (CaseInsensitiveDict, optional): Response header dict containing object attributes
+        response_headers (CaseInsensitiveDict): Response headers containing object attributes.
+        custom_metadata (dict, optional): Custom metadata decoded from a bucket listing.
     """
+
+    def __init__(
+        self,
+        response_headers: CaseInsensitiveDict,
+        custom_metadata: Optional[Dict[str, str]] = None,
+    ):
+        super().__init__(response_headers)
+        self._listing_metadata = custom_metadata
+
+    @property
+    def custom_metadata(self) -> Dict[str, str]:
+        """Custom metadata returned by the listing or object headers."""
+        metadata = getattr(self, "_listing_metadata", None)
+        if metadata is None:
+            return super().custom_metadata
+        return metadata.copy()
 
     @property
     def bucket_name(self):

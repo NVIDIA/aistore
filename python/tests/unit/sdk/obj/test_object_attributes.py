@@ -3,6 +3,7 @@ import unittest
 from requests.structures import CaseInsensitiveDict
 
 from aistore.sdk.obj.object_attributes import ECInfo, ObjectAttributes
+from aistore.sdk.obj.object_props import ObjectProps
 
 
 class TestObjectAttributes(unittest.TestCase):
@@ -29,6 +30,12 @@ class TestObjectAttributes(unittest.TestCase):
         self.assertEqual("1.0", self.attributes.obj_version)
         self.assertDictEqual(self.md_dict, self.attributes.custom_metadata)
         self.assertTrue(self.attributes.present)
+
+    def test_object_props_from_legacy_state(self):
+        # Older ObjectProps pickles restore only the response headers.
+        props = ObjectProps.__new__(ObjectProps)
+        ObjectAttributes.__init__(props, self.response_headers)
+        self.assertEqual(self.md_dict, props.custom_metadata)
 
     def test_selective_attributes(self):
         headers = CaseInsensitiveDict(
