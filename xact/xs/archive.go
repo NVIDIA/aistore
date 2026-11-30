@@ -77,8 +77,8 @@ type (
 		j         *jogger
 		fqn       string // workFQN --/--
 		cksum     cos.CksumHashSize
-		appendPos int64 // append to existing (tar only)
-		lrp       int
+		appendPos int64        // append to existing (tar only)
+		lrp       int          // (pending.mtx; CtlMsg)
 		state     archwiState  // guarded by pending.mtx until detached
 		cnt       atomic.Int32 // num archived (sender: num sent)
 		peersLeft atomic.Int32 // DT: peers yet to report 'done'
@@ -313,30 +313,35 @@ func (r *XactArch) CtlMsg() string {
 		return sb.String()
 	}
 
-	// append work items
-	var s string
+	// snapshot work items and their mutable state under lock (see jogger.do)
+	var (
+		wis [maxItems]struct {
+			wi  *archwi
+			lrp int
+		}
+		i    int
+		more bool
+	)
 	r.pending.mtx.Lock()
-	wis := make([]*archwi, 0, min(len(r.pending.m), maxItems))
 	for _, wi := range r.pending.m {
-		if len(wis) >= maxItems {
-			s = " ..."
+		if i == maxItems {
+			more = true
 			break
 		}
-		wis = append(wis, wi)
+		wis[i].wi, wis[i].lrp = wi, wi.lrp
+		i++
 	}
 	r.pending.mtx.Unlock()
 
 	sb.WriteString(" [")
-	first := true
-	for _, wi := range wis {
-		if !first {
+	for k := range i {
+		if k > 0 {
 			sb.WriteString("; ")
 		}
-		wi.append(&sb)
-		first = false
+		wis[k].wi.str(&sb, wis[k].lrp)
 	}
-	if s != "" {
-		sb.WriteString(s)
+	if more {
+		sb.WriteString(" ...")
 	}
 	sb.WriteUint8(']')
 
@@ -698,9 +703,9 @@ func (j *jogger) do(archtask *archtask) {
 	r.pending.mtx.Lock()
 	debug.Assert(wi.state == archCommitted)
 	wi.state = archStarted
+	wi.lrp = lrit.lrp
 	r.pending.mtx.Unlock()
 
-	wi.lrp = lrit.lrp
 	if err := lrit.run(wi, j.r.smap, false /*prealloc buf*/); err != nil {
 		wi.r.AddErr(err)
 	}
@@ -1022,9 +1027,10 @@ func (wi *archwi) closeWork() (int64, error) {
 	return wi.cksum.Size, nil
 }
 
-func (wi *archwi) append(sb *cos.SB) {
+// lrp: snapshot under pending.mtx (CtlMsg)
+func (wi *archwi) str(sb *cos.SB, lrp int) {
 	msg := wi.msg
-	msg.ListRange.Str(sb, wi.lrp == lrpPrefix)
+	msg.ListRange.Str(sb, lrp == lrpPrefix)
 
 	if wi.tsi.ID() != core.T.SID() {
 		sb.WriteString(", target:")
