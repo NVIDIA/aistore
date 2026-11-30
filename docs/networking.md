@@ -221,6 +221,8 @@ Transport streams do not use the regular Go `net/http` mux, handler, or `http.Cl
 
 From an operator's perspective, however, these streams still belong to the intra-cluster data network. In current AIS data movers, the transport network defaults to `cmn.NetIntraData`.
 
+Since v5.3, receivers bound stalled reads by default: a sending peer that falls below the minimum transfer rate within `transport.rx_timeout` (derived from `timeout.send_file_time`) has its request ended, and the job that owns the stream aborts. EC request/response streams and get-batch's shared data mover are excluded. See [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate).
+
 > See also: [transport package README](https://github.com/NVIDIA/aistore/blob/main/transport/README.md).
 
 ## Public Network

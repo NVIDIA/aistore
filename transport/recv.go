@@ -35,9 +35,9 @@ import (
 // private types
 type (
 	handler struct {
-		rxObj        RecvObj
-		trname       string
-		useRxTimeout bool // see Handle
+		rxObj         RecvObj
+		trname        string
+		skipRxTimeout bool // see Handle
 	}
 	iterator struct {
 		handler *handler
@@ -163,7 +163,7 @@ func (h *handler) recv(hdr *ObjHdr, objReader io.Reader, err error) error {
 // build the read chain, bottom up: request body, Rx timeout (optional), lz4 (optional)
 func (it *iterator) initBody(w http.ResponseWriter, r *http.Request) {
 	it.body = r.Body
-	if tout := cmn.Rom.RxTimeout(); it.handler.useRxTimeout && tout > 0 {
+	if tout := cmn.Rom.RxTimeout(); !it.handler.skipRxTimeout && tout > 0 {
 		it.initRx(w, r.Body, tout)
 	}
 	if compressionType := r.Header.Get(apc.HdrCompress); compressionType != "" {

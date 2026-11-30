@@ -107,6 +107,9 @@ cat > "$AIS_CONF_FILE" <<EOL
 		"ec_streams_time":	"10m",
 		"object_md":            "2h"
 	},
+	"transport": {
+		"rx_timeout": "${AIS_TRANSPORT_RX_TIMEOUT:-0s}"
+	},
 	"proxy": {
 		"primary_url":   "${AIS_PRIMARY_URL}",
 		"original_url":  "${AIS_PRIMARY_URL}",

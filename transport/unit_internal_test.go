@@ -637,7 +637,7 @@ func TestRxTimeoutNotSupported(t *testing.T) {
 		data, err := io.ReadAll(reader)
 		received <- string(data)
 		return err
-	}, true)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,7 +920,7 @@ func TestRxTimeoutIdleReopen(t *testing.T) {
 		data, err := io.ReadAll(reader)
 		received <- string(data)
 		return err
-	}, true)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1059,7 +1059,7 @@ func rxTestChunked(t *testing.T, window time.Duration, size, piece int, every ti
 		n, err := read(reader, size)
 		resCh <- result{n, err}
 		return err
-	}, true)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1177,7 +1177,7 @@ func rxTestHTTP(t *testing.T, timeout time.Duration, enabled, compressed bool, r
 		}
 		return recv(hdr, reader, err)
 	}
-	if err := Handle(name, callback, enabled); err != nil {
+	if err := Handle(name, callback, !enabled /*skipRxTimeout*/); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

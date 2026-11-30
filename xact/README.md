@@ -378,6 +378,15 @@ to the designated target. Single-target jobs have no peers to coordinate with.
 Abort propagation is kind-specific: T2T broadcast, IC abort, or a cluster
 event. Keep the original cause, and do not rebroadcast a received abort.
 
+A failed data-mover stream is also an abort path. When a receiver ends a stream
+request with an error - including the Rx timeout (`transport.rx_timeout`) - the
+sender's stream terminates and aborts its xaction (`dm.SetXact`). The receiver
+records the error; whether it aborts right away is kind-specific: x-list and
+lrit pages do; others learn of the sender's abort via T2T broadcast, sentinel
+polling, or (rebalance) the abort-stage notification.
+SDM (x-moss) reconnects instead; EC streams opt out of the Rx timeout (see
+[xs/TODO.md](xs/TODO.md#ec-enable-stream-receive-deadlines)).
+
 ### Known gaps
 
 - `Abort` checks the state and sets `abort.done` in separate steps: a concurrent

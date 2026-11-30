@@ -134,8 +134,9 @@ func (sdm *sharedDM) Open(config *cmn.Config, selected *cmn.XactConf) error {
 
 	// (re)init for a given 'selected' caller -------------------------------
 	extra := Extra{
-		XactConf: *selected,
-		Config:   config,
+		XactConf:      *selected,
+		Config:        config,
+		SkipRxTimeout: true, // x-moss handles missing entries via soft errors and GFN
 	}
 	SDM.dm.init(SDM.trname(), SDM.recv, cmn.OwtNone, extra)
 

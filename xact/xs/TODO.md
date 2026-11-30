@@ -13,6 +13,7 @@ dependencies noted where applicable.
 - [On-demand adaptive rate limiter for jobs](#on-demand-adaptive-rate-limiter-for-jobs)
 - [Data mover: finish without the receive-side quiesce](#data-mover-finish-without-the-receive-side-quiesce)
 - [Out-of-band control for all xactions](#out-of-band-control-for-all-xactions)
+- [EC: enable stream receive deadlines](#ec-enable-stream-receive-deadlines)
 - [prune: report the source-check errors](#prune-report-the-source-check-errors)
 - [Miscellaneous](#miscellaneous)
 
@@ -168,6 +169,19 @@ Goal: reliable control, independent of data streams and DM. HTTP alone does not 
   receiving `done` over HTTP does not establish ordering with data streams
 - define capability/version gating for mixed-version clusters; remove group-1 opcodes from
   transport/header.go only after legacy use is no longer supported, updating `IsControl` and tests too
+
+## EC: enable stream receive deadlines
+
+EC request/response handlers (`ec/manager.go`) opt out of the default transport Rx timeout.
+Their streams are shared across EC jobs and objects; a read deadline ends the stream request,
+so enabling it requires checking failure attribution and subsequent shared-stream recovery.
+
+- propagate receive/write failures to the waiting object operation, preserving the original cause;
+  `XactGet.dispatchResp` records `_writerReceive` errors, but the wait completion alone does not carry that error
+- handle header failures that cannot identify a bucket/object; do not abort unrelated EC jobs
+- recover terminated peer streams so subsequent EC operations can proceed
+- test stalled headers/payloads, partial slice/replica cleanup, waiting-operation failure, and a successful
+  operation after the failure; cover both request and response streams, then remove both opt-outs
 
 ## prune: report the source-check errors
 

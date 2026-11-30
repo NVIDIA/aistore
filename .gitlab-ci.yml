@@ -658,6 +658,24 @@ test:long:https:
     - make test-long
     - !reference [.https_template, script]
 
+# TODO: temporary - remove after the transport Rx timeout soak
+test:long:rx-timeout_temp:
+  <<: *test_long_skip_scheduled_def
+  rules:
+    - !reference [.skip_scheduled_rules, rules]
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+      allow_failure: true
+  variables:
+    BUCKET: "ais://ais-ci"
+    AIS_TRANSPORT_RX_TIMEOUT: "16s"
+  script:
+    - ${SCRIPTS_DIR}/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $FS_CNT --deployment all
+    - ais config cluster transport.rx_timeout
+    - AIS_ENDPOINT=http://localhost:11080 ais config cluster transport.rx_timeout
+    - make test-long
+    - ais show performance counters --verbose || true # incl. err.stream.in.slow.peer.n, if any
+
 test:long:python-extended:
   <<: *test_long_def
   variables:

@@ -961,7 +961,7 @@ type (
 		QuiesceTime  cos.Duration `json:"quiescent"`
 
 		// RxTimeout: receive-side window for reads of a stream request (headers, PDU framing, payload) -
-		// applies to data movers that enable it (see bundle.Extra.UseRxTimeout)
+		// enabled by default; receive endpoints can opt out (see bundle.Extra.SkipRxTimeout)
 		// - minimum transfer rate XferMinRate per read in progress (max read size: 2/3 window * XferMinRate,
 		//   capped at XferMaxRenew); time between reads does not count
 		// - 0 (default): derived at use, 1.5 * max(timeout.send_file_time, 2*idle_teardown + 2s) -

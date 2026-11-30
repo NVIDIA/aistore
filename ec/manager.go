@@ -108,11 +108,12 @@ func initManager() error {
 		bmd:     core.T.Bowner().Get(),
 	}
 	// EC `trnames` (ReqStreamName, RespStreamName) are constants, receive handlers static
-	if err := transport.Handle(ReqStreamName, ECM.recvRequest); err != nil {
+	// skip Rx timeout until shared-stream recovery is covered (see xact/xs/TODO.md)
+	if err := transport.Handle(ReqStreamName, ECM.recvRequest, true /*skipRxTimeout*/); err != nil {
 		return err
 	}
 	ECM.setLast()
-	return transport.Handle(RespStreamName, ECM.recvResponse) // install EC handler => transport demux
+	return transport.Handle(RespStreamName, ECM.recvResponse, true /*skipRxTimeout*/) // install EC handler => transport demux
 }
 
 func (mgr *Manager) req() *bundle.Streams  { return mgr.reqBundle.Load() }

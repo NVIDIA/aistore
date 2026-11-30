@@ -79,7 +79,7 @@ Intra-cluster transport is designed to sustain peer-to-peer traffic for hours or
 
 On the sender, `transport.idle_teardown` lets the stream collector end an idle HTTP request and release resources associated with that request. The logical stream remains available: the next `Send` starts another request. `Fin` and abort/stop terminate the stream itself; see [closing and completions](#closing-and-completions). Receive-side quiescence coordinates teardown separately from the idle request policy.
 
-Since v5.3, receive endpoints can opt into the Rx timeout - a sliding read deadline - via `Handle(..., true)` or `bundle.Extra.UseRxTimeout`. This protects receivers from a stalled or frozen sender holding a request, receive goroutine, or partial write indefinitely. One window, `W`, covers all request-body reads: object headers, PDU framing, and payload. It is never cleared between objects.
+Since v5.3, intra-cluster receive endpoints apply the Rx timeout - a sliding read deadline - by default. EC request/response streams and x-moss's shared data mover opt out via `Handle(..., true /*skipRxTimeout*/)` or `bundle.Extra.SkipRxTimeout`. This protects receivers from a stalled or frozen sender holding a request, receive goroutine, or partial write indefinitely. One window, `W`, covers all request-body reads: object headers, PDU framing, and payload. It is never cleared between objects.
 
 **The Rx timeout enforces a minimum transfer rate on reads in progress - the same 64 KiB/s as GET (see [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate)). Time between reads, including local processing, does not count. Waiting for the next object header is a read in progress and can time out. It sets no limit on object size or total object, request, connection, or stream duration.**
 
@@ -98,6 +98,8 @@ W = 1.5 * max(timeout.send_file_time, 2 * (transport.idle_teardown + tick))
 ```
 
 Here `tick` is the stream collector's one-second tick. With the 1.5 factor, a blocked read gets at least `timeout.send_file_time` - no less than the backend read deadline allows when the sender relays a remote source (e.g., copying a remote bucket) straight into the stream. An explicit `transport.rx_timeout` below `1.5 * timeout.send_file_time` can be stricter than that. Lazy renewal leaves a blocked read approximately `2W/3` to `W` before expiry. The derived window includes room for normal sender idle teardown; an explicit positive value is validated against that allowance as well. A healthy idle request should end normally on the sender before its read deadline expires, allowing the next send to reopen the request on the same logical stream.
+
+On expiry, the receiver passes the error to the receive callback, counts it once per request (`err.stream.in.slow.peer.n`), logs it sparsely, and ends the request with 408. On the sender, the failed request terminates the stream: with `Parent.Xact` set and no `Parent.TermedCB`, the parent xaction aborts - the case for all job-owned data movers; the shared data mover (SDM) installs `TermedCB` to reconnect instead.
 
 ## Closing and completions
 

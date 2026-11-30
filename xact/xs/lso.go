@@ -1031,7 +1031,9 @@ func (r *LsoXact) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) er
 	debug.Assert(r.walk.remote)
 
 	if err != nil && !cos.IsOkEOF(err) {
-		nlog.Errorln(core.T.String(), r.String(), len(r.remtCh), err)
+		if !cmn.IsErrSlowSendingPeer(err) { // otherwise, logged (sparsely) by transport
+			nlog.Errorln(core.T.String(), r.String(), len(r.remtCh), err)
+		}
 		r.Abort(err)
 		return err
 	}

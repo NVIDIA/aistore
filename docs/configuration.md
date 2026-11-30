@@ -502,14 +502,18 @@ Changes apply to new transfers. The flag disables the write and read deadlines o
 
 Disabling is not recommended. Without these deadlines, a stalled client can hold the object's read lock, an open file, and a goroutine indefinitely. A stalled cold-GET backend can hold the object's *write* lock, blocking every access to that object unless another timeout or cancellation ends the operation.
 
-**Intra-cluster transport (optional).** Since v5.3, data movers that opt in (currently, archiving, copying and transforming buckets) apply the same minimum transfer rate on the receive side of intra-cluster streams, with two differences:
+**Intra-cluster transport.** Since v5.3, intra-cluster receive endpoints apply the same minimum transfer rate by default, except for EC request/response streams and x-moss's shared data mover. There are two differences:
 
 - window: `transport.rx_timeout` - zero (default) derives 1.5 x `timeout.send_file_time` (7.5m by default), extended if needed to cover sender idle teardown; a blocked read then gets at least `timeout.send_file_time` - the backend read deadline of a remote source that the sender relays (e.g., copying a remote bucket);
 - the rate applies only to reads in progress: time between reads does not count; waiting for the next object header does count, but a healthy idle request ends on the sender (`transport.idle_teardown`) before the window expires - the window is validated against that.
 
 Feature flag `Disable-GET-Deadline` does not apply: to effectively disable, set a large `transport.rx_timeout` (e.g., 1h).
 
-A stream request that misses the read deadline fails with `slow sending peer: read deadline exceeded (transport.rx_timeout window <window>, renewal size <renewal size>)`. Each such request is counted once in `err.stream.in.slow.peer.n` (Prometheus: `err_stream_in_slow_peer_count`) and logged (sparsely) on the receiving target; the data mover reports the failure through its job error counters. See [transport: stream lifecycle and read deadlines](/transport/README.md#stream-lifecycle-and-read-deadlines).
+A stream request that misses the read deadline fails with `slow sending peer: read deadline exceeded (transport.rx_timeout window <window>, renewal size <renewal size>): <cause>`. The receiving target ends the request with **408 Request Timeout**, counts it once in `err.stream.in.slow.peer.n` (Prometheus: `err_stream_in_slow_peer_count`), logs it (sparsely), and records it in the receiving job's error counters.
+
+> Job-level error reporting is (job) specific: receivers may record the failure via AddErr, retain it as an abort cause, or rely on the sender’s abort propagation. The transport counter counts timed-out requests independently of these paths.
+
+On the sender side, the failed request terminates the stream and aborts the job that owns it - e.g., archive, copy/transform, x-list, global rebalance: a stalled peer fails the job instead of holding it indefinitely. See [transport: stream lifecycle and read deadlines](/transport/README.md#stream-lifecycle-and-read-deadlines).
 
 ### Network settings
 

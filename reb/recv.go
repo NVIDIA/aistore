@@ -34,10 +34,17 @@ func (*Reb) _recvAbrt(err error, xreb *xs.Rebalance) error {
 	return nil
 }
 
+// skip slow sending peer - logged (sparsely) by transport
+func logRxErr(err error) {
+	if !cmn.IsErrSlowSendingPeer(err) {
+		nlog.ErrorDepth(1, err)
+	}
+}
+
 func (reb *Reb) recvObj(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 	defer transport.DrainAndFreeReader(objReader)
 	if err != nil {
-		nlog.Errorln(err)
+		logRxErr(err)
 		return err
 	}
 
@@ -99,7 +106,7 @@ func (reb *Reb) recvObj(hdr *transport.ObjHdr, objReader io.Reader, err error) e
 
 func (reb *Reb) recvAckNtfn(hdr *transport.ObjHdr, _ io.Reader, err error) error {
 	if err != nil {
-		nlog.Errorln(err)
+		logRxErr(err)
 		return err
 	}
 
@@ -303,7 +310,7 @@ rx:
 	erp := core.T.PutObject(lom, params)
 	core.FreePutParams(params)
 	if erp != nil {
-		nlog.Errorln(erp)
+		logRxErr(erp)
 		return erp
 	}
 	// stats
@@ -505,8 +512,8 @@ func (reb *Reb) recvECData(hdr *transport.ObjHdr, unpacker *cos.ByteUnpack, read
 		return nil
 	}
 	if err := reb.receiveCT(req, hdr, reader, xreb); err != nil {
-		err = fmt.Errorf("%s g[%d]: failed to receive CT from t[%s] for %s: %v", core.T, req.rebID, hdr.SID, hdr.Cname(), err)
-		nlog.Errorln(err)
+		err = fmt.Errorf("%s g[%d]: failed to receive CT from t[%s] for %s: %w", core.T, req.rebID, hdr.SID, hdr.Cname(), err)
+		logRxErr(err)
 		return err
 	}
 	return nil

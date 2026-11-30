@@ -43,7 +43,7 @@ type (
 		Smap             *meta.Smap // TODO: xactions to pass
 		SizePDU          int32
 		MaxHdrSize       int32
-		UseRxTimeout     bool // bound stalled reads; see ../README.md#stream-lifecycle-and-read-deadlines
+		SkipRxTimeout    bool // opt out of read deadlines; see ../README.md#stream-lifecycle-and-read-deadlines
 		SkipGenericStats bool // if true, DM does not auto-increment In/OutObjs - caller does
 	}
 	// data mover is an easy-to-use stream bundle
@@ -132,12 +132,12 @@ func (dm *DM) RegRecv() error {
 	if dm.stage.regged.Load() {
 		return errors.New("duplicated reg: " + dm.String())
 	}
-	if err := transport.Handle(dm.data.trname, dm.wrapRecvData, dm.UseRxTimeout); err != nil {
+	if err := transport.Handle(dm.data.trname, dm.wrapRecvData, dm.SkipRxTimeout); err != nil {
 		return err
 	}
 
 	if dm.useACKs() {
-		if err := transport.Handle(dm.ack.trname, dm.wrapRecvACK); err != nil {
+		if err := transport.Handle(dm.ack.trname, dm.wrapRecvACK, dm.SkipRxTimeout); err != nil {
 			if nerr := transport.Unhandle(dm.data.trname); nerr != nil {
 				nlog.Errorln("FATAL:", err, "[ nested:", nerr, dm.String(), "]")
 				debug.AssertNoErr(nerr)

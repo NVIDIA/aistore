@@ -109,6 +109,29 @@ To make it even more convenient, consider setting up an alias:
 alias cais="bash ${GOPATH}/src/github.com/NVIDIA/aistore/scripts/clean-deploy --aws --gcp"
 ```
 
+#### Transport receive timeout testing
+
+The local deployment generator accepts `AIS_TRANSPORT_RX_TIMEOUT` (default `0s`, the derived window).
+It sets the initial `transport.rx_timeout` in both clusters when deploying with `--deployment all`:
+
+```bash
+export AIS_TRANSPORT_RX_TIMEOUT=16s
+./scripts/clean_deploy.sh --cleanup --target-cnt 6 --proxy-cnt 6 --mountpath-cnt 4 --deployment all --remote-target-cnt 2
+BUCKET=ais://ais-ci make test-long
+```
+
+In GitLab, set the variable when running a manual job (e.g., `test:long`, `test:long:https`, or a cloud-backed
+long job): the job deploys both clusters with it. A pipeline schedule can also set it - note that `test:long`
+and `test:long:https` do not run in scheduled pipelines.
+
+An explicit 16s window gives a blocked read about 10.7–16s; this stress setting can expire before
+`timeout.send_file_time` while a sender relays a stalled backend. EC request/response streams and
+x-moss's shared data mover remain opted out.
+
+Persisted cluster configuration takes precedence when reusing a deployment. For an existing cluster,
+use `ais config cluster transport.rx_timeout=16s` (repeat with the remote cluster's `AIS_ENDPOINT`).
+To restore the derived window, set `transport.rx_timeout=0s` on both clusters and unset the deployment variable.
+
 #### Example: minimal remote cluster
 
 The command below can be conveniently used to develop with remote AIS clusters and/or test related functionality.

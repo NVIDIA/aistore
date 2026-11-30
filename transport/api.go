@@ -244,12 +244,12 @@ func (s *Stream) finCanceled(cause error) error {
 // receive-side API //
 //////////////////////
 
-// register a receive endpoint; optionally bound stalled reads (no progress for transport.rx_timeout)
+// register a receive endpoint; bound stalled reads unless explicitly skipped
 // see README.md#stream-lifecycle-and-read-deadlines
-func Handle(trname string, rxObj RecvObj, useRxTimeout ...bool) error {
+func Handle(trname string, rxObj RecvObj, skipRxTimeout ...bool) error {
 	h := &handler{trname: trname, rxObj: rxObj}
-	if len(useRxTimeout) > 0 {
-		h.useRxTimeout = useRxTimeout[0]
+	if len(skipRxTimeout) > 0 {
+		h.skipRxTimeout = skipRxTimeout[0]
 	}
 	return oput(trname, h)
 }

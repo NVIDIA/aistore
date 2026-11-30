@@ -169,12 +169,11 @@ func (r *XactTCB) newDM(sizePDU int32, smap *meta.Smap) error {
 	const trname = "tcb-"
 	config := r.BckJog.Config
 	extra := bundle.Extra{
-		RecvAck:      nil, // no ACKs
-		Config:       config,
-		Smap:         smap,
-		XactConf:     config.TCB.XactConf,
-		SizePDU:      sizePDU,
-		UseRxTimeout: true,
+		RecvAck:  nil, // no ACKs
+		Config:   config,
+		Smap:     smap,
+		XactConf: config.TCB.XactConf,
+		SizePDU:  sizePDU,
 	}
 	// in re cmn.OwtPut: see comment inside _recv()
 	dm := bundle.NewDM(trname+r.ID(), r.recv, r.owt, extra)
