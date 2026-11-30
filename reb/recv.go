@@ -269,16 +269,18 @@ func (reb *Reb) recvObjRegular(hdr *transport.ObjHdr, objReader io.Reader, xreb 
 		}
 
 	drainOk: // success paths that require only draining
+		if err := cos.DrainReader(objReader); err != nil {
+			return err
+		}
 		xreb.InObjsAdd(1, hdr.ObjAttrs.Size)
-		goto drain
+		return nil
 
 	ambiguity:
 		// cannot decide between the source and the destination
 		nlog.Warningln("recv ambiguity - dropping/discarding [", xreb.ID(), lom.Cname(), lom.ObjAttrs().String(), hdr.ObjAttrs.String(), "]")
 
 	drain: // drop/discard paths (no stats)
-		cos.DrainReader(objReader)
-		return nil
+		return cos.DrainReader(objReader)
 	}
 
 rx:

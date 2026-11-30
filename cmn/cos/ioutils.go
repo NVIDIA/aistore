@@ -333,10 +333,11 @@ func ChecksumReader(r io.Reader, cksumType string) (n int64, cksum *CksumHash, e
 	return n, cksum, err
 }
 
-// DrainReader reads and discards all the data from a reader.
-// No need for `io.CopyBuffer` as `io.Discard` has efficient `io.ReaderFrom` implementation.
-func DrainReader(r io.Reader) {
-	io.Copy(io.Discard, r)
+// read and discard all the data from a reader; return read error, if any
+// - no need for `io.CopyBuffer` as `io.Discard` has efficient `io.ReaderFrom` implementation
+func DrainReader(r io.Reader) error {
+	_, err := io.Copy(io.Discard, r)
+	return err
 }
 
 // FloodWriter writes `n` random bytes to provided writer.

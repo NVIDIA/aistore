@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -384,6 +385,49 @@ func TestTCBPeerAbort(t *testing.T) {
 			tassert.Fatalf(t, err != nil && err.Error() == cause, "lost original cause: %v", err)
 			tassert.Fatalf(t, xact.IsErrRecvAbortXact(err) && r.SkipAbortBcast(err), "received abort would be re-broadcast")
 			tassert.Fatalf(t, len(s.pend.last) == 1, "aborted peer was marked done")
+		})
+	}
+}
+
+type tcoRecvTarget struct{ core.Target }
+
+func (*tcoRecvTarget) PutObject(_ *core.LOM, params *core.PutParams) error {
+	_, err := io.Copy(io.Discard, params.Reader)
+	return err
+}
+
+func TestTCORecvError(t *testing.T) {
+	want := cmn.NewErrSlowSendingPeer(os.ErrDeadlineExceeded, 16*time.Second, cos.MiB)
+	t.Run("header", func(t *testing.T) {
+		r := &XactTCO{}
+		r.Base.InitBase(t.Context(), cos.GenUUID(), apc.ActCopyObjects, nil)
+		err := r.recv(&transport.ObjHdr{SID: "peer"}, nil, want)
+		tassert.Fatalf(t, err == want && r.ErrCnt() == 1, "lost incoming receive error: %v (count %d)", err, r.ErrCnt())
+	})
+
+	fs.NewTestMFS(mock.NewIOS())
+	mpath := t.TempDir()
+	_, err := fs.AddTestMpath(mpath, "daeID")
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { fs.Remove(mpath) })
+	bck := meta.NewBck("tco-recv", apc.AIS, cmn.NsGlobal, &cmn.Bprops{})
+	prev := core.T
+	tm := mock.NewTarget(mock.NewBaseBownerMock(bck))
+	core.T = &tcoRecvTarget{Target: tm}
+	t.Cleanup(func() { core.T = prev })
+
+	for _, cause := range []error{want, io.ErrUnexpectedEOF, syscall.EIO} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			r := &XactTCO{}
+			r.Base.InitBase(t.Context(), cos.GenUUID(), apc.ActCopyObjects, bck)
+			lom := core.AllocLOM("obj")
+			defer core.FreeLOM(lom)
+			hdr := &transport.ObjHdr{Bck: bck.Clone(), ObjAttrs: cmn.ObjAttrs{Size: 1024}}
+			hdr.ObjAttrs.Atime = time.Now().UnixNano()
+			reader := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(cause))
+			err := r._put(hdr, reader, lom)
+			tassert.Fatalf(t, errors.Is(err, cause), "lost original PUT error: %v", err)
+			tassert.Fatalf(t, r.ErrCnt() == 1 && r.ctl.rxPut.Load() == 0, "failed receive counted as successful")
 		})
 	}
 }

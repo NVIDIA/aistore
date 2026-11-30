@@ -6,10 +6,14 @@ package reb
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -20,6 +24,8 @@ import (
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/transport"
+	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
 )
 
@@ -27,6 +33,61 @@ const (
 	tstBck  = "reb-test-bucket"
 	tstPeer = "t-peer"
 )
+
+// propagate drain failures without counting success or changing the existing object
+func TestRecvDrainError(t *testing.T) {
+	want := cmn.NewErrSlowSendingPeer(os.ErrDeadlineExceeded, 16*time.Second, cos.MiB)
+	for _, tc := range []struct {
+		name      string
+		duplicate bool
+		fail      bool
+	}{
+		{"duplicate-ok", true, false},
+		{"duplicate-timeout", true, true},
+		{"discard-timeout", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := core.T
+			t.Cleanup(func() { core.T = prev })
+			mi, bck := tstInitMpath(t)
+			t.Cleanup(func() { fs.Remove(mi.Path) })
+			fqn := tstPutObj(t, bck, "obj", tstObjSpec{cksum: tstCksum})
+			lom := core.AllocLOM("obj")
+			defer core.FreeLOM(lom)
+			if err := lom.InitCmnBck(&bck); err != nil {
+				t.Fatal(err)
+			}
+			if err := lom.Load(false, false); err != nil {
+				t.Fatal(err)
+			}
+			hdr := &transport.ObjHdr{Bck: bck, ObjName: "obj", ObjAttrs: *lom.ObjAttrs()}
+			if !tc.duplicate {
+				hdr.ObjAttrs.Size++
+				lom.Bprops().Versioning.Enabled = true
+			}
+			rargs := tstRargs(t)
+			xreb := rargs.xreb
+			xreb.Args = &xreg.RebArgs{}
+			reb := rargs.m
+			reb.stages.stage.Store(rebStageTraverse)
+			var reader io.Reader = strings.NewReader(strings.Repeat("x", int(hdr.ObjAttrs.Size)))
+			if tc.fail {
+				reader = io.MultiReader(reader, iotest.ErrReader(want))
+			}
+			err := reb.recvObjRegular(hdr, reader, xreb)
+			if tc.fail {
+				if !errors.Is(err, want) || xreb.InObjs() != 0 {
+					t.Fatalf("lost drain failure: err=%v, received=%d", err, xreb.InObjs())
+				}
+			} else if err != nil || xreb.InObjs() != 1 {
+				t.Fatalf("failed healthy drain: err=%v, received=%d", err, xreb.InObjs())
+			}
+			if info, err := os.Stat(fqn); err != nil || info.Size() != tstObjSize {
+				t.Fatalf("existing object changed: %v, %v", info, err)
+			}
+		})
+	}
+}
 
 // a per-object failure must not truncate the mountpath walk
 func TestJoggerWalkContinuesOnObjErr(t *testing.T) {

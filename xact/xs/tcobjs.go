@@ -375,6 +375,7 @@ outer:
 // NOTE: strict(est) error handling: abort on any of the errors below
 func (r *XactTCO) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 	if err != nil && !cos.IsOkEOF(err) {
+		r.AddErr(err, 5, cos.ModXs) // logged by transport (compare w/ tcb)
 		goto ex
 	}
 
@@ -442,7 +443,7 @@ func (r *XactTCO) _put(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LOM
 	if err == nil {
 		r.ctl.rxPut.Inc()
 	}
-	return nil
+	return err
 }
 
 func (r *XactTCO) CtlMsg() string {
