@@ -18,18 +18,29 @@ class TestBucketEntry(TestCase):
         self.assertEqual(entry.custom_metadata, {"k": "v"})
 
     def test_non_utf8_metadata(self):
-        wire = msgspec.msgpack.encode(
-            {"n": "obj", "m": "[:key:lastX%20byte :mixed:%C3Y]"}
-        )
-        entry = msgspec.msgpack.decode(
-            wire.replace(b"lastX", b"last\xff").replace(b"%C3Y", b"%C3\xa9"),
-            type=BucketEntry,
-        )
-        self.assertEqual(entry.custom_metadata["mixed"], "é")
-        self.assertEqual(
-            entry.custom_metadata["key"].encode("utf-8", "surrogateescape"),
-            b"last\xff byte",
-        )
+        # Exercise fixstr, str8, str16 and str32 headers.
+        for size in (0, 32, 256, 65536):
+            with self.subTest(padding=size):
+                padding = "x" * size
+                wire = msgspec.msgpack.encode(
+                    {"n": "obj", "m": f"[:key:lastX%20byte :mixed:%C3Y{padding}]"}
+                )
+                entry = msgspec.msgpack.decode(
+                    wire.replace(b"lastX", b"last\xff").replace(b"%C3Y", b"%C3\xa9"),
+                    type=BucketEntry,
+                )
+                metadata = entry.custom_metadata
+                self.assertEqual(metadata["mixed"], "é" + padding)
+                self.assertEqual(
+                    metadata["key"].encode("utf-8", "surrogateescape"), b"last\xff byte"
+                )
+
+    def test_invalid_metadata_wire_value(self):
+        for raw in (msgspec.msgpack.encode(42), b"\xd9\x02\xff", b"\xa1\xff\x00"):
+            with self.subTest(raw=raw):
+                entry = BucketEntry(n="obj", m=msgspec.Raw(raw))
+                with self.assertRaises(msgspec.DecodeError):
+                    _ = entry.custom_metadata
 
     def test_custom_metadata(self):
         date = "Fri, 20 Nov 2026 12:34:56 GMT"

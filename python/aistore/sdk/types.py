@@ -29,6 +29,9 @@ from aistore.sdk.const import (
 )
 from aistore.sdk.utils import decode_listing_metadata, get_digest, xoshiro256_hash
 
+_EMPTY_LISTING_METADATA = msgspec.Raw(msgspec.msgpack.encode(""))
+_STR_OFFSETS = {0xD9: 2, 0xDA: 3, 0xDB: 5}  # MessagePack str8, str16, str32
+
 
 # pylint: disable=too-few-public-methods,unused-variable,missing-function-docstring,too-many-lines
 class ActionMsg(BaseModel):
@@ -117,9 +120,6 @@ class Smap(BaseModel):
         return selected_node
 
 
-_EMPTY_LISTING_METADATA = msgspec.Raw(msgspec.msgpack.encode(""))
-
-
 class BucketEntry(msgspec.Struct):
     """
     Represents a single entry in a bucket -- an object
@@ -172,12 +172,24 @@ class BucketEntry(msgspec.Struct):
         """Custom metadata returned by a listing with `props="name,custom"`."""
         if self.m is _EMPTY_LISTING_METADATA:
             return {}
+        return decode_listing_metadata(self._decode_listing_text(), self.version)
+
+    def _decode_listing_text(self) -> str:
+        raw = self.m
         try:
-            custom = msgspec.msgpack.decode(self.m, type=str)
-        except UnicodeDecodeError as err:
-            # Go metadata strings can contain arbitrary bytes.
-            custom = err.object.decode("utf-8", errors="surrogateescape")
-        return decode_listing_metadata(custom, self.version)
+            return msgspec.msgpack.decode(raw, type=str)
+        except (UnicodeDecodeError, msgspec.DecodeError):
+            # Go strings can contain arbitrary bytes. Raw validates one complete value.
+            view = memoryview(msgspec.msgpack.decode(raw, type=msgspec.Raw))
+            # The tag gives the header size so we can decode only the original string bytes.
+            tag = view[0]
+            if 0xA0 <= tag <= 0xBF:  # fixstr
+                start = 1
+            else:
+                start = _STR_OFFSETS.get(tag)
+                if start is None:
+                    raise
+            return str(view[start:], "utf-8", errors="surrogateescape")
 
     @property
     def name(self):
