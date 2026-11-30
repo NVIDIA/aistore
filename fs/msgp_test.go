@@ -18,7 +18,7 @@ import (
 
 // See scripts/msgp/README.md for the existing msgpack coverage and notes.
 
-// note: identical marshalMsgp and unmarshalMsgp helpers in stats/msgp_internal_test.go
+// note: identical marshalMsgp and unmarshalMsgp helpers in stats/unit_internal_test.go
 // (to keep each source self-contained)
 
 func marshalMsgp(v interface{ EncodeMsg(*msgp.Writer) error }) ([]byte, error) {

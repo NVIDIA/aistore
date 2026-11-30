@@ -271,7 +271,7 @@ Practical consequences:
 - **Never read `.ais.conf` to find out what a setting is.** Use the CLI or the API. It is protected metadata rather than plain JSON, and it is an internal representation.
 - **Defaults can change between AIStore releases.** Either way, check the release notes and set the desired value again if it differs from the new default. A value equal to the current canonical default cannot be pinned by explicitly setting it; it may be pruned again.
 
-The sections AIStore can reconstruct this way, as of v5.0 (22 in total; the same set is listed again under [Default-enabled sections](#default-enabled-sections), where `expectedOmittable` in `cmn/prune_defaults_internal_test.go` is the authoritative source):
+The sections AIStore can reconstruct this way, as of v5.0 (22 in total; the same set is listed again under [Default-enabled sections](#default-enabled-sections), where `expectedOmittable` in `cmn/unit_internal_test.go` is the authoritative source):
 
 ```text
 arch          chunks        client        checksum      disk
@@ -657,7 +657,7 @@ All of the following must hold:
 4. That default is independent of node role, hardware size, topology, environment, and startup order.
 5. The section holds only value-typed fields - no maps, slices, pointers, interfaces, functions, or channels.
 6. Every runtime path sees a non-nil section after hydration.
-7. It implements the private `defaultOmittable` marker and appears in `expectedOmittable` in `cmn/prune_defaults_internal_test.go`.
+7. It implements the private `defaultOmittable` marker and appears in `expectedOmittable` in `cmn/unit_internal_test.go`.
 8. Rolling-upgrade and downgrade behavior is reviewed and documented in the release notes.
 
 The value-type restriction exists because `PruneOmittables` validates a shallow scratch copy: reference fields could alias live state, and nil-versus-empty would defeat stable default comparison.
@@ -705,7 +705,7 @@ A hand-written initial `{"rebalance":{"enabled":false}}` or `{"fshc":{"enabled":
 
 A partially specified initial section is supported **only when `enabled` is explicit**. A customized `rebalance` or `fshc` section that omits `enabled` is unsupported, because omission is indistinguishable from explicit `false` - `{"rebalance":{"dest_retry_time":"3m"}}` is not wholly zero, so the sentinel above cannot rescue it. Documented on the `RebalanceConf` and `FSHCConf` struct definitions and in [the operator section above](#sections-that-are-on-by-default-need-care).
 
-Both sections clear the bar and are omittable. The full set as of v5.0 - 22 sections, with `expectedOmittable` in `cmn/prune_defaults_internal_test.go` as the authoritative list:
+Both sections clear the bar and are omittable. The full set as of v5.0 - 22 sections, with `expectedOmittable` in `cmn/unit_internal_test.go` as the authoritative list:
 
 ```text
 arch          chunks        client        checksum      disk
@@ -778,7 +778,7 @@ Coverage for any configuration change should include:
 - startup from both plain-text initial and persisted sparse configuration;
 - release-note updates whenever the omittable set changes.
 
-[`cmn/prune_defaults_internal_test.go`](https://github.com/NVIDIA/aistore/blob/main/cmn/prune_defaults_internal_test.go), the configuration tests under `cmn/tests`, and the metasync tests under `ais` encode these invariants. Extend `expectedOmittable` only as part of the same reviewed change.
+[`cmn/unit_internal_test.go`](https://github.com/NVIDIA/aistore/blob/main/cmn/unit_internal_test.go), the configuration tests under `cmn/tests`, and the metasync tests under `ais` encode these invariants. Extend `expectedOmittable` only as part of the same reviewed change.
 
 ## Related documentation
 

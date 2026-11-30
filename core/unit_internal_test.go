@@ -1,15 +1,19 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
  */
 package core
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -21,8 +25,15 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools/tassert"
+
+	onexxh "github.com/OneOfOne/xxhash"
 )
+
+//
+// headbatch ----------------------------------------------------------------
+//
 
 type (
 	hdbTarget struct {
@@ -530,5 +541,511 @@ func BenchmarkHdbBatcher(b *testing.B) {
 	}
 	if st := hb.End(); st.Dropped+st.SmapChanged != 0 {
 		b.Fatalf("%+v", st)
+	}
+}
+
+//
+// lcache -------------------------------------------------------------------
+//
+
+const lcacheTestCksum = cos.ChecksumOneXxh
+
+type (
+	lcacheTestTarget struct {
+		Target
+		t   *testing.T
+		bmd lcacheTestBowner
+	}
+	lcacheTestBowner struct{ meta.BMD }
+	lcacheTestStats  struct{ cos.StatsUpdater }
+)
+
+func (tt *lcacheTestTarget) Bowner() meta.Bowner         { return &tt.bmd }
+func (*lcacheTestTarget) PageMM() *memsys.MMSA           { return memsys.PageMM() }
+func (*lcacheTestTarget) ByteMM() *memsys.MMSA           { return memsys.ByteMM() }
+func (*lcacheTestTarget) StatsUpdater() cos.StatsUpdater { return lcacheTestStats{} }
+func (o *lcacheTestBowner) Get() *meta.BMD               { return &o.BMD }
+func (lcacheTestStats) Inc(string)                       {}
+
+func (tt *lcacheTestTarget) FSHC(err error, _ *fs.Mountpath, fqn string) {
+	tt.t.Errorf("unexpected filesystem error on %s: %v", fqn, err)
+}
+
+func newLcacheTest(t *testing.T, policy apc.WritePolicy) *LOM {
+	t.Helper()
+	mi, err := fs.NewMountpath(t.TempDir(), cos.TestMpathLabel)
+	tassert.CheckFatal(t, err)
+
+	// install the mountpath without probing block devices
+	fs.NewTestMFS(nil)
+	fs.PutMPI(fs.MPI{mi.Path: mi}, nil)
+	t.Cleanup(func() { fs.PutMPI(nil, nil) })
+
+	bck := meta.NewBck("lcache-test", apc.AIS, cmn.NsGlobal, &cmn.Bprops{
+		BID:         NewBID(1, true),
+		Cksum:       cmn.CksumConf{Type: lcacheTestCksum},
+		WritePolicy: cmn.WritePolicyConf{MD: policy},
+	})
+	prev := T
+	tt := &lcacheTestTarget{t: t}
+	tt.bmd.Providers = make(meta.Providers)
+	tt.bmd.Add(bck)
+	Tinit(tt, nil, false /*run HK*/)
+	t.Cleanup(func() { T = prev })
+
+	lom := &LOM{ObjName: "object"}
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	tassert.CheckFatal(t, os.MkdirAll(filepath.Dir(lom.FQN), 0o755))
+	return lom
+}
+
+func lcacheTestChecksum(data string) *cos.Cksum {
+	return cos.NewCksum(lcacheTestCksum, cos.ChecksumB2S([]byte(data), lcacheTestCksum))
+}
+
+func lcacheTestWrite(t *testing.T, lom *LOM, data string) {
+	t.Helper()
+	work := lom.GenFQN(fs.WorkCT, fs.WorkfilePut)
+	tassert.CheckFatal(t, os.MkdirAll(filepath.Dir(work), 0o755))
+	tassert.CheckFatal(t, os.WriteFile(work, []byte(data), 0o600))
+	lom.Lock(true)
+	defer lom.Unlock(true)
+	lom.SetSize(int64(len(data)))
+	lom.SetCksum(lcacheTestChecksum(data))
+	lom.SetAtimeUnix(time.Now().Add(-time.Hour).UnixNano())
+	tassert.CheckFatal(t, lom.RenameFinalize(work))
+	tassert.CheckFatal(t, lom.PersistMain(false /*chunked*/))
+}
+
+func lcacheTestCandidate(t *testing.T, lom *LOM) (*evct, *lmeta) {
+	t.Helper()
+	cache, md := lom.fromCache()
+	if md == nil {
+		t.Fatal("expected a cached LOM")
+	}
+	e := &evct{mi: lom.mi, cache: cache, parent: &lchk{}, now: time.Now().Add(time.Hour)}
+	e.adv.Batch = 0xff // keep these passes independent of sampled system load
+	return e, md
+}
+
+func lcacheTestCheckDisk(t *testing.T, lom *LOM, want string) {
+	t.Helper()
+	fresh := &LOM{ObjName: lom.ObjName}
+	tassert.CheckFatal(t, fresh.InitBck(lom.Bck()))
+	tassert.CheckFatal(t, fresh.FromFS())
+	data, err := os.ReadFile(fresh.FQN)
+	tassert.CheckFatal(t, err)
+	if string(data) != want || fresh.Lsize(true) != int64(len(data)) ||
+		!lcacheTestChecksum(string(data)).Equal(fresh.Checksum()) {
+		t.Fatalf("disk content %q and LOM size/checksum %d/%v, want %q and matching metadata",
+			data, fresh.Lsize(true), fresh.Checksum(), want)
+	}
+}
+
+func lcacheTestCheckNoXattr(t *testing.T, lom *LOM) {
+	t.Helper()
+	fresh := &LOM{ObjName: lom.ObjName}
+	tassert.CheckFatal(t, fresh.InitBck(lom.Bck()))
+	if err := fresh.LoadMetaFromFS(); !cmn.IsErrLmetaNotFound(err) {
+		t.Fatalf("expected no LOM xattr, got %v", err)
+	}
+}
+
+func TestLcacheEvictConcurrentRead(t *testing.T) {
+	const (
+		content = "read while evicting"
+		n       = 4
+		rounds  = 64
+	)
+	lom := newLcacheTest(t, apc.WriteImmediate)
+	lcacheTestWrite(t, lom, content)
+	e, old := lcacheTestCandidate(t, lom)
+	want := lcacheTestChecksum(content)
+	oldAtime := old.Atime
+
+	readers := make([]LOM, n)
+	for i := range readers {
+		readers[i].ObjName = lom.ObjName
+		tassert.CheckFatal(t, readers[i].InitBck(lom.Bck()))
+	}
+	start := make(chan struct{})
+	var ready, workers sync.WaitGroup
+	ready.Add(n)
+	for i := range readers {
+		reader := &readers[i]
+		workers.Go(func() {
+			reader.Lock(false)
+			err := reader.Load(true /*cache it*/, true /*locked*/)
+			ready.Done()
+			<-start
+			reader.Unlock(false)
+			if err != nil {
+				t.Errorf("initial load: %v", err)
+				return
+			}
+
+			for j := range rounds {
+				reader.Lock(false)
+				err = reader.Load(true, true)
+				if err != nil || reader.Lsize() != int64(len(content)) || !want.Equal(reader.Checksum()) {
+					reader.Unlock(false)
+					t.Errorf("load %d: size=%d checksum=%v err=%v", j, reader.Lsize(), reader.Checksum(), err)
+					return
+				}
+				reader.SetAtimeUnix(time.Now().Add(-time.Duration(i%2) * time.Second).UnixNano())
+				reader.Recache()
+				reader.Unlock(false)
+			}
+		})
+	}
+
+	ready.Wait()
+	done := make(chan struct{})
+	go func() {
+		e.f(lom.digest, old)
+		close(done)
+	}()
+	// clean eviction proceeds even with readers holding the lock
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		close(start)
+		workers.Wait()
+		<-done
+		t.Fatal("clean eviction waited for readers")
+	}
+	firstEvicted := e.evicted
+	close(start)
+	for range rounds {
+		if current, ok := e.cache.Load(lom.digest); ok {
+			e.f(lom.digest, current)
+		}
+		runtime.Gosched()
+	}
+	workers.Wait()
+
+	if firstEvicted != 1 {
+		t.Fatalf("expected clean eviction while readers held the lock, got %d", firstEvicted)
+	}
+	if old.uname == nil || *old.uname != lom.Uname() || old.Atime != oldAtime ||
+		old.Size != int64(len(content)) || !want.Equal(old.Cksum) {
+		t.Fatal("eviction changed metadata still held by a reader")
+	}
+	lcacheTestCheckDisk(t, lom, content)
+}
+
+func TestLcacheEvictDirtyBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exclusive bool
+	}{
+		{"reader", false},
+		{"writer", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const content = "dirty while locked"
+			lom := newLcacheTest(t, apc.WriteDelayed)
+			lcacheTestWrite(t, lom, content)
+			e, md := lcacheTestCandidate(t, lom)
+			if !md.isDirty() {
+				t.Fatal("expected a dirty candidate")
+			}
+
+			lom.Lock(tc.exclusive)
+			done := make(chan struct{})
+			go func() {
+				e.f(lom.digest, md)
+				close(done)
+			}()
+			select {
+			case <-done:
+				lom.Unlock(tc.exclusive)
+			case <-time.After(5 * time.Second):
+				lom.Unlock(tc.exclusive)
+				<-done
+				t.Fatal("eviction waited for the object lock")
+			}
+
+			if current, _ := e.cache.Load(lom.digest); current != md || e.evicted != 0 || !md.isDirty() {
+				t.Fatal("eviction removed or cleaned a busy dirty entry")
+			}
+			lcacheTestCheckNoXattr(t, lom)
+
+			e.f(lom.digest, md)
+			if _, ok := e.cache.Load(lom.digest); ok || e.evicted != 1 {
+				t.Fatal("expected writeback and eviction after releasing the lock")
+			}
+			lcacheTestCheckDisk(t, lom, content)
+		})
+	}
+}
+
+func TestLcacheEvictDirtyOverwrite(t *testing.T) {
+	const replacement = "a different size and checksum"
+	lom := newLcacheTest(t, apc.WriteDelayed)
+	lcacheTestWrite(t, lom, "old")
+	e, old := lcacheTestCandidate(t, lom)
+	if !old.isDirty() {
+		t.Fatal("expected a dirty candidate")
+	}
+
+	// replace the file after the walk has selected the old entry
+	lcacheTestWrite(t, lom, replacement)
+	_, current := lcacheTestCandidate(t, lom)
+	if current == old || !current.isDirty() {
+		t.Fatal("expected a new dirty entry after overwrite")
+	}
+	lcacheTestCheckNoXattr(t, lom)
+	e.f(lom.digest, old)
+	if value, _ := e.cache.Load(lom.digest); value != current || e.evicted != 0 {
+		t.Fatal("stale eviction removed the replacement entry")
+	}
+	lcacheTestCheckNoXattr(t, lom)
+
+	e.f(lom.digest, current)
+	if _, ok := e.cache.Load(lom.digest); ok || e.evicted != 1 {
+		t.Fatal("expected the current entry to flush and evict")
+	}
+	lcacheTestCheckDisk(t, lom, replacement)
+}
+
+//
+// lom xattr ----------------------------------------------------------------
+//
+
+// fixed-size values containing the record separator at every offset
+var lmetaSepaValues = []uint64{
+	0xe32fbd0102030405,
+	0x01e32fbd02030405,
+	0x0102e32fbd030405,
+	0x010203e32fbd0405,
+	0x01020304e32fbd05,
+	0x0102030405e32fbd,
+	0x01e32fe32fbd0203, // partial separator followed by the full one
+}
+
+// set record separator (not initialized w/o core.Init)
+func lmetaTestSepa(t *testing.T) {
+	saved := recdupSepa
+	copy(recdupSepa[:], cmn.RecordSepa)
+	t.Cleanup(func() { recdupSepa = saved })
+}
+
+// prepend preamble and checksum: malformed records must pass checksum verification to exercise the parser
+func lmetaUnpackRaw(payload []byte) (md lmeta, err error) {
+	buf := []byte{MetaverLOM, mdCksumTyXXHash}
+	buf = binary.BigEndian.AppendUint64(buf, 0)
+	buf = append(buf, payload...)
+	binary.BigEndian.PutUint64(buf[2:], onexxh.Checksum64S(buf[prefLen:], cos.MLCG32))
+	err = md.unpack(buf)
+	return md, err
+}
+
+func lmetaFixedRec(key uint16, value uint64) []byte {
+	b := binary.BigEndian.AppendUint16(nil, key)
+	return binary.BigEndian.AppendUint64(b, value)
+}
+
+func lmetaVerRec(ver string) []byte {
+	return append(binary.BigEndian.AppendUint16(nil, packedVer), ver...)
+}
+
+func TestLmetaUnpackFixedRecords(t *testing.T) {
+	lmetaTestSepa(t)
+
+	for _, tc := range []struct {
+		name string
+		key  uint16
+	}{
+		{"size", packedSize},
+		{"lid", packedLid},
+		{"flags", packedFlags},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unpack := func(record []byte) (lmeta, error) {
+				var payload []byte
+				if tc.key != packedSize {
+					payload = lmetaFixedRec(packedSize, 0)
+					payload = append(payload, recdupSepa[:]...)
+				}
+				return lmetaUnpackRaw(append(payload, record...))
+			}
+
+			for _, value := range lmetaSepaValues {
+				if tc.key == packedFlags && value&lmflHRW != 0 {
+					continue // persisted flags never carry HRW
+				}
+				record := lmetaFixedRec(tc.key, value)
+				for _, trailing := range []bool{false, true} {
+					t.Run(fmt.Sprintf("value=%x/trailing=%t", value, trailing), func(t *testing.T) {
+						b := append([]byte(nil), record...)
+						if !trailing {
+							b = append(b, recdupSepa[:]...)
+							b = append(b, lmetaVerRec("v1")...)
+						}
+						md, err := unpack(b)
+						tassert.CheckFatal(t, err)
+						var got uint64
+						switch tc.key {
+						case packedSize:
+							got = uint64(md.Size)
+						case packedLid:
+							got = uint64(md.lid)
+						case packedFlags:
+							got = md.flags
+						}
+						tassert.Errorf(t, got == value, "expected %x, got %x", value, got)
+						if !trailing {
+							tassert.Errorf(t, md.Version() == "v1", "expected following version record, got %q", md.Version())
+						}
+					})
+				}
+			}
+
+			record := lmetaFixedRec(tc.key, 0x01e32fbd12345678)
+			for n := range cos.SizeofI64 {
+				t.Run(fmt.Sprintf("short=%d", n), func(t *testing.T) {
+					_, err := unpack(record[:cos.SizeofI16+n])
+					tassert.Errorf(t, err != nil && err.Error() == badLmeta+": short binary record", "unexpected error: %v", err)
+				})
+			}
+			for _, tail := range []string{"x", cmn.RecordSepa[:1], cmn.RecordSepa[:2], "\xe3/\xbc"} {
+				t.Run(fmt.Sprintf("separator=%x", tail), func(t *testing.T) {
+					_, err := unpack(append(append([]byte(nil), record...), tail...))
+					tassert.Errorf(t, err != nil && err.Error() == badLmeta+": missing record separator", "unexpected error: %v", err)
+				})
+			}
+			for _, tail := range []string{cmn.RecordSepa, cmn.RecordSepa + "\x00"} {
+				t.Run(fmt.Sprintf("trailing-separator=%x", tail), func(t *testing.T) {
+					_, err := unpack(append(append([]byte(nil), record...), tail...))
+					tassert.Errorf(t, err != nil && err.Error() == badLmeta+": invalid record", "unexpected error: %v", err)
+				})
+			}
+		})
+	}
+}
+
+// records shorter than the key: empty, 1-byte, leading separator, trailing separator
+func TestLmetaUnpackShortRecords(t *testing.T) {
+	lmetaTestSepa(t)
+
+	var (
+		sepa = recdupSepa[:]
+		size = lmetaFixedRec(packedSize, 0x01e32fbd12345678)
+		ver  = lmetaVerRec("v1")
+		join = func(parts ...[]byte) (b []byte) {
+			for _, p := range parts {
+				b = append(b, p...)
+			}
+			return b
+		}
+	)
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"empty", join(size, sepa, sepa, ver)},
+		{"1-byte", join(size, sepa, []byte{0}, sepa, ver)},
+		{"leading-separator", join(sepa, size)},
+		{"trailing-separator", join(size, sepa, ver, sepa)},
+		{"trailing-1-byte", join(size, sepa, ver, sepa, []byte{0})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := lmetaUnpackRaw(tc.payload)
+			tassert.Errorf(t, err != nil && err.Error() == badLmeta+": invalid record", "unexpected error: %v", err)
+		})
+	}
+}
+
+//
+// lombid -------------------------------------------------------------------
+//
+
+func TestLomBid(t *testing.T) {
+	tests := []struct {
+		bid1, bid2 uint64
+		flags      lomFlags
+	}{
+		{1, 2, lmflFntl},
+		{1234567, 9876543, lmflChunk},
+		{1<<59 - 1, 42, lmflFntl | lmflChunk}, // max bucket ID
+	}
+
+	for _, test := range tests {
+		var lid lomBID
+
+		lid = lid.setbid(test.bid1)
+		lid = lid.setlmfl(test.flags)
+
+		tassert.Errorf(t, test.bid1 == lid.bid(), "expected bid %x, got %x", test.bid1, lid.bid())
+		tassert.Errorf(t, test.flags == lid.flags(), "expected flags %x, got %x", test.flags, lid.flags())
+		tassert.Errorf(t, lid.haslmfl(test.flags), "expected flags %x to be set", test.flags)
+
+		lid = lid.clrlmfl(test.flags)
+		tassert.Errorf(t, test.bid1 == lid.bid(), "bid should remain %x after clearing flags", test.bid1)
+		tassert.Errorf(t, lomFlags(0) == lid.flags(), "flags should be cleared")
+
+		lid = lid.setbid(test.bid2)
+		lid = lid.setlmfl(test.flags)
+
+		tassert.Errorf(t, test.bid2 == lid.bid(), "expected bid %x, got %x", test.bid2, lid.bid())
+		tassert.Errorf(t, test.flags == lid.flags(), "expected flags %x, got %x", test.flags, lid.flags())
+	}
+}
+
+//
+// rreaders -----------------------------------------------------------------
+//
+
+func TestRangeReadersReserve(t *testing.T) {
+	var s rreaders
+	if n := s.Reserve(3, 4); n != 3 {
+		t.Fatalf("reserve: got %d, want 3", n)
+	}
+	if n := s.Reserve(3, 4); n != 1 {
+		t.Fatalf("reserve near the cap: got %d, want 1", n)
+	}
+	if n := s.Reserve(3, 4); n != 0 {
+		t.Fatalf("reserve at the cap: got %d, want 0", n)
+	}
+	if got := s.Inflight(); got != 4 {
+		t.Fatalf("in-flight: got %d, want 4", got)
+	}
+	if n := s.Reserve(1, 2); n != 0 {
+		t.Fatalf("reserve against a lower cap: got %d, want 0", n)
+	}
+	s.Release(4)
+	if got := s.Inflight(); got != 0 {
+		t.Fatalf("in-flight after release: got %d, want 0", got)
+	}
+}
+
+func TestRangeReadersThrottle(t *testing.T) {
+	var (
+		s       rreaders
+		config  = &cmn.Config{}
+		plain   = &cmn.Bprops{}
+		limited = &cmn.Bprops{}
+		errx    = errors.New("remote error")
+	)
+	limited.RateLimit.Backend.Enabled = true
+
+	if s.Throttle(plain, config, http.StatusInternalServerError, errx) || s.BackingOff(plain) {
+		t.Fatal("non-throttling status must not start backoff")
+	}
+	if s.Throttle(limited, config, http.StatusTooManyRequests, errx) || s.BackingOff(plain) {
+		t.Fatal("bucket with rate_limit.backend must not start backoff")
+	}
+	if !s.Throttle(plain, config, http.StatusServiceUnavailable, errx) {
+		t.Fatal("503 must start backoff")
+	}
+	if !s.BackingOff(plain) {
+		t.Fatal("expected backoff")
+	}
+	if s.BackingOff(limited) {
+		t.Fatal("bucket with rate_limit.backend is not subject to backoff")
+	}
+	if !s.Throttle(plain, config, 0, cmn.NewErrTooManyRequests(errx, http.StatusTooManyRequests)) {
+		t.Fatal("ErrTooManyRequests must start backoff")
 	}
 }
