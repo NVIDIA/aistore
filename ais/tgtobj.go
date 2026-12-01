@@ -48,6 +48,13 @@ import (
 // PUT, GET, APPEND (to file | to archive), and COPY object
 //
 
+// GET client-side transmit error classification (mutually exclusive; set in _txerr, _txarch, coldStream)
+const (
+	txerrNone uint8 = iota
+	txerrSlowClient
+	txerrClientGone
+)
+
 type (
 	putOI struct {
 		oreq        *http.Request
@@ -94,6 +101,7 @@ type (
 		latestVer  bool       // QparamLatestVer || 'versioning.*_warm_get'
 		isIOErr    bool       // to count GET error as a "IO error"; see `Trunner._softErrs()`
 		rget       bool       // when reading remote source via backend.GetObjReader, scenarios including: cold-GET, copy, transform, blob
+		txerr      uint8      // client-side transmit error enum { txerrNone, txerrSlowClient, txerrClientGone }
 	}
 	_uplock struct {
 		timeout time.Duration
@@ -1507,6 +1515,10 @@ func (goi *getOI) _txarch(fqn string, lmfh cos.LomReader, whdr http.Header) erro
 	err = ar.ReadUntil(rcb, dpq.arch.regx, dpq.arch.mmode)
 
 	if err != nil {
+		if goi.isClientGone(err) {
+			goi.txerr = txerrClientGone
+			return cmn.ErrGetTxBenign
+		}
 		if rcb.committed || cos.IsErrRetriableConn(err) {
 			return cmn.ErrGetTxBenign
 		}
@@ -1516,6 +1528,9 @@ func (goi *getOI) _txarch(fqn string, lmfh cos.LomReader, whdr http.Header) erro
 		return cos.NewErrNotFound(goi.t, dpq._archstr()+" in "+lom.Cname())
 	}
 	if errC := rcb.fini(); errC != nil {
+		if goi.isClientGone(errC) {
+			goi.txerr = txerrClientGone
+		}
 		return cmn.ErrGetTxBenign // (ReadUntil succeeded and num > 0) => committed
 	}
 
@@ -1575,7 +1590,7 @@ func (goi *getOI) sendfile(lr *io.LimitedReader, fqn string, size int64, committ
 
 // initial write deadline: one window (timeout.send_file_time; terminology: see cmn.XferRenewSize)
 // - net/http clears the write deadline after each request (keep-alive safe)
-// - deadline exceeded => cmn.ErrSlowReadingClient: counted, logged, and returned as cmn.ErrGetTxBenign (see _txerr)
+// - deadline exceeded => txerrSlowClient: counted and logged in target.getObject, returned as cmn.ErrGetTxBenign (see _txerr)
 func (goi *getOI) initWdl() {
 	if cmn.Rom.Features().IsSet(feat.DisableGetDeadline) {
 		return
@@ -1671,14 +1686,17 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed b
 	case goi.wctrl != nil && errors.Is(err, os.ErrDeadlineExceeded):
 		// installed write deadline expired
 		// - see net.Conn.SetDeadline
-		// - must be matched first - and prior to cos.IsErrRetriableConn (next)
-		goi.slowClient(err)
+		// - must be matched first - and prior to the connection errors below
+		goi.txerr = txerrSlowClient
 		return cmn.ErrGetTxBenign // client not keeping up is not a server-side error
+	case goi.isClientGone(err):
+		goi.txerr = txerrClientGone
+		fallthrough
 	case cos.IsErrRetriableConn(err):
 		if cmn.Rom.V(5, cos.ModAIS) {
 			nlog.WarningDepth(1, act, cname, "err:", err)
 		}
-		return cmn.ErrGetTxBenign // client-disconnect is not a server-side error
+		return cmn.ErrGetTxBenign // interrupted response transmission
 	case cmn.IsErrObjNought(err):
 		lom.UncacheDel()
 		if cmn.Rom.V(4, cos.ModAIS) {
@@ -1696,15 +1714,15 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed b
 	return err
 }
 
-// client reading below minimum transfer rate: count and (sparsely) log
-func (goi *getOI) slowClient(err error) {
-	var (
-		t     = goi.t
-		vlabs = map[string]string{stats.VlabBucket: goi.lom.Bck().Cname("")}
-		e     = cmn.NewErrSlowReadingClient(err, goi.wtout, cmn.XferRenewSize(goi.wtout))
-	)
-	t.statsT.IncWith(stats.ErrGetSlowClientCount, vlabs)
-	cmn.SparseWarn(cos.ModAIS, t.statsT.Get(stats.ErrGetSlowClientCount), "(transmit)", goi.lom.Cname(), "err:", e)
+// client canceled, closed, or reset the connection (or stream);
+// net/http cancels the request context on both
+func (goi *getOI) isClientGone(err error) bool {
+	return cos.IsClientGone(err) || (goi.req != nil && goi.req.Context().Err() != nil)
+}
+
+// client reading below minimum transfer rate (see target.getObject)
+func (goi *getOI) slowClient() error {
+	return cmn.NewErrSlowReadingClient(os.ErrDeadlineExceeded, goi.wtout, cmn.XferRenewSize(goi.wtout))
 }
 
 func (goi *getOI) stats(written int64) {

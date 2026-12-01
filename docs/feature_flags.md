@@ -76,6 +76,7 @@ The validation occurs both at the cluster level and when setting bucket properti
 | `Keep-Unknown-FQN` | `integrity?,ops` | do not delete unrecognized/invalid FQNs during space cleanup ('ais space-cleanup') |
 | `Load-Balance-GET` | `perf` | when bucket is n-way mirrored read object replica from the least-utilized mountpath |
 | `Count-Object-NotFound-Stats` | `telemetry,ops` | count GET(object) 404 as errors (default: don't) |
+| `Count-Client-Disconnect-Stats` | `telemetry,ops` | count GET(object) client disconnects mid-response as errors (default: don't) |
 | `Enable-Go-Runtime-Metrics` | `telemetry,ops,overhead` | publish selected Go runtime metrics (goroutines, scheduler delay, GC, heap) via Prometheus |
 | `Dload-Allow-Private-Egress` | `security-` | allow downloader egress to private RFC1918/ULA addresses; loopback and link-local remain blocked |
 | `S3-Redirect-Rebuild` | `s3,compat,security-` | allow S3 clients that rebuild redirected requests instead of following the Location URI (forbidden when AuthN or intra-cluster signing is configured) |

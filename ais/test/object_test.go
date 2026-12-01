@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -3485,4 +3486,204 @@ func TestOperationsWithRanges(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestGetClientDisconnectCount(t *testing.T) {
+	const (
+		numObjs = 100
+		objSize = 8 * cos.MiB
+	)
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: "get-disconnect-" + trand.String(8), Provider: apc.AIS}
+		objNames = make([]string, numObjs)
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	r, err := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cos.ChecksumNone})
+	tassert.CheckFatal(t, err)
+	data, err := io.ReadAll(r)
+	tassert.CheckFatal(t, err)
+
+	g, _ := errgroup.WithContext(t.Context())
+	g.SetLimit(sys.MaxParallelism())
+	for i := range objNames {
+		objNames[i] = fmt.Sprintf("obj-%03d-%s", i, trand.String(8))
+		g.Go(func() error {
+			_, err := api.PutObject(&api.PutArgs{
+				BaseParams: bp,
+				Bck:        bck,
+				ObjName:    objNames[i],
+				Reader:     readers.NewBytes(data),
+				Size:       objSize,
+			})
+			return err
+		})
+	}
+	tassert.CheckFatal(t, g.Wait())
+
+	smap := tools.GetClusterMap(t, proxyURL)
+	config, err := api.GetClusterConfig(bp)
+	tassert.CheckFatal(t, err)
+	statsWait := config.Periodic.StatsTime.D() + time.Second
+
+	// Feature disabled: client disconnects must not increment ErrGetCount.
+	errGetBefore, getCountBefore := sumGetStats(t, bp, smap)
+	for _, objName := range objNames {
+		resetGETMidTransfer(t, bp, proxyURL, bck, objName, objSize)
+	}
+	// Wait a full stats refresh window so any target-side error accounting is reflected.
+	time.Sleep(statsWait)
+	errGetAfter, getCountAfter := sumGetStats(t, bp, smap)
+	aborted := numObjs - (getCountAfter - getCountBefore)
+	tassert.Fatalf(t, aborted > 0,
+		"expected GETs to abort mid-transfer (%s: before=%d, after=%d)", stats.GetCount, getCountBefore, getCountAfter)
+	tassert.Fatalf(t, errGetAfter == errGetBefore,
+		"expected %d client disconnects not to increment %s (before=%d, after=%d)",
+		aborted, stats.ErrGetCount, errGetBefore, errGetAfter)
+
+	// Feature enabled: each aborted GET increments ErrGetCount exactly once.
+	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+		Features: apc.Ptr(feat.CountClientDisconnectStats),
+	})
+	tassert.CheckFatal(t, err)
+	for _, objName := range objNames {
+		resetGETMidTransfer(t, bp, proxyURL, bck, objName, objSize)
+	}
+	time.Sleep(statsWait)
+	errGetAfterEnabled, getCountAfterEnabled := sumGetStats(t, bp, smap)
+	abortedEnabled := numObjs - (getCountAfterEnabled - getCountAfter)
+	tassert.Fatalf(t, abortedEnabled > 0,
+		"expected GETs to abort mid-transfer (%s: before=%d, after=%d)", stats.GetCount, getCountAfter, getCountAfterEnabled)
+	tassert.Fatalf(t, errGetAfterEnabled-errGetAfter == abortedEnabled,
+		"expected %d client disconnects with CountClientDisconnectStats to increment %s (before=%d, after=%d)",
+		abortedEnabled, stats.ErrGetCount, errGetAfter, errGetAfterEnabled)
+
+	// Complete a GET of each object and verify its contents.
+	var got bytes.Buffer
+	got.Grow(objSize)
+	for _, objName := range objNames {
+		got.Reset()
+		_, err = api.GetObjectWithValidation(bp, bck, objName, &api.GetArgs{Writer: &got})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "GET %s: content mismatch", objName)
+	}
+
+	// Positive control: enable CountObjectNotFoundStats on the test bucket
+	// and verify a missing-object GET increments ErrGetCount on its target.
+	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+		Features: apc.Ptr(feat.CountObjectNotFoundStats),
+	})
+	tassert.CheckFatal(t, err)
+
+	owner, err := smap.GetRandTarget()
+	tassert.CheckFatal(t, err)
+	missingObj := tools.GenerateObjectNameOnTarget("missing-", bck, smap, owner)
+	beforeMiss, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+	errGetBeforeMiss := tools.GetNamedStatsVal(beforeMiss, stats.ErrGetCount)
+
+	_, err = api.GetObject(bp, bck, missingObj, nil)
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotFound, "expected 404 for missing object, got %v", err)
+
+	afterMiss, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+	errGetAfterMiss := tools.GetNamedStatsVal(afterMiss, stats.ErrGetCount)
+	tassert.Fatalf(t, errGetAfterMiss > errGetBeforeMiss,
+		"expected missing-object GET with CountObjectNotFoundStats to increment %s (before=%d, after=%d)",
+		stats.ErrGetCount, errGetBeforeMiss, errGetAfterMiss)
+}
+
+// sumGetStats returns ErrGetCount and GetCount summed over all targets.
+func sumGetStats(t *testing.T, bp api.BaseParams, smap *meta.Smap) (errGet, getCount int64) {
+	for _, tsi := range smap.Tmap {
+		ds, err := api.GetDaemonStats(bp, tsi)
+		tassert.CheckFatal(t, err)
+		errGet += tools.GetNamedStatsVal(ds, stats.ErrGetCount)
+		getCount += tools.GetNamedStatsVal(ds, stats.GetCount)
+	}
+	return errGet, getCount
+}
+
+// resetGETMidTransfer GETs the object directly from its target and resets
+// the TCP connection after reading the response headers.
+func resetGETMidTransfer(t *testing.T, bp api.BaseParams, proxyURL string, bck cmn.Bck, objName string, objSize int64) {
+	// Resolve the direct target GET URL via proxy redirect so this works with or
+	// without AuthN / intra-cluster request signing.
+	q := bck.AddToQuery(url.Values{})
+	proxyGetURL := strings.TrimRight(proxyURL, "/") + apc.URLPathObjects.Join(bck.Name, objName) + "?" + q.Encode()
+	noRedirectClient := *bp.Client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxyGetURL, http.NoBody)
+	tassert.CheckFatal(t, err)
+	if bp.Token != "" {
+		req.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+bp.Token)
+	}
+	redirResp, err := noRedirectClient.Do(req)
+	tassert.CheckFatal(t, err)
+	redirResp.Body.Close()
+	tassert.Fatalf(t, redirResp.StatusCode == http.StatusTemporaryRedirect,
+		"expected redirect status %d, got %d", http.StatusTemporaryRedirect, redirResp.StatusCode)
+	targetGetURL := redirResp.Header.Get(cos.HdrLocation)
+	tassert.Fatalf(t, targetGetURL != "", "empty redirect Location header")
+
+	var (
+		tr      *http.Transport
+		tcpConn *net.TCPConn
+	)
+	if baseTr, ok := bp.Client.Transport.(*http.Transport); ok {
+		tr = baseTr.Clone()
+	} else {
+		tr = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	tr.DisableKeepAlives = true
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(4 * cos.KiB)
+			tcpConn = tc
+		}
+		return conn, nil
+	}
+	if tr.DialTLSContext != nil {
+		origDialTLS := tr.DialTLSContext
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := origDialTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if nc, ok := conn.(interface{ NetConn() net.Conn }); ok {
+				if tc, ok := nc.NetConn().(*net.TCPConn); ok {
+					_ = tc.SetReadBuffer(4 * cos.KiB)
+					tcpConn = tc
+				}
+			}
+			return conn, nil
+		}
+	}
+	defer tr.CloseIdleConnections()
+
+	directClient := &http.Client{Transport: tr}
+	directReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetGetURL, http.NoBody)
+	tassert.CheckFatal(t, err)
+	if bp.Token != "" {
+		directReq.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+bp.Token)
+	}
+	resp, err := directClient.Do(directReq)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, resp.StatusCode == http.StatusOK, "expected status 200, got %d", resp.StatusCode)
+	tassert.Fatalf(t, resp.ContentLength == objSize, "expected content length %d, got %d", objSize, resp.ContentLength)
+	tassert.Fatalf(t, tcpConn != nil, "expected TCP connection to serving target")
+
+	// Reset the connection mid-transfer after reading the response headers.
+	tassert.CheckFatal(t, tcpConn.SetLinger(0))
+	tassert.CheckFatal(t, tcpConn.Close())
+	_ = resp.Body.Close()
 }

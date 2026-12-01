@@ -59,6 +59,8 @@ const (
 	DisableKTLS               // disable kernel TLS transmit offload and sendfile for HTTPS (reserved for internal use; may be redefined or removed at any time)
 	S3TensorFlowQuery         // legacy TensorFlow: reinterpret '?' inside a decoded S3 object path as the start of query parameters
 	DisableGetDeadline        // GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)
+
+	CountClientDisconnectStats // count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
 )
 
 var Cluster = [...]string{
@@ -93,6 +95,7 @@ var Cluster = [...]string{
 	"Disable-KTLS",
 	"S3-TensorFlow-Query",
 	"Disable-GET-Deadline",
+	"Count-Client-Disconnect-Stats",
 
 	// apc.ResetToken ("none") ===========
 }
@@ -107,6 +110,7 @@ var Bucket = [...]string{
 	"S3-ListObjectVersions",
 	"Resume-Interrupted-MPU",
 	"Count-Object-NotFound-Stats",
+	"Count-Client-Disconnect-Stats",
 
 	// apc.ResetToken ("none") ===========
 }
@@ -151,11 +155,11 @@ func CSV2Feat(s string) (Flags, error) {
 	if s == "" || s == apc.ResetToken {
 		return 0, nil
 	}
-	for i, name := range Cluster {
+	for i := range Cluster {
 		if i == 0 { // bit 0 reserved since v5.1
 			continue
 		}
-		if s == name {
+		if s == Cluster[i] {
 			return 1 << i, nil
 		}
 	}
@@ -163,12 +167,12 @@ func CSV2Feat(s string) (Flags, error) {
 }
 
 func (f Flags) name() string {
-	for i, n := range Cluster {
+	for i := range Cluster {
 		if i == 0 { // bit 0 reserved since v5.1
 			continue
 		}
 		if f&(1<<i) != 0 {
-			return n
+			return Cluster[i]
 		}
 	}
 	return ""
@@ -178,23 +182,23 @@ func (f Flags) Names() (names []string) {
 	if f == 0 {
 		return names
 	}
-	for i, name := range Cluster {
+	for i := range Cluster {
 		if i == 0 { // bit 0 reserved since v5.1
 			continue
 		}
 		if f&(1<<i) != 0 {
-			names = append(names, name)
+			names = append(names, Cluster[i])
 		}
 	}
 	return names
 }
 
 func (f Flags) ClearName(n string) Flags {
-	for i, name := range Cluster {
+	for i := range Cluster {
 		if i == 0 { // bit 0 reserved since v5.1
 			continue
 		}
-		if name == n {
+		if Cluster[i] == n {
 			of := Flags(1 << i)
 			return f &^ of
 		}

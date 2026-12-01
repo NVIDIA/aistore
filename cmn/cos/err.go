@@ -272,15 +272,23 @@ func IsErrRetriableConn(err error) (yes bool) {
 		errors.Is(err, syscall.ECONNABORTED)
 }
 
-// true when an HTTP response write failed
-// because the peer went away (client canceled/closed/reset)
+// IsClientGone reports whether an HTTP response write failed because the client
+// canceled, closed, or reset the connection or stream.
 func IsClientGone(err error) bool {
 	if errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) {
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, context.Canceled) {
 		return true
 	}
-	return errors.Is(err, context.Canceled)
+	// net/http keeps errStreamClosed and errClientDisconnected unexported.
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err.Error() {
+		case "http2: stream closed", "client disconnected":
+			return true
+		}
+	}
+	return false
 }
 
 // request/HTTP client timeout

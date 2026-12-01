@@ -207,7 +207,7 @@ sum(rate(ais_target_err_get_count[5m]))
   ) * 100
 ```
 
-`ais_target_get_count` tracks successful GETs, so include `ais_target_err_get_count` in the denominator when calculating an error percentage. Object-not-found GETs are counted in `ais_target_err_get_count` only when the `Count-Object-NotFound-Stats` feature flag is enabled.
+`ais_target_get_count` tracks successful GETs, so include `ais_target_err_get_count` in the denominator when calculating an error percentage. Object-not-found GETs are counted in `ais_target_err_get_count` only when the `Count-Object-NotFound-Stats` feature flag is enabled. Client disconnects mid-response are counted in `ais_target_err_get_count` only when `Count-Client-Disconnect-Stats` is enabled.
 
 ### Total cluster capacity usage
 

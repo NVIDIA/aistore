@@ -1001,6 +1001,20 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		// stats
 		vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
 		switch {
+		// checked first: an object that loaded with goi.isIOErr set (e.g., the
+		// rebalance double-check) and then failed during response transmission
+		// is still a client-side transmit error
+		case goi.txerr == txerrSlowClient:
+			t.statsT.IncWith(stats.ErrGetSlowClientCount, vlabs)
+			t.statsT.IncWith(stats.ErrGetCount, vlabs)
+
+			cnt := t.statsT.Get(stats.ErrGetSlowClientCount)
+			cmn.SparseWarn(cos.ModAIS, cnt, "(transmit)", goi.lom.Cname(), "err:", goi.slowClient())
+		case goi.txerr == txerrClientGone:
+			if goi.lom.IsFeatureSet(feat.CountClientDisconnectStats) {
+				t.statsT.IncWith(stats.ErrGetCount, vlabs)
+			}
+
 		// I/O error by:
 		// (a) local context (see `goi.isIOErr = true`), or by
 		// (b) wrapped syscall/errno
