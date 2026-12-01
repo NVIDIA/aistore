@@ -24,6 +24,8 @@ This document occasionally references Go types and constants from the AIS codeba
   - [Pagination](#pagination)
   - [Start after](#start-after)
   - [How inventory-backed listing works](#how-inventory-backed-listing-works)
+  - [Proxy cache lifecycle](#proxy-cache-lifecycle)
+  - [Proxy cache memory](#proxy-cache-memory)
   - [Non-recursive listing](#non-recursive-listing)
 - [Inventory metadata](#inventory-metadata)
 - [Small buckets and empty local inventories](#small-buckets-and-empty-local-inventories)
@@ -89,9 +91,9 @@ The flow is:
 
 1. The request arrives at the proxy as a normal list-objects operation.
 2. AIS sets the `LsNBI` flag internally and switches to the inventory-backed path.
-3. The proxy broadcasts the request to all targets.
-4. Each target reads its local inventory chunks and returns its portion.
-5. The proxy merges the per-target responses into a single sorted result.
+3. AIS routes the listing UUID to its owner proxy, which retains per-target batches.
+4. The owner initially fetches from all active targets; subsequent requests refill only targets whose cached batches are exhausted.
+5. The proxy merges the cached entries into sorted client pages, retaining surplus entries for later pages.
 
 The result is a normal AIS list response, but without walking the remote backend on every call.
 
@@ -291,9 +293,11 @@ In the Python SDK, the corresponding flag is [`ListObjectFlag.NBI`](https://gith
 
 ### Pagination
 
-When listing via NBI, page size is **best-effort and approximate**.
+The owner proxy returns the requested number of entries per page, except when fewer entries remain. Native API `PageSize=0` selects `MaxPageSizeAIS` (10K); S3 clients retain their normal `max-keys` defaults.
 
-Because NBI listing is distributed across targets, each target returns an approximate share of the requested page size, subject to local chunking and minimum bounds. This behavior is intentional: it reduces roundtrips and improves list latency.
+Target batch sizes are independent of the client page size. Targets read batches sized by the proxy from inventory chunks, and the proxy retains unused entries across client pages. A client page can therefore be served entirely from the proxy cache.
+
+Native clients must preserve the listing UUID as well as the continuation token across pages. S3 continuation tokens carry both internally.
 
 ### Start after
 
@@ -310,18 +314,76 @@ When inventory-backed listing is requested, AIS serves the request from pre-stor
 
 The flow is:
 
-1. A list-objects-page request with `--inventory` arrives at the proxy.
-2. The proxy broadcasts the request to all targets.
-3. Each target seeks to the first inventory name greater than the provided continuation token (or `start_after`, whichever is greater) within its local, lexicographically ordered chunks.
-4. Each target returns its next locally sorted batch, together with its own continuation token if more names remain.
-5. The proxy merges the returned names into a single sorted stream and applies min-token logic:
+1. A list-objects-page request with `--inventory` is routed to the UUID-selected owner proxy.
+2. For a new listing, the proxy captures the cluster map and creates one stream of cached entries per active target.
+3. Each target starts after the requested name (or `start_after`) and returns a locally sorted batch sized by the proxy and read from inventory chunks, with its own continuation token.
+4. The owner merges cached entries through the minimum cached ending name among targets that have more to send. Unused entries remain cached. Once a target has reported EOF, its buffered entries still participate in the merge, but it imposes no further ending-name boundary.
+5. The proxy returns a client page and its last emitted name as the client continuation token, or an empty token at EOF. Each target retains its separate fetched position for subsequent refills.
+6. Later pages consume the retained entries and refill only exhausted target streams. Target response flags, including rebalance indications, are accumulated into client pages and replayed responses.
 
-   * the global continuation token is the minimum non-empty per-target continuation token
-   * the merged result is truncated to names not greater than that minimum token
+### Proxy cache lifecycle
 
-Because continuation tokens are literal object names rather than opaque cursors, the process is deterministic, stateless on the proxy, and relatively easy to reason about.
+The cache belongs to the owner proxy and groups all target streams and the last reply by list-objects UUID. A target's fetched position can be ahead of the client's continuation token: the client token records the last delivered name, while unread entries remain in the proxy's queues. The cache is disposable; the inventory remains on the targets.
 
-Repeated listing therefore avoids re-walking the remote backend.
+* **Acquire:** find or create the UUID group and pin it before waiting for its listing mutex. Requests for the same UUID serialize; requests waiting for the mutex also hold a pin. A pinned group is removed from the idle list.
+* **Initialize:** capture the current cluster map and create one stream per active target. Targets seek past the client's continuation token, or apply `start_after` for the first page. No active targets is an error.
+* **Validate:** a retained listing requires the same bucket, inventory selection, prefix, properties, and flags. Invalid changes return an error without consuming or resetting the retained state.
+* **Replay:** retrying the preceding request's **input token**, with the same effective page size, returns the retained reply without target calls. Only the most recent reply is retained. `PageSize=0` and `PageSize=10000` are equivalent. Replay is checked before target membership, so an exact retry can replay even after the cluster map changes.
+* **Continue:** the previous reply's non-empty **output token** requests the next page. Consume queued entries, refill exhausted streams in reserved waves, and retain unused entries. A normal continuation can change page size without resetting the streams.
+* **Reset:** a retry with a different effective page size, an unexpected token, or a change in target membership, state, or placement weights discards unread queues and the preceding reply, then rebuilds at the request's input token. A refill failure also discards any partially assembled output, resets at that token, and returns the error; it does not return a partial page. The client can retry at the same position.
+* **Release:** reconcile memory and drop the pin while still holding the listing mutex. The last user makes the group idle, or removes it if retention was refused. A group marked for removal stays reachable until its last pinned user exits, so queued requests cannot create a second mutable group for the same UUID.
+* **EOF:** return an empty continuation token and retain the final reply for retries, including a valid empty reply. EOF groups follow the same idle, budget, and memory-pressure eviction policy as other groups.
+* **Evict and rebuild:** eviction removes the entire UUID group, including unread queues and the replay reply. A later request with that UUID rebuilds at the client's token using the target seek path. Proxy restart or a different owner proxy likewise loses the cached state.
+
+Idle expiration is measured from the last release; it is an eligibility threshold, not an exact removal deadline. See [Proxy cache memory](#proxy-cache-memory) for trimming and housekeeping intervals.
+
+**Pending terminal invalidation:** cache eviction and reset currently allow a listing to restart. The following four events must instead terminate the affected listings, including queued requests, retained replies, and in-flight refill results:
+
+* aborting the x-list;
+* creating an NBI with the same inventory name;
+* evicting the bucket;
+* destroying the bucket.
+
+These cache hooks are not implemented yet. They require lookup by bucket and inventory, accounting for all in-flight requests, and preventing a terminated UUID from replaying or restarting after its cached pages are removed. Current target-side abort and inventory checks alone do not invalidate replies already held by the proxy.
+
+### Proxy cache memory
+
+Cache retention uses estimated heap bytes for target batches, entry strings, and the preceding reply. Shared entries and strings may be counted more than once. Consumed target-cache slots release their references; the current response and retry reply retain their own references.
+
+The per-proxy allowance is one sixteenth of container-aware total memory, with up to half available to a single listing. The cache derives its byte limit and timers in `tunables` at initialization; there is no fixed GiB ceiling. If the first memory sample fails, the retention budget stays zero until a sample succeeds: foreground requests still fetch minimum batches and discard cached state on release. Later sampling failures preserve the last valid sample.
+
+Before each refill wave, the proxy refreshes the memory sample if `periodic.stats_time` has elapsed, then admits estimated refill bytes against the smallest of:
+
+* Remaining proxy allowance, after accounted bytes and outstanding reservations.
+* Remaining per-listing allowance, including the preceding reply and the page being assembled.
+* Available memory above `PageMM.LowWM()`, after outstanding reservations. This uses the effective memory-manager watermark, including configuration and environment overrides.
+
+Reservations are charged before starting target calls and reconciled against response storage afterward, including on errors. Available memory already reflects existing allocations, so retained bytes are not subtracted from that headroom a second time. Completed refills debit their observed growth from the sampled headroom until it is refreshed.
+
+Targets always receive an explicit batch size, capped at `DfltInvNamesPerChunk`; the inventory's actual chunk size cannot silently enlarge the response. Unknown streams first return a small probe using the shared `MinNBIPageSize` (10 entries). The proxy retains the largest observed average entry size for each stream after its buffers drain. A budgeted synchronous top-up follows the probe when room remains, avoiding tiny initial merge boundaries. If minimum batches cannot fit together, the proxy splits the refill into consecutive waves of fewer simultaneous target calls.
+
+Only memory load affects this policy, using `cmn/load`:
+
+* Low or Moderate: use the full allowance, subject to available headroom.
+* High: trim idle listings toward half the allowance.
+* Critical: release idle listings and stop retaining completed requests.
+
+Idle groups become eligible for expiration after three times `lso.idle_time` since their last release. Requests and housekeeping trim idle groups oldest first, at most 64 per pass; pinned groups are not removed until their last user releases them. The idle duration and sampling interval (`periodic.stats_time`) are derived at proxy initialization. Housekeeping never waits on a listing's mutex. Its normal interval is half the idle duration (30s by default). If a trimming pass exhausts its batch and idle groups remain, the next interval is one quarter of normal (7.5s by default). Housekeeping samples memory only when the cache holds listings.
+
+The owner proxy logs a summary line from housekeeping when values change, at most once per `log.stats_time` (3 minutes by default), or once per normal housekeeping interval at verbosity 5 or higher:
+
+```
+page-cache[pages=35 tcalls=18 discarded=28000 listings=0 bytes=0 peak=4795959 kib-sec=480324]
+```
+
+* `pages`: client pages served, including retried pages replayed from the cache.
+* `tcalls`: actual list requests sent to targets, including probes and top-ups. For a fixed active target count, compare with `pages` × targets as the cost without the cache. The difference can be negative for short or abandoned listings.
+
+* `discarded`: fetched entries never returned, counted on reset or eviction, including partial output abandoned after a later refill fails. Dropping a retained replay copy does not count entries already returned to the client.
+* `listings`, `bytes`, `peak`: UUID groups currently retained (active, idle, or at EOF), current and peak accounted memory.
+* `kib-sec`: accounted memory integrated over time, in KiB × seconds. The increase between two samples divided by elapsed seconds gives average accounted KiB over that interval.
+
+These are estimates, rather than hard heap limits: entry strings can exceed previous observations and response decoding allocates before the actual size is known. If even one minimum batch cannot fit, a foreground request still makes progress: it fetches minimum batches from all exhausted targets in parallel and retires its state on release. The client-requested output page can also exceed the cache allowance. Background refill remains a subsequent optimization.
 
 ### Non-recursive listing
 
@@ -420,7 +482,7 @@ That is why several options that make sense for a live list request do **not** m
 
 `ais nbi rm` fails with a conflict (409) while a `create-inventory` job runs for the same bucket. Targets that finished the job can remove their part of the inventory before the others return 409. Wait for the job to finish, then run `ais nbi rm` again.
 
-If an inventory is removed or replaced while a listing reads it (e.g. `ais nbi create --force` or `ais nbi rm`), the next page that needs a new chunk fails with an error. If the inventory is replaced, wait for the `create-inventory` job to finish, then start the listing again.
+If an inventory is removed or replaced while a listing reads it (e.g. `ais nbi create --force` or `ais nbi rm`), a target detects the change when it opens an inventory chunk that it has not cached. Proxy queues and replay replies can still serve pages before that check; a fully buffered listing may finish without another target call. See the pending terminal hooks in [Proxy cache lifecycle](#proxy-cache-lifecycle). If the inventory is replaced, wait for the `create-inventory` job to finish, then start a new listing.
 
 In short, NBI is optimized for fast, repeated listing of a previously captured bucket snapshot.
 

@@ -29,7 +29,7 @@ import (
 
 // NBI pagination note:
 //
-// lsmsg.PageSize is per target (owner proxy caches, merges, and paginates - see ais/plstnbi):
+// lsmsg.PageSize is per target (owner proxy caches, merges, and paginates - see ais/pagecache.go):
 // - PageSize=0: chunk-driven (current chunk size) - minimizes local reads and proxy roundtrips
 // - otherwise, at least minPageSize entries
 

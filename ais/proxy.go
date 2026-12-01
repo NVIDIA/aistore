@@ -76,7 +76,7 @@ type (
 
 		remais remaisCache
 
-		nbic nbiCache // list native bucket inventory: [x-list UUID, target] => pages
+		pagecache pgc // list-objects pages: [x-list UUID, target] => pages
 
 		settingNewPrimary atomic.Bool // when executing "set new primary" request (transition)
 
@@ -282,7 +282,7 @@ func (p *proxy) Run() error {
 
 	p.notifs.init(p)
 	p.ic.init(p)
-	p.nbic.init()
+	p.pagecache.init()
 	stats.RegSmapMetrics(p.owner.smap)
 
 	p.initRecvHandlers()
