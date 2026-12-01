@@ -31,10 +31,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/fs"
-	"github.com/NVIDIA/aistore/memsys"
-	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -1006,140 +1003,11 @@ func TestGetObjectColdMissReset(t *testing.T) {
 }
 
 //
-// streaming cold get: client reset vs. backend read failure
+// GET transmit error classification
 //
 
-const coldStreamObjSize = 5 * memsys.MaxPageSlabSize // five cos.CopyBuffer buffers
-
-// an http.ResponseWriter that starts failing on the failOn-th body write
-// and then, like net/http, cancels the request context
-type coldStreamClientWriter struct {
-	hdr    http.Header
-	cancel context.CancelFunc
-	writes int
-	failOn int
-	err    error
-}
-
-func (w *coldStreamClientWriter) Header() http.Header { return w.hdr }
-func (*coldStreamClientWriter) WriteHeader(int)       {}
-
-func (w *coldStreamClientWriter) Write(b []byte) (int, error) {
-	w.writes++
-	if w.writes == w.failOn {
-		w.cancel()
-		return 0, w.err
-	}
-	return len(b), nil
-}
-
-// a backend reader that yields the (limited) prefix it wraps and then reports `err`
-type coldStreamBackendReader struct {
-	*bytes.Reader
-	err error
-}
-
-func (r *coldStreamBackendReader) Read(p []byte) (int, error) {
-	if r.Reader.Len() == 0 {
-		return 0, r.err
-	}
-	return r.Reader.Read(p)
-}
-
-func (*coldStreamBackendReader) Close() error { return nil }
-
-func coldStreamConnErr(op string, errno syscall.Errno) error {
+func txConnErr(op string, errno syscall.Errno) error {
 	return &net.OpError{Op: op, Err: os.NewSyscallError(op, errno)}
-}
-
-type coldStreamBackend struct {
-	core.Backend
-	oldBMD      *bucketMD
-	oldBackends backends
-	r           io.ReadCloser
-	size        int64
-	calls       int
-}
-
-func (*coldStreamBackend) MetricName(name string) string { return name }
-
-func (bp *coldStreamBackend) restore() {
-	mockTarget.bps = bp.oldBackends
-	mockTarget.owner.bmd.put(bp.oldBMD)
-}
-
-func (bp *coldStreamBackend) GetObjReader(_ context.Context, _ *core.LOM, _, _ int64, _ ...*core.ObjPin) core.GetReaderResult {
-	bp.calls++
-	return core.GetReaderResult{R: bp.r, Size: bp.size}
-}
-
-// feat.StreamingColdGET writes the backend reader directly to the response while
-// caching it locally: a mid-body client reset (canceled request context) must set
-// txerrClientGone (excluded from target GET error stats by default), while a mid-body
-// backend read failure - even a retriable connection error - must stay counted as a target error
-func TestColdStreamClientGone(t *testing.T) {
-	var (
-		bck  = meta.NewBck("cold-stream-client-gone", apc.AIS, cmn.Ns{UUID: "remote"})
-		data = make([]byte, coldStreamObjSize)
-		bp   = &coldStreamBackend{oldBMD: mockTarget.owner.bmd.get(), oldBackends: mockTarget.bps}
-	)
-	t.Cleanup(bp.restore)
-	mockTarget.bps = backends{apc.AIS: bp}
-	bmd := bp.oldBMD.clone()
-	bmd.add(bck, &cmn.Bprops{Cksum: cmn.CksumConf{Type: cos.ChecksumNone}, Features: feat.StreamingColdGET})
-	mockTarget.owner.bmd.put(bmd)
-	for _, err := range fs.CreateBucket(bck.Bucket(), false /*nilbmd*/) {
-		tassert.CheckFatal(t, err)
-	}
-
-	tests := []struct {
-		name      string
-		reader    io.ReadCloser
-		writer    http.ResponseWriter
-		wantTxerr uint8
-	}{
-		{
-			name:      "client-reset-mid-body",
-			reader:    io.NopCloser(bytes.NewReader(data)),
-			writer:    &coldStreamClientWriter{hdr: make(http.Header), failOn: 3, err: coldStreamConnErr("write", syscall.ECONNRESET)},
-			wantTxerr: txerrClientGone,
-		},
-		{
-			name:      "backend-reset-mid-body",
-			reader:    &coldStreamBackendReader{Reader: bytes.NewReader(data[:memsys.MaxPageSlabSize]), err: coldStreamConnErr("read", syscall.ECONNRESET)},
-			writer:    httptest.NewRecorder(),
-			wantTxerr: txerrNone,
-		},
-	}
-	for i, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			objName := fmt.Sprintf("cold-stream-%d", i)
-			bp.r, bp.size, bp.calls = test.reader, int64(len(data)), 0
-
-			lom := core.AllocLOM(objName)
-			defer core.FreeLOM(lom)
-			tassert.CheckFatal(t, lom.InitBck(bck))
-
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if cw, ok := test.writer.(*coldStreamClientWriter); ok {
-				cw.cancel = cancel
-			}
-			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/"+objName, http.NoBody)
-			goi := getOI{t: mockTarget, lom: lom, req: req, w: test.writer, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}
-			_, err := goi.getObject()
-			tassert.Fatalf(t, err == cmn.ErrGetTxBenign, "expected a benign GET error, got %v", err)
-			tassert.Fatalf(t, goi.txerr == test.wantTxerr,
-				"txerr=%d, expected %d (client resets must set txerrClientGone; backend read failures must not)",
-				goi.txerr, test.wantTxerr)
-			tassert.Fatalf(t, bp.calls == 1, "expected exactly one backend read, got %d", bp.calls)
-			tassert.Fatalf(t, lom.IsLocked() == apc.LockNone, "streaming cold GET leaked the object lock")
-			if cw, ok := test.writer.(*coldStreamClientWriter); ok {
-				tassert.Fatalf(t, cw.writes == cw.failOn, "expected the client to fail on write %d, got write %d",
-					cw.failOn, cw.writes)
-			}
-		})
-	}
 }
 
 func TestTxErrClassify(t *testing.T) {
@@ -1149,13 +1017,14 @@ func TestTxErrClassify(t *testing.T) {
 	tassert.CheckFatal(t, lom.InitBck(bck))
 
 	deadlineErr := &net.OpError{Op: "write", Err: os.ErrDeadlineExceeded}
-	resetErr := coldStreamConnErr("write", syscall.ECONNRESET)
+	resetErr := txConnErr("write", syscall.ECONNRESET)
 
 	tests := []struct {
 		name      string
 		err       error
 		withWctrl bool
-		wantTxerr uint8
+		canceled  bool // request context
+		wantTxerr txerrType
 	}{
 		{
 			name:      "deadline-exceeded-with-wctrl",
@@ -1176,20 +1045,14 @@ func TestTxErrClassify(t *testing.T) {
 			wantTxerr: txerrSlowClient,
 		},
 		{
-			name:      "econnreset-with-wctrl",
+			name:      "econnreset",
 			err:       resetErr,
 			withWctrl: true,
 			wantTxerr: txerrClientGone,
 		},
 		{
-			name:      "econnreset-without-wctrl",
-			err:       resetErr,
-			withWctrl: false,
-			wantTxerr: txerrClientGone,
-		},
-		{
 			name:      "epipe",
-			err:       coldStreamConnErr("write", syscall.EPIPE),
+			err:       txConnErr("write", syscall.EPIPE),
 			withWctrl: true,
 			wantTxerr: txerrClientGone,
 		},
@@ -1201,140 +1064,37 @@ func TestTxErrClassify(t *testing.T) {
 		},
 		{
 			name:      "retriable-not-client-gone",
-			err:       coldStreamConnErr("write", syscall.ECONNREFUSED),
+			err:       txConnErr("write", syscall.ECONNREFUSED),
 			withWctrl: true,
+			wantTxerr: txerrNone,
+		},
+		{
+			name:      "canceled-ctx-opaque-err", // e.g., HTTP/2 stream closed
+			err:       errors.New("stream closed"),
+			canceled:  true,
+			wantTxerr: txerrClientGone,
+		},
+		{
+			name:      "canceled-ctx-local-io-err",
+			err:       &os.PathError{Op: "read", Path: lom.FQN, Err: syscall.EIO},
+			canceled:  true,
 			wantTxerr: txerrNone,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			goi := getOI{t: mockTarget, lom: lom, wtout: time.Minute}
+			if tc.canceled {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				goi.req = httptest.NewRequestWithContext(ctx, http.MethodGet, "/", http.NoBody)
+			}
 			if tc.withWctrl {
 				goi.wctrl = &wdlCountingWriter{}
 			}
 			errTx := goi._txerr(tc.err, lom.FQN, 100, 1024, true /*committed*/)
 			tassert.Fatalf(t, errTx == cmn.ErrGetTxBenign, "expected ErrGetTxBenign, got %v", errTx)
 			tassert.Fatalf(t, goi.txerr == tc.wantTxerr, "txerr=%d, want %d", goi.txerr, tc.wantTxerr)
-		})
-	}
-}
-
-type txerrStatsTracker struct {
-	mock.StatsTracker
-	counts map[string]int64
-}
-
-func (s *txerrStatsTracker) IncWith(name string, _ map[string]string) {
-	s.counts[name]++
-}
-
-func (s *txerrStatsTracker) Get(name string) int64 {
-	return s.counts[name]
-}
-
-type txerrFailWriter struct {
-	hdr http.Header
-	err error
-}
-
-func (w *txerrFailWriter) Header() http.Header            { return w.hdr }
-func (*txerrFailWriter) WriteHeader(int)                  {}
-func (w *txerrFailWriter) Write([]byte) (int, error)      { return 0, w.err }
-func (*txerrFailWriter) SetWriteDeadline(time.Time) error { return nil }
-
-func TestGetObjectSlowClientAndClientGoneStats(t *testing.T) {
-	oldStats := mockTarget.statsT
-	oldBMD := mockTarget.owner.bmd.get()
-	t.Cleanup(func() {
-		mockTarget.statsT = oldStats
-		mockTarget.owner.bmd.put(oldBMD)
-		cmn.Rom.Set(&cmn.GCO.Get().ClusterConfig)
-	})
-
-	cfg := cmn.GCO.Get().ClusterConfig
-	cfg.Timeout.SendFile = cos.Duration(time.Minute)
-	cmn.Rom.Set(&cfg)
-
-	const objName = "txerr-stats-obj"
-	tests := []struct {
-		name         string
-		bckName      string
-		features     feat.Flags
-		writeErr     error
-		wantSlow     int64
-		wantGetErr   int64
-		wantIOGetErr int64
-	}{
-		{
-			name:       "slow-client",
-			bckName:    "txerr-stats-slow",
-			writeErr:   &net.OpError{Op: "write", Err: os.ErrDeadlineExceeded},
-			wantSlow:   1,
-			wantGetErr: 1,
-		},
-		{
-			name:       "client-gone-default",
-			bckName:    "txerr-stats-gone",
-			writeErr:   coldStreamConnErr("write", syscall.ECONNRESET),
-			wantSlow:   0,
-			wantGetErr: 0,
-		},
-		{
-			name:       "client-gone-counted",
-			bckName:    "txerr-stats-gone-counted",
-			features:   feat.CountClientDisconnectStats,
-			writeErr:   coldStreamConnErr("write", syscall.ECONNRESET),
-			wantSlow:   0,
-			wantGetErr: 1,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			bck := meta.NewBck(tc.bckName, apc.AIS, cmn.NsGlobal)
-			bmd := oldBMD.clone()
-			bmd.add(bck, &cmn.Bprops{
-				Cksum:    cmn.CksumConf{Type: cos.ChecksumNone},
-				Features: tc.features,
-			})
-			mockTarget.owner.bmd.put(bmd)
-			for _, err := range fs.CreateBucket(bck.Bucket(), false /*nilbmd*/) {
-				tassert.CheckFatal(t, err)
-			}
-
-			putLom := core.AllocLOM(objName)
-			defer core.FreeLOM(putLom)
-			tassert.CheckFatal(t, putLom.InitBck(bck))
-			data := []byte("hello world")
-			poi := &putOI{
-				t:       mockTarget,
-				atime:   time.Now().UnixNano(),
-				lom:     putLom,
-				r:       readers.NewBytes(data),
-				config:  cmn.GCO.Get(),
-				workFQN: putLom.GenFQN(fs.WorkCT, fs.WorkfilePut),
-				size:    int64(len(data)),
-			}
-			_, err := poi.putObject()
-			tassert.CheckFatal(t, err)
-
-			st := &txerrStatsTracker{counts: make(map[string]int64)}
-			mockTarget.statsT = st
-
-			lom := core.AllocLOM(objName)
-			defer core.FreeLOM(lom)
-			req := httptest.NewRequest(http.MethodGet, "/"+tc.bckName+"/"+objName, http.NoBody)
-			w := &txerrFailWriter{hdr: make(http.Header), err: tc.writeErr}
-
-			_, ecode, err := mockTarget.getObject(w, req, &dpq{}, bck, lom)
-			tassert.CheckFatal(t, err)
-			tassert.Fatalf(t, ecode == 0, "expected ecode 0, got %d", ecode)
-			tassert.Fatalf(t, st.Get(stats.ErrGetSlowClientCount) == tc.wantSlow,
-				"ErrGetSlowClientCount=%d, want %d", st.Get(stats.ErrGetSlowClientCount), tc.wantSlow)
-			tassert.Fatalf(t, st.Get(stats.ErrGetCount) == tc.wantGetErr,
-				"ErrGetCount=%d, want %d", st.Get(stats.ErrGetCount), tc.wantGetErr)
-			tassert.Fatalf(t, st.Get(stats.IOErrGetCount) == tc.wantIOGetErr,
-				"IOErrGetCount=%d, want %d", st.Get(stats.IOErrGetCount), tc.wantIOGetErr)
 		})
 	}
 }

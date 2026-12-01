@@ -48,9 +48,11 @@ import (
 // PUT, GET, APPEND (to file | to archive), and COPY object
 //
 
-// GET client-side transmit error classification (mutually exclusive; set in _txerr, _txarch, coldStream)
+// GET client-side transmit errors (mutually exclusive)
+type txerrType uint8
+
 const (
-	txerrNone uint8 = iota
+	txerrNone txerrType = iota
 	txerrSlowClient
 	txerrClientGone
 )
@@ -101,7 +103,7 @@ type (
 		latestVer  bool       // QparamLatestVer || 'versioning.*_warm_get'
 		isIOErr    bool       // to count GET error as a "IO error"; see `Trunner._softErrs()`
 		rget       bool       // when reading remote source via backend.GetObjReader, scenarios including: cold-GET, copy, transform, blob
-		txerr      uint8      // client-side transmit error enum { txerrNone, txerrSlowClient, txerrClientGone }
+		txerr      txerrType  // client-side transmit error, if any (see target.getObject)
 	}
 	_uplock struct {
 		timeout time.Duration
@@ -1670,7 +1672,10 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed b
 	committed = committed || written > 0
 
 	// enforce transmit size
-	if err == nil && written != size {
+	if err == nil {
+		if written == size {
+			return nil
+		}
 		// [corruption?]
 		goi.isIOErr = true
 		lom.UncacheDel()
@@ -1714,10 +1719,17 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed b
 	return err
 }
 
-// client canceled, closed, or reset the connection (or stream);
-// net/http cancels the request context on both
+// return true when the client canceled, closed, or reset the connection (or HTTP/2 stream)
+// - check canceled request context only when err is not a local I/O error
 func (goi *getOI) isClientGone(err error) bool {
-	return cos.IsClientGone(err) || (goi.req != nil && goi.req.Context().Err() != nil)
+	debug.Assert(err != nil)
+	if cos.IsClientGone(err) {
+		return true
+	}
+	if cos.IsIOError(err) {
+		return false
+	}
+	return goi.req != nil && goi.req.Context().Err() != nil
 }
 
 // client reading below minimum transfer rate (see target.getObject)

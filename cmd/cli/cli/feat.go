@@ -104,7 +104,8 @@ func printFeatVerbose(c *cli.Context, flags feat.Flags, scopeBucket bool) error 
 }
 
 func _flattenFeat(flags feat.Flags, scopeBucket bool) (flat nvpairList) {
-	for i, f := range feat.Cluster {
+	for i := range feat.Cluster {
+		f := feat.Cluster[i]
 		if i == 0 { // bit 0 reserved since v5.1
 			continue
 		}

@@ -16,6 +16,7 @@ By default, all features are disabled, and the corresponding 64-bit field is set
 - [Global features](#global-features)
 - [Bucket features](#bucket-features)
 - [Example: Count-Object-NotFound-Stats](#example-count-object-notfound-stats)
+- [Example: Count-Client-Disconnect-Stats](#example-count-client-disconnect-stats)
 
 ## Tagging system
 
@@ -76,7 +77,7 @@ The validation occurs both at the cluster level and when setting bucket properti
 | `Keep-Unknown-FQN` | `integrity?,ops` | do not delete unrecognized/invalid FQNs during space cleanup ('ais space-cleanup') |
 | `Load-Balance-GET` | `perf` | when bucket is n-way mirrored read object replica from the least-utilized mountpath |
 | `Count-Object-NotFound-Stats` | `telemetry,ops` | count GET(object) 404 as errors (default: don't) |
-| `Count-Client-Disconnect-Stats` | `telemetry,ops` | count GET(object) client disconnects mid-response as errors (default: don't) |
+| `Count-Client-Disconnect-Stats(*)` | `telemetry,ops` | count GET(object) client disconnects mid-response as errors (default: don't) |
 | `Enable-Go-Runtime-Metrics` | `telemetry,ops,overhead` | publish selected Go runtime metrics (goroutines, scheduler delay, GC, heap) via Prometheus |
 | `Dload-Allow-Private-Egress` | `security-` | allow downloader egress to private RFC1918/ULA addresses; loopback and link-local remain blocked |
 | `S3-Redirect-Rebuild` | `s3,compat,security-` | allow S3 clients that rebuild redirected requests instead of following the Location URI (forbidden when AuthN or intra-cluster signing is configured) |
@@ -99,7 +100,7 @@ LZ4-Frame-Checksum                     Do-not-Set-Control-Plane-ToS           Dl
 Do-not-Allow-Passing-FQN-to-ETL        Trust-Crypto-Safe-Checksums            S3-Redirect-Rebuild
 Ignore-LimitedCoexistence-Conflicts    S3-ListObjectVersions                  none
 S3-Presigned-Request                   Enable-Detailed-Prom-Metrics           Disable-KTLS
-S3-TensorFlow-Query                    Disable-GET-Deadline
+S3-TensorFlow-Query                    Disable-GET-Deadline                  Count-Client-Disconnect-Stats
 ```
 
 For example:
@@ -143,6 +144,7 @@ S3-Redirect-Rebuild                  s3,compat,security-    allow S3 clients tha
 Disable-KTLS                         net,compat,overhead    disable kernel TLS transmit offload and sendfile for HTTPS (reserved for internal use; may be redefined or removed at any time)
 S3-TensorFlow-Query                  s3,compat,integrity-   legacy TensorFlow: reinterpret '?' inside a decoded S3 object path as the start of query parameters
 Disable-GET-Deadline                 ops,security-          GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)
+Count-Client-Disconnect-Stats        telemetry,ops          count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
 
 Cluster config updated
 ```
@@ -192,6 +194,7 @@ S3-Redirect-Rebuild                  s3,compat,security-    allow S3 clients tha
 Disable-KTLS                         net,compat,overhead    disable kernel TLS transmit offload and sendfile for HTTPS (reserved for internal use; may be redefined or removed at any time)
 S3-TensorFlow-Query                  s3,compat,integrity-   legacy TensorFlow: reinterpret '?' inside a decoded S3 object path as the start of query parameters
 Disable-GET-Deadline                 ops,security-          GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)
+Count-Client-Disconnect-Stats        telemetry,ops          count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
 ```
 
 The same in JSON:
@@ -233,6 +236,7 @@ Skip-Loading-VersionChecksum-MD   Streaming-Cold-GET                Count-Object
 Fsync-PUT                         S3-Use-Path-Style                 none
 S3-Presigned-Request              S3-ListObjectVersions
 Disable-Cold-GET                  Resume-Interrupted-MPU
+Count-Client-Disconnect-Stats
 ```
 
 #### 2. select and set
@@ -254,6 +258,7 @@ S3-Use-Path-Style                s3,compat              use older path-style add
 Resume-Interrupted-MPU           mpu,ops                resume interrupted multipart uploads from persisted partial manifests
 S3-ListObjectVersions            s3,overhead            when versioning info is requested, use ListObjectVersions API (beware: extremely slow, versioned S3 buckets only)
 Count-Object-NotFound-Stats      telemetry,ops          count GET(object) 404 as errors
+Count-Client-Disconnect-Stats   telemetry,ops          count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
 ```
 
 #### 3. reset feature flags back to zero (or 'none')
@@ -274,6 +279,7 @@ S3-Use-Path-Style                s3,compat              use older path-style add
 Resume-Interrupted-MPU           mpu,ops                resume interrupted multipart uploads from persisted partial manifests
 S3-ListObjectVersions            s3,overhead            when versioning info is requested, use ListObjectVersions API (beware: extremely slow, versioned S3 buckets only)
 Count-Object-NotFound-Stats      telemetry,ops          count GET(object) 404 as errors
+Count-Client-Disconnect-Stats   telemetry,ops          count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
 ```
 
 ### Validation errors
@@ -323,3 +329,26 @@ t[...]           1               -                       -
 
 In other words, the feature does **not** change GET semantics: the request still returns 404.
 It only changes whether object-not-found responses are counted as GET errors in the corresponding telemetry.
+
+## Example: Count-Client-Disconnect-Stats
+
+By default, a client canceling, closing, or resetting the connection during a GET response does **not** increment `ERR-GET` (`err.get.n`, Prometheus: `ais_target_err_get_count`).
+
+Enable `Count-Client-Disconnect-Stats` on an existing bucket to count these disconnects as GET errors:
+
+```console
+$ ais bucket props set ais://nnn features Count-Client-Disconnect-Stats
+```
+
+To set the default inherited by newly created or added buckets:
+
+```console
+$ ais config cluster features Count-Client-Disconnect-Stats
+```
+
+Changing the cluster default does not update existing buckets; set their `features` property explicitly.
+These commands replace the selected feature flags, so include any other flags you want to keep.
+The bucket setting takes effect at runtime and only changes error accounting; it does not change GET behavior.
+
+Slow-client write deadline failures remain counted in both `err.get.n` and `err.get.slow.client.n`, regardless of this flag. See [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate).
+Backend read failures and local I/O failures remain errors; this flag only controls client-disconnect accounting.

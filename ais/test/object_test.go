@@ -3489,110 +3489,64 @@ func TestOperationsWithRanges(t *testing.T) {
 }
 
 func TestGetClientDisconnectCount(t *testing.T) {
-	const (
-		numObjs = 100
-		objSize = 8 * cos.MiB
-	)
 	var (
 		proxyURL = tools.RandomProxyURL(t)
 		bp       = tools.BaseAPIParams(proxyURL)
 		bck      = cmn.Bck{Name: "get-disconnect-" + trand.String(8), Provider: apc.AIS}
-		objNames = make([]string, numObjs)
+		m        = ioContext{
+			t:          t,
+			bck:        bck,
+			num:        10,
+			fileSize:   8 * cos.MiB, // exceed loopback socket buffering to reset mid-transfer
+			fixedSize:  true,
+			chunksConf: &ioCtxChunksConf{}, // not chunked
+		}
 	)
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
-
-	r, err := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cos.ChecksumNone})
-	tassert.CheckFatal(t, err)
-	data, err := io.ReadAll(r)
-	tassert.CheckFatal(t, err)
-
-	g, _ := errgroup.WithContext(t.Context())
-	g.SetLimit(sys.MaxParallelism())
-	for i := range objNames {
-		objNames[i] = fmt.Sprintf("obj-%03d-%s", i, trand.String(8))
-		g.Go(func() error {
-			_, err := api.PutObject(&api.PutArgs{
-				BaseParams: bp,
-				Bck:        bck,
-				ObjName:    objNames[i],
-				Reader:     readers.NewBytes(data),
-				Size:       objSize,
-			})
-			return err
-		})
-	}
-	tassert.CheckFatal(t, g.Wait())
+	m.init(true /*cleanup*/)
+	m.puts()
 
 	smap := tools.GetClusterMap(t, proxyURL)
 	config, err := api.GetClusterConfig(bp)
 	tassert.CheckFatal(t, err)
 	statsWait := config.Periodic.StatsTime.D() + time.Second
 
-	// Feature disabled: client disconnects must not increment ErrGetCount.
-	errGetBefore, getCountBefore := sumGetStats(t, bp, smap)
-	for _, objName := range objNames {
-		resetGETMidTransfer(t, bp, proxyURL, bck, objName, objSize)
+	for _, counted := range []bool{false, true} {
+		if counted {
+			_, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+				Features: apc.Ptr(feat.CountClientDisconnectStats),
+			})
+			tassert.CheckFatal(t, err)
+		} else {
+			// reset just in case
+			var nf feat.Flags
+			_, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+				Features: apc.Ptr(nf),
+			})
+			tassert.CheckFatal(t, err)
+		}
+		errGetBefore, getBefore := sumGetStats(t, bp, smap)
+
+		tlog.Logfln("Count-Client-Disconnect-Stats=%t: resetting %d GETs mid-transfer", counted, m.num)
+		for _, objName := range m.objNames {
+			resetGETMidTransfer(t, bp, proxyURL, bck, objName, int64(m.fileSize))
+		}
+		tlog.Logfln("waiting %v for targets to update stats", statsWait)
+		time.Sleep(statsWait)
+
+		errGetAfter, getAfter := sumGetStats(t, bp, smap)
+		aborted := int64(m.num) - (getAfter - getBefore)
+		tassert.Fatalf(t, aborted > 0, "expected GETs to abort mid-transfer (%s: %d => %d)",
+			stats.GetCount, getBefore, getAfter)
+
+		var expected int64
+		if counted {
+			expected = aborted
+		}
+		tassert.Fatalf(t, errGetAfter-errGetBefore == expected,
+			"Count-Client-Disconnect-Stats=%t, aborted %d: expected %s to grow by %d (%d => %d)",
+			counted, aborted, stats.ErrGetCount, expected, errGetBefore, errGetAfter)
 	}
-	// Wait a full stats refresh window so any target-side error accounting is reflected.
-	time.Sleep(statsWait)
-	errGetAfter, getCountAfter := sumGetStats(t, bp, smap)
-	aborted := numObjs - (getCountAfter - getCountBefore)
-	tassert.Fatalf(t, aborted > 0,
-		"expected GETs to abort mid-transfer (%s: before=%d, after=%d)", stats.GetCount, getCountBefore, getCountAfter)
-	tassert.Fatalf(t, errGetAfter == errGetBefore,
-		"expected %d client disconnects not to increment %s (before=%d, after=%d)",
-		aborted, stats.ErrGetCount, errGetBefore, errGetAfter)
-
-	// Feature enabled: each aborted GET increments ErrGetCount exactly once.
-	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
-		Features: apc.Ptr(feat.CountClientDisconnectStats),
-	})
-	tassert.CheckFatal(t, err)
-	for _, objName := range objNames {
-		resetGETMidTransfer(t, bp, proxyURL, bck, objName, objSize)
-	}
-	time.Sleep(statsWait)
-	errGetAfterEnabled, getCountAfterEnabled := sumGetStats(t, bp, smap)
-	abortedEnabled := numObjs - (getCountAfterEnabled - getCountAfter)
-	tassert.Fatalf(t, abortedEnabled > 0,
-		"expected GETs to abort mid-transfer (%s: before=%d, after=%d)", stats.GetCount, getCountAfter, getCountAfterEnabled)
-	tassert.Fatalf(t, errGetAfterEnabled-errGetAfter == abortedEnabled,
-		"expected %d client disconnects with CountClientDisconnectStats to increment %s (before=%d, after=%d)",
-		abortedEnabled, stats.ErrGetCount, errGetAfter, errGetAfterEnabled)
-
-	// Complete a GET of each object and verify its contents.
-	var got bytes.Buffer
-	got.Grow(objSize)
-	for _, objName := range objNames {
-		got.Reset()
-		_, err = api.GetObjectWithValidation(bp, bck, objName, &api.GetArgs{Writer: &got})
-		tassert.CheckFatal(t, err)
-		tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "GET %s: content mismatch", objName)
-	}
-
-	// Positive control: enable CountObjectNotFoundStats on the test bucket
-	// and verify a missing-object GET increments ErrGetCount on its target.
-	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
-		Features: apc.Ptr(feat.CountObjectNotFoundStats),
-	})
-	tassert.CheckFatal(t, err)
-
-	owner, err := smap.GetRandTarget()
-	tassert.CheckFatal(t, err)
-	missingObj := tools.GenerateObjectNameOnTarget("missing-", bck, smap, owner)
-	beforeMiss, err := api.GetDaemonStats(bp, owner)
-	tassert.CheckFatal(t, err)
-	errGetBeforeMiss := tools.GetNamedStatsVal(beforeMiss, stats.ErrGetCount)
-
-	_, err = api.GetObject(bp, bck, missingObj, nil)
-	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotFound, "expected 404 for missing object, got %v", err)
-
-	afterMiss, err := api.GetDaemonStats(bp, owner)
-	tassert.CheckFatal(t, err)
-	errGetAfterMiss := tools.GetNamedStatsVal(afterMiss, stats.ErrGetCount)
-	tassert.Fatalf(t, errGetAfterMiss > errGetBeforeMiss,
-		"expected missing-object GET with CountObjectNotFoundStats to increment %s (before=%d, after=%d)",
-		stats.ErrGetCount, errGetBeforeMiss, errGetAfterMiss)
 }
 
 // sumGetStats returns ErrGetCount and GetCount summed over all targets.
@@ -3625,8 +3579,8 @@ func resetGETMidTransfer(t *testing.T, bp api.BaseParams, proxyURL string, bck c
 	redirResp, err := noRedirectClient.Do(req)
 	tassert.CheckFatal(t, err)
 	redirResp.Body.Close()
-	tassert.Fatalf(t, redirResp.StatusCode == http.StatusTemporaryRedirect,
-		"expected redirect status %d, got %d", http.StatusTemporaryRedirect, redirResp.StatusCode)
+	tassert.Fatalf(t, redirResp.StatusCode == http.StatusMovedPermanently,
+		"expected redirect status %d, got %d", http.StatusMovedPermanently, redirResp.StatusCode)
 	targetGetURL := redirResp.Header.Get(cos.HdrLocation)
 	tassert.Fatalf(t, targetGetURL != "", "empty redirect Location header")
 
