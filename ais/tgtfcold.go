@@ -126,6 +126,10 @@ func (goi *getOI) coldStream(res *core.GetReaderResult) error {
 	cmn.CloseRemote(res.R, lom, 4, cos.ModAIS)
 
 	if err != nil {
+		// err may come from the backend read - check only the request context
+		if goi.isClientGone(nil) {
+			goi.txerr = txerrClientGone // see target.getObject for disconnect accounting
+		}
 		goi._cleanup(revert, lmfh, buf, slab, err, "(rr/wl)")
 		return cmn.ErrGetTxBenign
 	}
