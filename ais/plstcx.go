@@ -6,14 +6,18 @@ package ais
 
 import (
 	"bytes"
+	"container/heap"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+	"time"
+	"unsafe"
 
 	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
@@ -21,11 +25,16 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/load"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/cmn/oom"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/hk"
+	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
+	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/xact"
 )
 
@@ -71,6 +80,7 @@ type (
 		// work
 		lsofcRes // valid for this page only - never carry over
 		config   *cmn.Config
+		nbi      *nbiLso // list via native bucket inventory (owner proxy cache)
 		newls    bool
 	}
 
@@ -198,6 +208,9 @@ func (c *lsoCtx) lsPage() (*cmn.LsoRes, error) {
 	err := c.lsofc()
 	if err != nil {
 		return nil, err
+	}
+	if lsmsg.IsFlagSet(apc.LsNBI) {
+		return c.lsNBI() // (owner proxy cache)
 	}
 
 	if c.listRemote {
@@ -352,9 +365,9 @@ func (c *lsoCtx) lsofc() error {
 		if err := lsmsg.ValidateNBI(); err != nil {
 			return fmt.Errorf("%s: the request to list via native bucket inventory has invalid or unsupported flags: %v", bck.Cname(""), err)
 		}
-		// listing native bucket inventory is always A-flow:
+		// listing native bucket inventory:
 		// - each target enumerates its local inventory chunks
-		// - proxy merges and paginates the result
+		// - owner proxy caches, merges, and paginates (see lsNBI)
 		return nil
 
 	case !bck.IsRemote() || lsmsg.IsFlagSet(apc.LsCached):
@@ -433,9 +446,9 @@ func (c *lsoCtx) lsObjsA() (allEntries *cmn.LsoRes, err error) {
 		actMsgExt *actMsgExt
 		args      *bcastArgs
 		results   sliceResults
-		isNBI     = lsmsg.IsFlagSet(apc.LsNBI)
 	)
-	if lsmsg.PageSize == 0 && !isNBI {
+	debug.Assert(!lsmsg.IsFlagSet(apc.LsNBI))
+	if lsmsg.PageSize == 0 {
 		lsmsg.PageSize = apc.MaxPageSizeAIS
 	}
 
@@ -470,16 +483,11 @@ func (c *lsoCtx) lsObjsA() (allEntries *cmn.LsoRes, err error) {
 		}
 		lst := res.v.(*cmn.LsoRes)
 		hasMore = hasMore || lst.ContinuationToken != ""
-		if len(lst.Entries) > 0 || (isNBI && lst.ContinuationToken != "") {
+		if len(lst.Entries) > 0 {
 			lists = append(lists, lst)
 		}
 	}
 	freeBcastRes(results)
-
-	if isNBI {
-		page := finLsoNBI(lists, lsmsg)
-		return page, nil
-	}
 
 	page := concatLso(lists, lsmsg)
 	finLsoA(page, lsmsg, hasMore)
@@ -732,62 +740,715 @@ func dedupLso(entries cmn.LsoEntries, maxSize int) cmn.LsoEntries {
 	return entries[:j]
 }
 
-// Merge at the speed of the "slowest" target lexicographically.
-// Entries above `minToken` (see below) will be re-emitted by their owning target on the next call.
-func finLsoNBI(lists []*cmn.LsoRes, lsmsg *apc.LsoMsg) *cmn.LsoRes {
+//
+// NBI cache -----------------------------------------------------------------------------------------
+//
+// list native bucket inventory (NBI) via owner proxy cache:
+// - [x-list UUID, target] => pages, as received from the target (chunk-driven, see nbiCtx.pageSize)
+// - merge cached pages up to the cut: min(last cached name) across targets that are not done
+// - call only the targets that have nothing cached below the cut
+
+// TODO:
+// - refill in the background (below low watermark) to hide target roundtrips
+// - review idle timeout = 3 × lso.idle_time
+// - stats: cache hits (pages served w/o calling targets), refills, evictions
+// - reuse for A-flow listing of ais:// buckets (compare w/ concatLso and finLsoA)
+
+const nbiAutoPage = apc.MaxPageSizeAIS // when lsmsg.PageSize == 0
+
+// cache policy; byte limits and timers are derived at init
+const (
+	nbiCacheMemDiv     = 16 // maximum share of total memory
+	nbiListingDiv      = 2  // keep one listing from monopolizing the cache
+	nbiCacheIdleMult   = 3
+	nbiCacheEvictBatch = 64 // bound work under the cache lock and HK
+	nbiPtrSize         = int64(unsafe.Sizeof(uintptr(0)))
+)
+
+type (
+	nbiTgt struct {
+		si    *meta.Snode
+		pages []*cmn.LsoRes // pages[0].Entries[off:] not yet returned
+		tok   string        // target's continuation token
+		bytes int64         // retained page storage, excluding the pages slice
+		esize int64         // largest observed batch average, including entry pointers
+		flags uint32
+		off   int
+		n     int  // cached entries not yet returned
+		done  bool // no more entries
+	}
+	nbiLso struct {
+		smap    *smapX
+		tgts    []*nbiTgt
+		bck     cmn.Bck    // first page
+		orig    apc.LsoMsg // UUID and immutable values only (see apc.LsoMsg)
+		invName string     // first page's inventory selection
+		cursor  string     // continuation token returned with the last page
+		last    string     // last returned name (across pages)
+		working int64      // current response while assembling a page
+		prev    struct {
+			token   string
+			entries cmn.LsoEntries
+			bytes   int64 // entry storage; pointers accounted separately
+			size    int   // effective client page size
+			valid   bool  // includes empty EOF replies
+		}
+		// protected by nbiCache.mu; callers pin before acquiring mu
+		uuid     string
+		idle     *list.Element
+		atime    int64 // mono; refreshed on release
+		charged  int64
+		reserved int64 // estimated in-flight refill bytes
+		users    int
+		evict    bool // remove when the last user releases it
+		mu       sync.Mutex
+	}
+	nbiTunables struct {
+		limit int64 // total memory / nbiCacheMemDiv; per listing: limit / nbiListingDiv
+		idle  time.Duration
+		check time.Duration
+		evict int
+	}
+	nbiCache struct {
+		m         map[string]*nbiLso // by x-list UUID
+		idle      list.List          // oldest released listing first
+		tunables  nbiTunables
+		bytes     int64     // last accounted retained and working bytes, including pinned listings
+		reserved  int64     // estimated in-flight refill bytes
+		headroom  int64     // sampled available memory above PageMM.LowWM()
+		grade     load.Load // memory only
+		nextCheck int64     // mono
+		mu        sync.Mutex
+	}
+
+	nbiHeap []*nbiTgt
+)
+
+//////////////
+// nbiCache //
+//////////////
+
+func (nt *nbiTunables) init(config *cmn.Config) {
+	*nt = nbiTunables{evict: nbiCacheEvictBatch}
+	nt.idle = nbiCacheIdleMult * config.Lso.IdleTime.D()
+	nt.check = config.Periodic.StatsTime.D()
+	debug.Assert(nt.idle > 0 && nt.check > 0)
+}
+
+func (nc *nbiCache) init() {
+	nc.m = make(map[string]*nbiLso, 8)
+	nc.tunables.init(cmn.GCO.Get())
+	nc.refresh(mono.NanoTime())
+	hk.Reg("nbi-cache"+hk.NameSuffix, nc.housekeep, nc.interval())
+}
+
+func (nc *nbiCache) interval() time.Duration {
+	return min(nc.tunables.idle/2, nc.tunables.check)
+}
+
+func (nc *nbiCache) get(uuid string) (nbi *nbiLso) {
+	nc.mu.Lock()
+	nbi = nc.m[uuid]
+	if nbi == nil {
+		nbi = &nbiLso{uuid: uuid}
+		nbi.charged = nbi.memSize()
+		nc.bytes += nbi.charged
+		nc.m[uuid] = nbi
+	} else if nbi.idle != nil {
+		nc.idle.Remove(nbi.idle)
+		nbi.idle = nil
+	}
+	nbi.users++ // includes requests waiting on nbi.mu
+	nc.mu.Unlock()
+	return nbi
+}
+
+// release while holding nbi.mu; keep evicted state reachable until its last user exits
+func (nc *nbiCache) put(nbi *nbiLso, size int64) {
+	nc.mu.Lock()
+	now := mono.NanoTime()
+	debug.Assert(nc.m[nbi.uuid] == nbi && nbi.users > 0)
+	nc.refresh(now)
+	nc.account(nbi, size)
+	nbi.evict = nbi.evict || size > nc.tunables.limit/nbiListingDiv || nc.grade == load.Critical
+	nbi.users--
+	nbi.atime = now
+	if nbi.users == 0 {
+		if nbi.evict {
+			nc.remove(nbi)
+		} else {
+			nbi.idle = nc.idle.PushBack(nbi)
+		}
+	}
+	grade := nc.grade
+	nc.trim(now, grade)
+	// refuse new retention if a bounded eviction pass could not make room
+	if nc.bytes+nc.reserved > nc.budget(grade) && nbi.users == 0 && nc.m[nbi.uuid] == nbi {
+		nc.remove(nbi)
+	}
+	nc.mu.Unlock()
+	if grade == load.Critical {
+		oom.FreeToOS(true)
+	}
+}
+
+// under nc.mu; retain the last valid sample on error, with no startup fallback budget
+func (nc *nbiCache) refresh(now int64) {
+	if now < nc.nextCheck {
+		return
+	}
+	var mem sys.MemStat
+	if mem.Get() == nil {
+		nc.sample(&mem)
+	}
+	nc.nextCheck = now + int64(nc.tunables.check)
+}
+
+func (nc *nbiCache) sample(mem *sys.MemStat) {
+	nc.tunables.limit = int64(mem.Total / nbiCacheMemDiv)
+	nc.headroom = nbiHeadroom(mem, memsys.PageMM().LowWM())
+	nc.grade = load.MemNoGC(mem)
+}
+
+func nbiHeadroom(mem *sys.MemStat, lowWM uint64) int64 {
+	free := min(mem.ActualFree, mem.Free+mem.BuffCache)
+	if free <= lowWM {
+		return 0
+	}
+	return int64(free - lowWM)
+}
+
+// under nc.mu; called with nbi.mu held
+func (nc *nbiCache) account(nbi *nbiLso, size int64) {
+	nc.bytes += size - nbi.charged
+	nbi.charged = size
+}
+
+func (nc *nbiCache) remove(nbi *nbiLso) {
+	debug.Assert(nbi.users == 0 && nbi.reserved == 0 && nc.m[nbi.uuid] == nbi)
+	if nbi.idle != nil {
+		nc.idle.Remove(nbi.idle)
+		nbi.idle = nil
+	}
+	nc.bytes -= nbi.charged
+	delete(nc.m, nbi.uuid)
+}
+
+func (nc *nbiCache) budget(grade load.Load) int64 {
+	switch grade {
+	case load.High:
+		return nc.tunables.limit / nbiListingDiv
+	case load.Critical:
+		return 0
+	default:
+		return nc.tunables.limit
+	}
+}
+
+// under nc.mu; pinned entries never enter the idle list
+func (nc *nbiCache) trim(now int64, grade load.Load) {
+	nc.trimTo(now, nc.budget(grade)-nc.reserved)
+}
+
+func (nc *nbiCache) trimTo(now, limit int64) {
+	idle := nc.tunables.idle
+	for range nc.tunables.evict {
+		front := nc.idle.Front()
+		if front == nil {
+			return
+		}
+		nbi := front.Value.(*nbiLso)
+		if nc.bytes <= limit && time.Duration(now-nbi.atime) <= idle {
+			return
+		}
+		nc.remove(nbi)
+	}
+}
+
+func (nc *nbiCache) housekeep(now int64) time.Duration {
+	nc.mu.Lock()
+	nc.refresh(now)
+	grade := nc.grade
+	nc.trim(now, grade)
+	front := nc.idle.Front()
+	pending := front != nil && (nc.bytes+nc.reserved > nc.budget(grade) || time.Duration(now-front.Value.(*nbiLso).atime) > nc.tunables.idle)
+	nc.mu.Unlock()
+	if grade == load.Critical {
+		oom.FreeToOS(true)
+	}
+	if pending {
+		return time.Second
+	}
+	return nc.interval()
+}
+
+////////////
+// nbiLso //
+////////////
+
+// start the listing from `token`; one nbiTgt per active target
+func (nbi *nbiLso) init(smap *smapX, token string) {
+	nbi.smap, nbi.cursor, nbi.last = smap, token, token
+	nbi.tgts = make([]*nbiTgt, 0, len(smap.Tmap))
+	for _, tsi := range smap.Tmap {
+		if tsi.InMaintOrDecomm() {
+			continue
+		}
+		nbi.tgts = append(nbi.tgts, &nbiTgt{si: tsi, tok: token})
+	}
+}
+
+// discard cached pages and restart from the client's last delivered token
+func (nbi *nbiLso) reset(smap *smapX, token string) {
+	nbi.prev.token, nbi.prev.entries, nbi.prev.bytes = "", nil, 0
+	nbi.prev.size, nbi.prev.valid = 0, false
+	nbi.init(smap, token)
+}
+
+// conservative retained-size estimate; shared strings and replayed entries may be counted twice
+func (nbi *nbiLso) memSize() int64 {
+	size := int64(unsafe.Sizeof(*nbi)+unsafe.Sizeof(list.Element{})) + int64(len(nbi.uuid)+len(nbi.cursor)+len(nbi.last)+len(nbi.prev.token))
+	size += int64(len(nbi.orig.UUID) + len(nbi.orig.Prefix) + len(nbi.orig.Props) + len(nbi.invName))
+	size += int64(len(nbi.bck.Name) + len(nbi.bck.Provider) + len(nbi.bck.Ns.UUID) + len(nbi.bck.Ns.Name))
+	size += int64(cap(nbi.tgts)+cap(nbi.prev.entries))*nbiPtrSize + nbi.prev.bytes + nbi.working
+	for _, t := range nbi.tgts {
+		size += int64(unsafe.Sizeof(*t)) + int64(cap(t.pages))*nbiPtrSize + int64(len(t.tok)) + t.bytes
+	}
+	return size
+}
+
+func nbiEntrySize(en *cmn.LsoEnt) int64 {
+	return int64(unsafe.Sizeof(*en)) + int64(len(en.Name)+len(en.Checksum)+len(en.Atime)+len(en.Version)+len(en.Location)+len(en.Custom))
+}
+
+func nbiPageSize(lst *cmn.LsoRes) int64 {
+	return int64(unsafe.Sizeof(*lst)) + int64(cap(lst.Entries))*nbiPtrSize + int64(len(lst.UUID)+len(lst.ContinuationToken))
+}
+
+// with an empty heap: entries up to the cut have all been returned
+func (nbi *nbiLso) cut() (cut string, all bool) {
+	all = true
+	for _, t := range nbi.tgts {
+		if t.done {
+			continue
+		}
+		last := t.last()
+		if last == "" {
+			return "", false // must call this target first
+		}
+		if all || last < cut {
+			cut = last
+		}
+		all = false
+	}
+	return cut, all
+}
+
+// preserve flags from every response, including empty EOF pages
+func (nbi *nbiLso) flags() (flags uint32) {
+	for _, t := range nbi.tgts {
+		flags |= t.flags
+	}
+	return flags
+}
+
+// all targets are done, nothing cached
+func (nbi *nbiLso) eof() bool {
+	for _, t := range nbi.tgts {
+		if !t.done || len(t.pages) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// targets with nothing cached (and more to list)
+func (nbi *nbiLso) dry() (dry []*nbiTgt) {
+	for _, t := range nbi.tgts {
+		if !t.done && t.last() == "" {
+			dry = append(dry, t)
+		}
+	}
+	return dry
+}
+
+// reserve one refill wave while holding nbi.mu; no network calls under nc.mu
+func (nc *nbiCache) reserve(nbi *nbiLso, dry []*nbiTgt, optional bool) (count int, batch, reserved int64) {
+	size := nbi.memSize()
+	nc.mu.Lock()
+	debug.Assert(nc.m[nbi.uuid] == nbi && nbi.users > 0)
+	now := mono.NanoTime()
+	nc.refresh(now)
+	nc.account(nbi, size)
+	count, batch, reserved = nc.plan(nbi, dry, now, optional)
+	nc.mu.Unlock()
+	return
+}
+
+// under nc.mu; all sizes are estimates, reconciled after the wave completes
+func (nc *nbiCache) plan(nbi *nbiLso, dry []*nbiTgt, now int64, optional bool) (count int, batch, reserved int64) {
+	if optional && nbi.evict {
+		return 0, 0, 0
+	}
 	var (
-		minToken string
-		ncap     int
-		page     = &cmn.LsoRes{UUID: lsmsg.UUID}
+		esize = int64(unsafe.Sizeof(cmn.LsoEnt{})) + nbiPtrSize
+		page  = int64(unsafe.Sizeof(cmn.LsoRes{})) + nbiPtrSize + int64(len(nbi.uuid))
+		probe bool
 	)
 
-	// 1. find min continuation token and count entries
-	for _, l := range lists {
-		page.Flags |= l.Flags
-		n := len(l.Entries)
-		ncap += n
-		if l.ContinuationToken != "" {
-			debug.AssertFunc(func() bool { return n == 0 || l.ContinuationToken == l.Entries[n-1].Name })
-			if minToken == "" || l.ContinuationToken < minToken {
-				minToken = l.ContinuationToken
-			}
+	for _, t := range dry {
+		esize = max(esize, t.esize)
+		page = max(page, int64(unsafe.Sizeof(cmn.LsoRes{}))+nbiPtrSize+int64(len(nbi.uuid)+len(t.tok)))
+		probe = probe || t.esize == 0
+	}
+	var (
+		minimum = page + apc.MinNBIPageSize*esize
+		limit   = nc.budget(nc.grade)
+		room    = max(0, min(limit/nbiListingDiv-nbi.charged-nbi.reserved, nc.headroom-nc.reserved))
+	)
+
+	// reclaim idle state before
+	nc.trimTo(now, limit-nc.reserved-min(room, minimum*int64(len(dry))))
+	room = max(0, min(room, limit-nc.bytes-nc.reserved))
+	count = int(min(int64(len(dry)), room/minimum))
+	if count == 0 {
+		if optional {
+			return 0, 0, 0
 		}
-	}
-	page.ContinuationToken = minToken
-
-	if ncap == 0 {
-		return page
-	}
-
-	// 2. merge and sort
-	entries := make(cmn.LsoEntries, 0, ncap)
-	for _, l := range lists {
-		entries = append(entries, l.Entries...)
-	}
-	if lsmsg.IsFlagSet(apc.LsNoRecursion) {
-		cmn.SortLsoLex(entries)
-		entries = dedupLso(entries, 0)
+		// mandatory progress: minimum batches from all dry targets in parallel
+		// (serializing per target costs a roundtrip each - to save a few KiB)
+		count, batch = len(dry), apc.MinNBIPageSize
+		nbi.evict = true
 	} else {
-		cmn.SortLso(entries)
+		batch = min(int64(apc.DfltInvNamesPerChunk), (room/int64(count)-page)/esize)
+		if probe {
+			batch = apc.MinNBIPageSize
+		}
+	}
+	reserved = int64(count) * (page + batch*esize)
+	nc.reserved += reserved
+	nbi.reserved += reserved
+
+	return count, batch, reserved
+}
+
+func (nc *nbiCache) release(nbi *nbiLso, reserved int64) {
+	size := nbi.memSize()
+	nc.mu.Lock()
+	nc.reserved -= reserved
+	nbi.reserved -= reserved
+	debug.Assert(nc.reserved >= 0 && nbi.reserved >= 0)
+
+	// growth since reservation
+	nc.headroom = max(0, nc.headroom-max(0, size-nbi.charged))
+	nc.account(nbi, size)
+	nc.mu.Unlock()
+}
+
+// merge cached pages: append up to `want` entries <= cut
+func (nbi *nbiLso) merge(out cmn.LsoEntries, want int, cut string, all bool) cmn.LsoEntries {
+	h := make(nbiHeap, 0, len(nbi.tgts))
+	for _, t := range nbi.tgts {
+		if t.head() != nil {
+			h = append(h, t)
+		}
+	}
+	heap.Init(&h)
+	for len(out) < want && h.Len() > 0 {
+		t := h[0]
+		en := t.head()
+		if !all && en.Name > cut {
+			break
+		}
+		// skip duplicates: non-recursive listing returns the same virtual dir from multiple targets
+		if en.Name != nbi.last {
+			prevCap := cap(out)
+			out = append(out, en)
+			nbi.working += nbiEntrySize(en) + int64(cap(out)-prevCap)*nbiPtrSize
+			nbi.last = en.Name
+		}
+		if t.next() {
+			heap.Fix(&h, 0)
+		} else {
+			heap.Pop(&h)
+		}
+	}
+	return out
+}
+
+////////////
+// nbiTgt //
+////////////
+
+func (t *nbiTgt) head() *cmn.LsoEnt {
+	if len(t.pages) == 0 {
+		return nil
+	}
+	return t.pages[0].Entries[t.off]
+}
+
+// last cached name ("" when nothing is cached)
+func (t *nbiTgt) last() string {
+	if len(t.pages) == 0 {
+		return ""
+	}
+	entries := t.pages[len(t.pages)-1].Entries
+	return entries[len(entries)-1].Name
+}
+
+// advance; return false when nothing is cached
+func (t *nbiTgt) next() bool {
+	t.n--
+	t.bytes -= nbiEntrySize(t.pages[0].Entries[t.off])
+	t.pages[0].Entries[t.off] = nil // out/replay own any entries that still need to live
+	t.off++
+	if t.off < len(t.pages[0].Entries) {
+		return true
+	}
+	t.bytes -= nbiPageSize(t.pages[0])
+	copy(t.pages, t.pages[1:])
+	t.pages[len(t.pages)-1] = nil
+	t.pages = t.pages[:len(t.pages)-1]
+	t.off = 0
+	return len(t.pages) > 0
+}
+
+func (t *nbiTgt) add(lst *cmn.LsoRes) {
+	t.flags |= lst.Flags
+	t.tok = lst.ContinuationToken
+	t.done = t.tok == ""
+	if len(lst.Entries) > 0 {
+		debug.AssertFunc(func() bool { return t.last() == "" || lst.Entries[0].Name > t.last() })
+		size := nbiPageSize(lst)
+		for _, en := range lst.Entries {
+			size += nbiEntrySize(en)
+		}
+		t.bytes += size
+		t.esize = max(t.esize, cos.DivCeil(size, int64(len(lst.Entries))))
+		t.pages = append(t.pages, lst)
+		t.n += len(lst.Entries)
+	}
+}
+
+/////////////
+// nbiHeap //
+/////////////
+
+func (h nbiHeap) Len() int           { return len(h) }
+func (h nbiHeap) Less(i, j int) bool { return h[i].head().Name < h[j].head().Name }
+func (h nbiHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (*nbiHeap) Push(any)            { debug.Assert(false) }
+
+func (h *nbiHeap) Pop() any {
+	old := *h
+	n := len(old)
+	t := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return t
+}
+
+////////////
+// lsoCtx //
+////////////
+
+// next NBI page (owner proxy)
+func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
+	var (
+		p       = c.p
+		lsmsg   = c.lsmsg
+		token   = lsmsg.ContinuationToken
+		nbi     = p.nbic.get(lsmsg.UUID)
+		want    = int(lsmsg.PageSize)
+		invName = c.r.Header.Get(apc.HdrInvName)
+	)
+	if want == 0 {
+		want = nbiAutoPage
 	}
 
-	// 3. truncate (> minToken)
-	if minToken != "" {
-		i := sort.Search(len(entries), func(i int) bool {
-			return entries[i].Name > minToken
-		})
-		if i < len(entries) {
-			clear(entries[i:])
-			entries = entries[:i]
+	nbi.mu.Lock()
+	defer func() {
+		p.nbic.put(nbi, nbi.memSize())
+		nbi.mu.Unlock()
+	}()
+
+	// same listing: same bucket and immutable values (see apc.LsoMsg)
+	if nbi.smap != nil {
+		if !c.bck.Eq(&nbi.bck) {
+			return nil, fmt.Errorf("%s: listing %q: bucket cannot change between pages (%s vs %s)",
+				apc.BadLsoRequest, lsmsg.UUID, c.bck.Cname(""), nbi.bck.Cname(""))
+		}
+		if err := nbi.orig.CheckImmutable(lsmsg); err != nil {
+			return nil, err
+		}
+		if invName != nbi.invName {
+			return nil, fmt.Errorf("%s: listing %q: inventory cannot change between pages", apc.BadLsoRequest, lsmsg.UUID)
 		}
 	}
 
-	page.Entries = entries
-	return page
+	switch {
+	case nbi.smap == nil:
+		nbi.bck, nbi.invName = c.bck.Clone(), invName
+		nbi.bck.Props = nil // only name, provider, and namespace are used
+		nbi.orig = apc.LsoMsg{UUID: lsmsg.UUID, Prefix: lsmsg.Prefix, Props: lsmsg.Props, Flags: lsmsg.Flags}
+		nbi.init(c.smap, token)
+	case token == nbi.prev.token && nbi.prev.valid:
+		if want == nbi.prev.size {
+			page := &cmn.LsoRes{UUID: lsmsg.UUID, Entries: slices.Clone(nbi.prev.entries), Flags: nbi.flags()}
+			page.ContinuationToken = nbi.cursor
+			return page, nil
+		}
+		nbi.reset(c.smap, token) // same input token, different page size
+	case token != nbi.cursor:
+		nlog.Warningln(lsotag, lsmsg.UUID, "unexpected continuation token: restarting at", token)
+		nbi.reset(c.smap, token)
+	case nbi.smap.CheckSameTargets(&c.smap.Smap, lsotag) != nil:
+		nlog.Warningln(lsotag, lsmsg.UUID, "membership change: restarting at", token)
+		nbi.reset(c.smap, token)
+	}
+
+	c.nbi = nbi
+	out, err := c.nbiPage(want)
+	if err != nil {
+		nbi.reset(c.smap, token) // queued requests must not inherit partially consumed output
+		return nil, err
+	}
+
+	page := &cmn.LsoRes{UUID: lsmsg.UUID, Entries: out, Flags: nbi.flags()}
+	if !nbi.eof() { // (at eof, keep the last page for replay until idle eviction)
+		debug.Assert(len(out) > 0)
+		page.ContinuationToken = out[len(out)-1].Name
+	}
+	nbi.prev.token, nbi.cursor = token, page.ContinuationToken
+	nbi.prev.size, nbi.prev.valid = want, true
+	clear(nbi.prev.entries)
+	nbi.prev.entries = append(nbi.prev.entries[:0], out...) // caller clears page.Entries
+	if nbi.prev.entries == nil {
+		nbi.prev.entries = cmn.LsoEntries{} // preserve an empty JSON array on replay
+	}
+	nbi.prev.bytes = 0
+	for _, en := range out {
+		nbi.prev.bytes += nbiEntrySize(en)
+	}
+	return page, nil
+}
+
+// next page: merge cached pages; refill targets that have nothing cached
+func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, error) {
+	nbi := c.nbi
+	out := make(cmn.LsoEntries, 0, min(want, nbiAutoPage))
+	nbi.working = int64(cap(out)) * nbiPtrSize
+	defer func() { nbi.working = 0 }()
+	for {
+		if dry := nbi.dry(); len(dry) > 0 {
+			if err := c.nbiRefill(dry); err != nil {
+				return nil, err
+			}
+			continue // (a target may return nothing and be done)
+		}
+		cut, all := nbi.cut()
+		out = nbi.merge(out, want, cut, all)
+		if len(out) >= want || all {
+			return out, nil
+		}
+	}
+}
+
+// probe unknown streams, then top up while room remains (avoids tiny initial merge cuts)
+func (c *lsoCtx) nbiRefill(dry []*nbiTgt) error {
+	var warm []*nbiTgt
+	for _, t := range dry {
+		if t.esize == 0 {
+			warm = append(warm, t)
+		}
+	}
+	if err := c.nbiWaves(dry, false /*optional*/); err != nil {
+		return err
+	}
+	pending := warm[:0]
+	for _, t := range warm {
+		if !t.done {
+			pending = append(pending, t)
+		}
+	}
+	return c.nbiWaves(pending, true /*optional*/)
+}
+
+// reserve, fill, and release - one wave at a time
+func (c *lsoCtx) nbiWaves(dry []*nbiTgt, optional bool) error {
+	var (
+		nc  = &c.p.nbic
+		nbi = c.nbi
+	)
+	for len(dry) > 0 {
+		count, batch, reserved := nc.reserve(nbi, dry, optional)
+		if count == 0 {
+			return nil
+		}
+		err := c.fillNBI(dry[:count], batch)
+		nc.release(nbi, reserved)
+		if err != nil {
+			return err
+		}
+		dry = dry[count:]
+	}
+	return nil
+}
+
+// call one reserved wave of targets in parallel, with explicit per-target PageSize
+func (c *lsoCtx) fillNBI(dry []*nbiTgt, batch int64) error {
+	var (
+		p    = c.p
+		wg   = cos.NewClusterWaitGroup(sys.NumCPU(), len(dry)) // (compare w/ bcastNodes)
+		errs = cos.NewErrs()
+	)
+	for _, t := range dry {
+		// current address (membership is the same - see lsNBI)
+		si := c.smap.GetTarget(t.si.ID())
+		if si == nil {
+			wg.Wait()
+			return cmn.NewErrMembershipChange(lsotag, t.si.StringEx(), c.smap.StringEx())
+		}
+		msg := *c.lsmsg
+		msg.ContinuationToken, msg.PageSize = t.tok, batch
+		cargs := allocCargs()
+		{
+			cargs.si = si
+			cargs.req = cmn.HreqArgs{
+				Method: http.MethodGet,
+				Path:   apc.URLPathBuckets.Join(c.bck.Name),
+				Header: c.r.Header,
+				Query:  c.bck.NewQuery(),
+				Body:   cos.MustMarshal(p.newAmsgActVal(apc.ActList, &msg)),
+			}
+			cargs.cresv = cresmGeneric[cmn.LsoRes]{}
+			cargs.timeout = apc.LongTimeout
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := p.call(cargs, c.smap)
+			freeCargs(cargs)
+			if res.err != nil {
+				if res.details == "" || res.details == dfltDetail {
+					res.details = xact.Cname(apc.ActList, c.lsmsg.UUID)
+				}
+				errs.Add(res.toErr())
+			} else {
+				t.add(res.v.(*cmn.LsoRes))
+			}
+			freeCR(res)
+		}()
+	}
+	wg.Wait()
+	if errs.Cnt() > 0 {
+		return &errs
+	}
+	return nil
 }
 
 ///////////
-// lstc* - list remote (non-present, not-cached) objects and feed resulting pages to x-tco
+// list-objects machinery specifically for x-tco (aka, TCO) ---------------------------------------------------------------
 ///////////
 
 type (

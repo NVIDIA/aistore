@@ -86,6 +86,7 @@ const (
 	DfltInvNamesPerChunk = 2 * MaxPageSizeAIS  // 20K
 	MaxInvNamesPerChunk  = 64 * MaxPageSizeAIS // 640K
 	MinInvNamesPerChunk  = 2
+	MinNBIPageSize       = max(10, MinInvNamesPerChunk) // per-target list response
 )
 
 // validate; set defaults

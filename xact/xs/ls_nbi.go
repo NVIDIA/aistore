@@ -29,17 +29,12 @@ import (
 
 // NBI pagination note:
 //
-// In the context of inventory listing, lsmsg.PageSize is best-effort and approximate:
-// - each target delivers an approximate share of the requested page size,
-//   subject to local chunking, minimum bounds, and slight overfetch;
-// - proxy then merges, sorts, and truncates the combined result.
-// - the actual number of returned entries may differ from the requested PageSize
-//   (if specified).
-// PageSize=0 is strongly recommended: lets the system optimize per-target
-// chunk reads and minimize the total number of distributed-merge roundtrips.
+// lsmsg.PageSize is per target (owner proxy caches, merges, and paginates - see ais/plstnbi):
+// - PageSize=0: chunk-driven (current chunk size) - minimizes local reads and proxy roundtrips
+// - otherwise, at least minPageSize entries
 
 const (
-	minPageSize = max(10, apc.MinInvNamesPerChunk) // 10
+	minPageSize = apc.MinNBIPageSize
 )
 
 // TODO:
@@ -75,7 +70,6 @@ type nbiCtx struct {
 	}
 	nidx     int // next index within `entries` (limited scope)
 	chunkNum int // current chunk number (1-based)
-	nat      int // number of active targets (excepting mainternance mode)
 }
 
 func (nbi *nbiCtx) init(invName string) error {
@@ -112,14 +106,6 @@ func (nbi *nbiCtx) init(invName string) error {
 	if err := nbi.readChunk(1, ""); err != nil {
 		nbi.cleanup()
 		return err
-	}
-
-	smap := core.T.Sowner().Get()
-	nbi.nat = smap.CountActiveTs()
-
-	if nbi.nat == 0 {
-		nbi.cleanup()
-		return cmn.NewErrNoNodes(apc.Target, smap.CountTargets())
 	}
 
 	hroom := max(nbi.hdr.entryCount>>4, 128)
@@ -388,15 +374,10 @@ func nrCollapse(name string, msg *apc.LsoMsg, lst *cmn.LsoRes) string {
 }
 
 func (nbi *nbiCtx) pageSize(msg *apc.LsoMsg) int {
-	// chunk-driven (optimize local reads/merge roundtrips)
-	n := max(len(nbi.entries), minPageSize)
 	if msg.PageSize == 0 {
-		return n
+		return max(len(nbi.entries), minPageSize) // chunk-driven
 	}
-
-	// honor requested size approximately, per target
-	share := cos.DivRound(int(msg.PageSize), nbi.nat)
-	return max(minPageSize, cos.DivRound(share*5, 4)) // overshoot by 25%
+	return max(int(msg.PageSize), minPageSize)
 }
 
 func (nbi *nbiCtx) nextPage(msg *apc.LsoMsg, lst *cmn.LsoRes) error {

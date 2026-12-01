@@ -60,6 +60,11 @@ func Mem(mems ...*sys.MemStat) Load {
 	return mem(true /*allowFreeToOS*/, mems...)
 }
 
+// grade memory without triggering GC; callers release owned memory first
+func MemNoGC(mems ...*sys.MemStat) Load {
+	return mem(false /*allowFreeToOS*/, mems...)
+}
+
 func mem(allowFreeToOS bool, mems ...*sys.MemStat) Load {
 	switch memsys.PageMM().Pressure(mems...) {
 	case memsys.OOM, memsys.PressureExtreme:

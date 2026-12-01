@@ -528,23 +528,11 @@ func _setupNBI(hdr http.Header, lsmsg *apc.LsoMsg) error {
 }
 
 func (c *lsoCtx) lsPageS3() (*cmn.LsoRes, error) {
-	p, bck, lsmsg := c.p, c.bck, c.lsmsg
+	p, bck := c.p, c.bck
 	beg := mono.NanoTime()
 	page, err := c.lsPage()
 	if err != nil {
 		return nil, err
-	}
-
-	// NBI (native bucket inventory) is the only flow that can overshoot the requested page size:
-	// per the `apc.LsNBI` note, each target delivers an approximate share of `PageSize` (local
-	// chunking, minimum bounds, slight overfetch) and `finLsoNBI` merges those shares as-is.
-	if n := int(lsmsg.PageSize); n > 0 && len(page.Entries) > n {
-		debug.AssertFunc(func() bool { return lsmsg.IsFlagSet(apc.LsNBI) }, len(page.Entries), n)
-		if lsmsg.IsFlagSet(apc.LsNBI) {
-			clear(page.Entries[n:])
-			page.Entries = page.Entries[:n]
-			page.ContinuationToken = page.Entries[n-1].Name
-		}
 	}
 
 	vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}

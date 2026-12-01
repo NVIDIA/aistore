@@ -194,7 +194,7 @@ func TestNBICachedChunkRewind(t *testing.T) {
 	tassert.CheckFatal(t, fs.SetNBI(lom.FQN, &apc.NBIMeta{Started: started}, make([]byte, 256)))
 	newCtx := func() *nbiCtx {
 		t.Helper()
-		nbi := &nbiCtx{lom: lom, started: started, bck: bck, ufest: ufest, buf: make([]byte, cmn.MsgpLsoBufSize), cksum: cos.NewCksumHash(cos.ChecksumCRC32C), nat: 1}
+		nbi := &nbiCtx{lom: lom, started: started, bck: bck, ufest: ufest, buf: make([]byte, cmn.MsgpLsoBufSize), cksum: cos.NewCksumHash(cos.ChecksumCRC32C)}
 		tassert.CheckFatal(t, nbi.readChunk(1, ""))
 		return nbi
 	}

@@ -323,8 +323,12 @@ loop:
 	for {
 		select {
 		case msg := <-r.msgCh:
-			// Copy only the values that can change between calls
-			debug.Assert(r.msg.UUID == msg.UUID && r.msg.Prefix == msg.Prefix && r.msg.Flags == msg.Flags)
+			debug.Assert(r.msg.UUID == msg.UUID)
+			if err := r.msg.CheckImmutable(msg); err != nil {
+				r.respCh <- &LsoRsp{Status: http.StatusBadRequest, Err: err}
+				continue
+			}
+			// copy only the values that can change between calls
 			r.msg.ContinuationToken = msg.ContinuationToken
 			r.msg.PageSize = msg.PageSize
 

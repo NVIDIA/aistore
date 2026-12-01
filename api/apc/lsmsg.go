@@ -5,6 +5,7 @@
 package apc
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -94,9 +95,8 @@ const (
 
 	// instead of (remote) bucket: list native bucket inventory (NBI) snapshot
 	// NOTE on pagination:
-	// in the context of inventory listing, lsmsg.PageSize (if non-zero) is best-effort and approximate:
-	// each target delivers an approximate share of the requested page size,
-	// subject to local chunking, minimum bounds, and slight overfetch
+	// owner proxy caches per-target pages and returns exactly PageSize entries (except the last page);
+	// PageSize=0 => MaxPageSizeAIS
 	LsNBI
 
 	// list only the files in archives: no archives, no other objects, no virtual directories
@@ -200,6 +200,8 @@ func JoinProps(props ...string) string {
 // plus filters and presentation options that select which objects to return and which properties to include.
 // For multi-page listings, the server echoes an opaque `continuation_token` that the client passes back
 // on the next request; `uuid` ties all pages of the same listing together.
+// Prefix, Flags, and Props are immutable: all pages of a given listing must repeat
+// the first page's values (see CheckImmutable).
 
 const BadLsoRequest = "bad list-objects request"
 
@@ -247,6 +249,14 @@ type (
 ////////////
 // LsoMsg //
 ////////////
+
+// subsequent page vs the first one (see "immutable" above)
+func (lsmsg *LsoMsg) CheckImmutable(next *LsoMsg) error {
+	if lsmsg.Prefix == next.Prefix && lsmsg.Flags == next.Flags && lsmsg.Props == next.Props {
+		return nil
+	}
+	return fmt.Errorf("%s: listing %q: prefix, flags, and props cannot change between pages", BadLsoRequest, lsmsg.UUID)
+}
 
 func (lsmsg *LsoMsg) WantOnlyRemoteProps() bool {
 	if lsmsg.IsFlagSet(LsDiff) || lsmsg.IsFlagSet(LsNotCached) || lsmsg.IsFlagSet(LsCached) {

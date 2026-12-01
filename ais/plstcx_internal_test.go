@@ -16,7 +16,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/load"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
@@ -539,4 +542,379 @@ func TestLsoRflowAbort(t *testing.T) {
 		tassert.Errorf(t, begins.Load() == 3 && aborts.Load() == 3 && commits.Load() == 0 && pages.Load() == 0,
 			"begins=%d aborts=%d commits=%d pages=%d", begins.Load(), aborts.Load(), commits.Load(), pages.Load())
 	})
+}
+
+//
+// list native bucket inventory: owner proxy cache
+//
+
+func TestNbiLsoPage(t *testing.T) {
+	const (
+		ntgts  = 7
+		nnames = 5000
+		chunk  = 137 // per-target page (see nbiCtx.pageSize)
+	)
+	var (
+		all   = make([]string, 0, nnames+ntgts)
+		owned = make([][]string, ntgts)
+	)
+	for i := range nnames {
+		name := fmt.Sprintf("obj-%06d", i)
+		all = append(all, name)
+		k := (i * 7919) % ntgts
+		owned[k] = append(owned[k], name)
+		if i == nnames/2 {
+			// non-recursive: same virtual dir from all targets
+			dir := name + "/"
+			all = append(all, dir)
+			for j := range owned {
+				owned[j] = append(owned[j], dir)
+			}
+		}
+	}
+
+	for _, want := range []int{1, 10, 999, nbiAutoPage} {
+		var (
+			nbi   = &nbiLso{}
+			calls = make([]int, ntgts)
+			got   = make([]string, 0, len(all))
+		)
+		for i := range ntgts {
+			nbi.tgts = append(nbi.tgts, &nbiTgt{si: &meta.Snode{DaeID: strconv.Itoa(i)}})
+		}
+		fill := func(dry []*nbiTgt) {
+			for _, tgt := range dry {
+				k := mustAtoi(t, tgt.si.DaeID)
+				calls[k]++
+				names := owned[k]
+				i := 0
+				for i < len(names) && tgt.tok != "" && names[i] <= tgt.tok {
+					i++
+				}
+				lst := &cmn.LsoRes{}
+				for ; i < len(names) && len(lst.Entries) < chunk; i++ {
+					lst.Entries = append(lst.Entries, &cmn.LsoEnt{Name: names[i]})
+				}
+				if i < len(names) {
+					lst.ContinuationToken = names[i-1]
+				}
+				tgt.add(lst)
+			}
+		}
+		page := func() (out cmn.LsoEntries) { // (compare w/ lsoCtx.nbiPage)
+			for {
+				if dry := nbi.dry(); len(dry) > 0 {
+					fill(dry)
+					continue
+				}
+				cut, all := nbi.cut()
+				if out = nbi.merge(out, want, cut, all); len(out) >= want || all {
+					return out
+				}
+			}
+		}
+		for {
+			out := page()
+			tassert.Fatalf(t, len(out) <= want, "page size %d > %d", len(out), want)
+			for _, en := range out {
+				got = append(got, en.Name)
+			}
+			if nbi.eof() {
+				break
+			}
+			tassert.Fatalf(t, len(out) == want, "short page %d (want %d) before eof", len(out), want)
+		}
+		tassert.Fatalf(t, len(got) == len(all), "want=%d: listed %d, expected %d", want, len(got), len(all))
+		for i := range all {
+			tassert.Fatalf(t, got[i] == all[i], "want=%d: [%d] %q vs %q", want, i, got[i], all[i])
+		}
+		// each target is called once per its own page (no refetch, no discard)
+		for k := range ntgts {
+			npages := (len(owned[k]) + chunk - 1) / chunk
+			tassert.Fatalf(t, calls[k] == npages, "want=%d: target %d called %d times, expected %d",
+				want, k, calls[k], npages)
+		}
+	}
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	n, err := strconv.Atoi(s)
+	tassert.CheckFatal(t, err)
+	return n
+}
+
+func newTestNbiCache() *nbiCache {
+	return &nbiCache{
+		m:        make(map[string]*nbiLso),
+		tunables: nbiTunables{limit: cos.MiB, idle: time.Minute, check: time.Second, evict: nbiCacheEvictBatch},
+		headroom: cos.MiB, grade: load.Low,
+		nextCheck: int64(^uint64(0) >> 1), // deterministic load policy in these tests
+	}
+}
+
+func putTestNbi(nc *nbiCache, nbi *nbiLso) {
+	nbi.mu.Lock()
+	nc.put(nbi, nbi.memSize())
+	nbi.mu.Unlock()
+}
+
+func checkNbiAccounting(t *testing.T, nc *nbiCache) {
+	t.Helper()
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	var total, reserved int64
+	var idle int
+	for _, nbi := range nc.m {
+		total += nbi.charged
+		reserved += nbi.reserved
+		if nbi.users == 0 {
+			idle++
+			tassert.Fatalf(t, nbi.idle != nil, "idle listing missing from eviction queue")
+		} else {
+			tassert.Fatalf(t, nbi.idle == nil, "active listing entered eviction queue")
+		}
+	}
+	tassert.Fatalf(t, total == nc.bytes && nc.bytes >= 0, "accounted %d bytes, expected %d", nc.bytes, total)
+	tassert.Fatalf(t, reserved == nc.reserved && reserved >= 0, "accounted %d reservation bytes, expected %d", nc.reserved, reserved)
+	tassert.Fatalf(t, idle == nc.idle.Len(), "idle queue has %d entries, expected %d", nc.idle.Len(), idle)
+}
+
+func TestNbiCacheLifetime(t *testing.T) {
+	nc := newTestNbiCache()
+	active := nc.get("active")
+	queued := nc.get("active")
+	tassert.Fatalf(t, active == queued && active.users == 2, "queued request must pin the same listing")
+	active.mu.Lock()
+	nc.housekeep(mono.NanoTime() + int64(2*nc.tunables.idle)) // must not wait on active.mu
+	tassert.Fatalf(t, nc.m["active"] == active, "HK evicted an active listing")
+	active.evict = true
+	nc.put(active, active.memSize())
+	active.mu.Unlock()
+	tassert.Fatalf(t, nc.m["active"] == queued && queued.users == 1, "evicted listing lost its queued user")
+	next := nc.get("active")
+	tassert.Fatalf(t, next == queued, "created a second mutable listing for the same UUID")
+	putTestNbi(nc, next)
+	putTestNbi(nc, queued)
+	tassert.Fatalf(t, len(nc.m) == 0 && nc.bytes == 0, "evicted listing was retained")
+	replacement := nc.get("active")
+	tassert.Fatalf(t, replacement != active, "evicted listing was reused")
+	putTestNbi(nc, replacement)
+	checkNbiAccounting(t, nc)
+	nc.housekeep(mono.NanoTime())
+	tassert.Fatalf(t, nc.m["active"] == replacement, "freshly released listing expired")
+	nc.housekeep(mono.NanoTime() + int64(2*nc.tunables.idle))
+	tassert.Fatalf(t, len(nc.m) == 0 && nc.bytes == 0, "idle listing did not expire")
+}
+
+// caller holds nbi.mu; use deterministic memory samples for admission tests
+func reserveTestNbi(nc *nbiCache, nbi *nbiLso, dry []*nbiTgt) (int, int64, int64) {
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	nc.account(nbi, nbi.memSize())
+	return nc.plan(nbi, dry, mono.NanoTime(), false /*optional*/)
+}
+
+func TestNbiReservationsConcurrent(t *testing.T) {
+	nc := newTestNbiCache()
+	var wg sync.WaitGroup
+	for _, id := range []string{"one", "two"} {
+		wg.Go(func() {
+			for range 100 {
+				nbi := nc.get(id)
+				nbi.mu.Lock()
+				if len(nbi.tgts) == 0 {
+					nbi.tgts = []*nbiTgt{{esize: 1024}}
+				}
+				_, _, reserved := reserveTestNbi(nc, nbi, nbi.tgts)
+				nc.release(nbi, reserved)
+				nc.put(nbi, nbi.memSize())
+				nbi.mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	tassert.Fatalf(t, nc.reserved == 0, "concurrent refill leaked reservations")
+	checkNbiAccounting(t, nc)
+}
+
+// target replies use an in-memory transport; no running cluster
+func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
+	t.Helper()
+	p, _, smap := lsoTestNodes()
+	lsoTestSigner(t, p)
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
+	for _, id := range []string{"target-a", "target-b"} {
+		si := &meta.Snode{}
+		si.Init(id, apc.Target, nil)
+		si.ControlNet.Init("http", id, "9080")
+		smap.Tmap[id] = si
+	}
+	smap.InitDigests()
+	p.owner.smap = &smapOwner{}
+	p.owner.smap.smap.Store(smap)
+	bo := newBMDOwnerPrx(cmn.GCO.Get())
+	bo.put(newBucketMD())
+	p.owner.bmd = bo
+	fixture := newTestNbiCache()
+	p.nbic.m, p.nbic.tunables = fixture.m, fixture.tunables
+	p.nbic.headroom, p.nbic.grade, p.nbic.nextCheck = fixture.headroom, fixture.grade, fixture.nextCheck
+	c := &lsoCtx{
+		p: p, smap: smap,
+		r:     httptest.NewRequest(http.MethodGet, "/v1/buckets/bucket", http.NoBody),
+		bck:   meta.NewBck("bucket", apc.AWS, cmn.NsGlobal, &cmn.Bprops{BID: 1}),
+		lsmsg: &apc.LsoMsg{UUID: "Xk3nZq4i1", Flags: apc.LsNBI, Props: "name", PageSize: 2},
+	}
+	c.r.Header.Set(apc.HdrInvName, "inventory-one")
+	calls := &atomic.Int32{}
+	owned := map[string][]string{"target-a": {"a", "c", "e"}, "target-b": {"b", "d", "f"}}
+	client := &http.Client{Timeout: time.Minute, Transport: lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls.Inc()
+		var amsg struct {
+			Value apc.LsoMsg `json:"value"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&amsg); err != nil {
+			return nil, err
+		}
+		lst := &cmn.LsoRes{UUID: amsg.Value.UUID, Flags: 1}
+		for _, name := range owned[r.URL.Hostname()] {
+			if name > max(amsg.Value.ContinuationToken, amsg.Value.StartAfter) {
+				lst.Entries = append(lst.Entries, &cmn.LsoEnt{Name: name})
+			}
+		}
+		var body bytes.Buffer
+		w := msgp.NewWriter(&body)
+		if err := lst.EncodeMsg(w); err != nil {
+			return nil, err
+		}
+		err := w.Flush()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(&body)}, err
+	})}
+	prev := g.client
+	t.Cleanup(func() { g.client = prev })
+	g.client.control, g.client.controlLong, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client, client
+	return c, calls
+}
+
+func TestNbiRetryPageSize(t *testing.T) {
+	for _, token := range []string{"", "b", "d"} {
+		for _, size := range []int64{1, 4} {
+			t.Run(fmt.Sprintf("after-%s/size-%d", token, size), func(t *testing.T) {
+				c, calls := newTestNbiContext(t)
+				c.lsmsg.ContinuationToken = token
+				first, err := c.lsNBI()
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, len(first.Entries) == 2, "unexpected first page")
+				n := calls.Load()
+				// unchanged size replays without a target call, even after caller cleanup
+				clear(first.Entries)
+				replay, err := c.lsNBI()
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, calls.Load() == n && len(replay.Entries) == 2, "identical retry did not replay")
+				c.lsmsg.PageSize = size
+				var got []string
+				for {
+					page, err := c.lsNBI()
+					tassert.CheckFatal(t, err)
+					tassert.Fatalf(t, len(page.Entries) <= int(size) && page.Flags == 1, "resized page exceeds limit or lost flags")
+					for _, en := range page.Entries {
+						got = append(got, en.Name)
+					}
+					c.lsmsg.ContinuationToken = page.ContinuationToken
+					if page.ContinuationToken == "" {
+						break
+					}
+				}
+				want := "abcdef"
+				switch token {
+				case "b":
+					want = "cdef"
+				case "d":
+					want = "ef"
+				}
+				tassert.Fatalf(t, strings.Join(got, "") == want && calls.Load() > n, "resized retry skipped or duplicated names: %v", got)
+				checkNbiAccounting(t, &c.p.nbic)
+			})
+		}
+	}
+}
+
+func TestNbiEOFReplay(t *testing.T) {
+	for _, token := range []string{"", "z"} {
+		t.Run("after-"+token, func(t *testing.T) {
+			c, calls := newTestNbiContext(t)
+			c.lsmsg.ContinuationToken, c.lsmsg.PageSize = token, 0
+			first, err := c.lsNBI()
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, first.ContinuationToken == "" && first.Flags == 1, "expected EOF")
+			nbi := c.p.nbic.m[c.lsmsg.UUID]
+			tassert.Fatalf(t, nbi != nil && nbi.prev.valid, "EOF reply was not retained")
+			n := calls.Load()
+			// an equal effective size must replay before membership checks
+			c.lsmsg.PageSize = nbiAutoPage
+			next := newSmap()
+			next.Version, next.Primary = c.smap.Version+1, c.smap.Primary
+			c.smap = next
+			replay, err := c.lsNBI()
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, calls.Load() == n && reflect.DeepEqual(first, replay), "EOF retry changed the retained reply")
+		})
+	}
+}
+
+func TestNbiInventoryImmutable(t *testing.T) {
+	c, calls := newTestNbiContext(t)
+	first, err := c.lsNBI()
+	tassert.CheckFatal(t, err)
+	n := calls.Load()
+	for _, name := range []string{"inventory-two", ""} {
+		c.r.Header.Set(apc.HdrInvName, name)
+		_, err := c.lsNBI()
+		tassert.Fatalf(t, err != nil && calls.Load() == n, "inventory selection change was accepted")
+	}
+	c.r.Header.Set(apc.HdrInvName, "inventory-one")
+	replay, err := c.lsNBI()
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, calls.Load() == n && reflect.DeepEqual(first, replay), "rejected request damaged replay state")
+}
+
+func TestNbiSnapshotStorage(t *testing.T) {
+	c, _ := newTestNbiContext(t)
+	c.lsmsg.Header = http.Header{"Unused": []string{"drop"}}
+	c.lsmsg.TimeFormat, c.lsmsg.StartAfter, c.lsmsg.ContinuationToken = "unused", "0", "0"
+	_, err := c.lsNBI()
+	tassert.CheckFatal(t, err)
+	nbi := c.p.nbic.m[c.lsmsg.UUID]
+	tassert.Fatalf(t, nbi.orig.Header == nil && nbi.orig.TimeFormat == "" && nbi.orig.StartAfter == "" &&
+		nbi.orig.ContinuationToken == "" && nbi.orig.PageSize == 0 && nbi.bck.Props == nil, "retained unused first-page values")
+	before := nbi.memSize()
+	nbi.orig.Prefix = strings.Repeat("p", 1024)
+	tassert.Fatalf(t, nbi.memSize()-before == 1024, "immutable string storage is not charged")
+	nbi.reset(c.smap, "b")
+	tassert.Fatalf(t, !nbi.prev.valid && len(nbi.prev.entries) == 0 && nbi.prev.bytes == 0, "reset retained replay state")
+}
+
+func TestNbiRefillErrors(t *testing.T) {
+	c, _ := newTestNbiContext(t)
+	client := &http.Client{Timeout: time.Minute, Transport: lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader("failed: " + r.URL.Hostname()))}, nil
+	})}
+	g.client.control, g.client.controlLong, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client, client
+	_, err := c.lsNBI()
+	errs, ok := err.(*cos.Errs)
+	tassert.Fatalf(t, ok && errs.Cnt() == 2, "expected both target errors, got %v", err)
+	tassert.Fatalf(t, c.p.nbic.reserved == 0, "failed refill retained reservations")
+	// listing stays (reset, idle) - for the client to retry
+	nbi := c.p.nbic.m[c.lsmsg.UUID]
+	tassert.Fatalf(t, nbi != nil && nbi.users == 0 && nbiEmptyCache(nbi), "failed refill: expected reset idle listing")
+	checkNbiAccounting(t, &c.p.nbic)
+}
+
+func nbiEmptyCache(nbi *nbiLso) bool {
+	for _, t := range nbi.tgts {
+		if len(t.pages) > 0 || t.done {
+			return false
+		}
+	}
+	return true
 }
