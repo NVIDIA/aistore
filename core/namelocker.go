@@ -11,6 +11,7 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/mono"
 
 	onexxh "github.com/OneOfOne/xxhash"
 )
@@ -103,6 +104,24 @@ func (nlc *nlc) TryLock(uname string, exclusive bool) (locked bool) {
 	return
 }
 
+// Lock() with a bounded wait (false on timeout)
+func (nlc *nlc) TryLockTimeout(uname string, exclusive bool, timeout time.Duration) bool {
+	if nlc.TryLock(uname, exclusive) {
+		return true
+	}
+	deadline := mono.NanoTime() + int64(timeout)
+	for sleep := initPollInterval; ; sleep = min(sleep+sleep>>1, maxPollInterval) {
+		left := time.Duration(deadline - mono.NanoTime())
+		if left <= 0 {
+			return false
+		}
+		time.Sleep(min(sleep, left))
+		if nlc.TryLock(uname, exclusive) {
+			return true
+		}
+	}
+}
+
 func (nlc *nlc) try(uname string, exclusive bool) bool {
 	li, found := nlc.m[uname]
 	// wlock
@@ -127,7 +146,7 @@ func (nlc *nlc) try(uname string, exclusive bool) bool {
 
 // NOTE: Lock() stays in the loop for as long as needed to acquire the lock.
 // The implementation is intentionally simple as we currently don't need
-// cancellation (e.g., via context.Context), timeout, etc. semantics
+// cancellation (e.g., via context.Context) semantics
 func (nlc *nlc) Lock(uname string, exclusive bool) {
 	if nlc.TryLock(uname, exclusive) {
 		return
@@ -213,7 +232,7 @@ func (nlp *nlp) TryLock(timeout time.Duration) (ok bool) {
 	if timeout == 0 {
 		timeout = nlpTryDefault
 	}
-	ok = nlp.withRetry(timeout, true)
+	ok = nlp.nlc.TryLockTimeout(nlp.uname, true, timeout)
 	nlp.exclusive = ok
 	return
 }
@@ -223,27 +242,13 @@ func (nlp *nlp) TryRLock(timeout time.Duration) (ok bool) {
 	if timeout == 0 {
 		timeout = nlpTryDefault
 	}
-	ok = nlp.withRetry(timeout, false)
+	ok = nlp.nlc.TryLockTimeout(nlp.uname, false, timeout)
 	debug.Assert(!nlp.exclusive)
 	return
 }
 
 func (nlp *nlp) Unlock() {
 	nlp.nlc.Unlock(nlp.uname, nlp.exclusive)
-}
-
-func (nlp *nlp) withRetry(d time.Duration, exclusive bool) bool {
-	if nlp.nlc.TryLock(nlp.uname, exclusive) {
-		return true
-	}
-	i := d / 10
-	for j := i; j < d; j += i {
-		time.Sleep(i)
-		if nlp.nlc.TryLock(nlp.uname, exclusive) {
-			return true
-		}
-	}
-	return false
 }
 
 func (*noCopy) Lock()   {}

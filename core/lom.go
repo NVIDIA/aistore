@@ -870,6 +870,11 @@ func (lom *LOM) TryLock(exclusive bool) bool {
 	return nlc.TryLock(lom.Uname(), exclusive)
 }
 
+func (lom *LOM) TryLockTimeout(exclusive bool, timeout time.Duration) bool {
+	nlc := lom.getLocker()
+	return nlc.TryLockTimeout(lom.Uname(), exclusive, timeout)
+}
+
 func (lom *LOM) Lock(exclusive bool) {
 	nlc := lom.getLocker()
 	nlc.Lock(lom.Uname(), exclusive)
