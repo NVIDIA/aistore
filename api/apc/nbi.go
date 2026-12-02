@@ -63,6 +63,11 @@ type (
 func (m *LsoMsg) ValidateNBI() error {
 	const epref = "invalid list via native bucket inventory"
 
+	// two sources of names: in-cluster objects vs inventory snapshot
+	if m.IsFlagSet(LsCached) {
+		return errors.New(epref + ": 'cached' lists in-cluster objects, inventory lists a snapshot - choose one")
+	}
+
 	// flags that do not make sense for inventory listing
 	const badFlags = LsNotCached | LsMissing | LsDeleted | LsArchDir | LsInArchOnly |
 		lsWantOnlyRemoteProps | LsDiff

@@ -289,6 +289,8 @@ ais ls s3://abc --inventory --start-after images/0999.jpg
 
 This is still a normal list-objects request. The difference is that AIS sets the `LsNBI` flag internally and serves the request from pre-stored inventory chunks rather than walking the remote backend.
 
+`--inventory` and `--cached` are mutually exclusive: `--cached` lists in-cluster objects, while `--inventory` lists a stored snapshot of the remote bucket. A request with both is rejected. See [Restrictions during inventory-backed listing](#restrictions-during-inventory-backed-listing).
+
 In the Python SDK, the corresponding flag is [`ListObjectFlag.NBI`](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/list_object_flag.py).
 
 ### Pagination
@@ -472,6 +474,7 @@ That is why several options that make sense for a live list request do **not** m
 
 | Option / behavior              | Description                                                                                                           |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `--cached` (`LsCached`)        | Not supported. `--cached` lists in-cluster objects; NBI lists a stored snapshot. Use one or the other.                |
 | `--not-cached` (`LsNotCached`) | Not applicable. NBI serves a stored snapshot rather than computing "not present in cluster" against the live backend. |
 | `LsMissing`                    | Not supported. Inventory listing is not a missing-copy inspection mode.                                               |
 | `LsDeleted`                    | Not supported. Inventory snapshots do not currently track objects marked for deletion.                                |
