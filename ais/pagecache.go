@@ -28,23 +28,29 @@ import (
 
 // proxy page cache: [x-list UUID, target] => queued pages
 // currently used by native bucket inventory listing (see lsoCtx.lsNBI)
-// one pgcTargets per UUID; one pgcT per target, with a separate fetched position
+// one pgcXact per UUID; one pgcT per target, with a separate fetched position
 // the client's continuation token tracks delivered entries, not fetched entries
 //
 // lifecycle:
 // - get:        find or create by UUID; pin before waiting on cached.mu; remove from idle list
-// - first page: one stream per active target; targets seek past the client's token/start_after
+// - first page: one buffer per active target; targets seek past the client's token/start_after
 // - validate:   bucket, inventory selection, prefix, props, and flags must stay unchanged
 // - retry:      same previous input token and effective page size => replay, before checking membership
-// - continue:   consume queues; refill dry streams in reserved waves; merge up to the cut
+// - continue:   consume queues; refill exhausted target buffers in reserved batches; merge up to the cut
 // - reset:      resized retry, unexpected token, or changed targets => discard and seek from the input token
 // - refill err: discard queues, replay, and partial output; reset and return the error
-// - put:        account and unpin; the last user makes the listing idle or removes it if marked
+// - put:        account and unpin; the last request makes the listing idle or removes it if marked
 // - eof:        retain the last reply (including empty replies) under the same eviction policy
-// - evict:      remove the whole UUID group, including replay; pinned groups wait for their last user
-// - trim:       requests and HK evict idle groups in bounded batches, oldest released first
+// - evict:      remove the listing, including replay; wait for its last in-flight request
+// - trim:       requests and HK evict idle listings in bounded passes, oldest released first
 //               (after 3 × lso.idle_time, over budget, or under memory pressure)
 // - post evict: rebuild at the client's token
+//
+// internal terminology:
+// - pin:          retain the listing for an lso (list-objects) request
+// - cut:          minimum of each non-EOF target's highest (ie, lexicographically greatest) buffered object name
+// - probe:        request a minimum-size target page to estimate bytes per entry
+// - refill batch: parallel target requests admitted under one memory reservation
 //
 // TODO:
 // 1. terminal invalidation, including queued requests and late refill results:
@@ -68,22 +74,24 @@ const (
 	pgcMemDiv     = 16 // maximum share of total memory
 	pgcListingDiv = 2  // keep one listing from monopolizing the cache
 	pgcIdleMult   = 3
-	pgcEvictBatch = 64 // bound work under the cache lock and HK
+	pgcEvictPass  = 64 // bound work under the cache lock and HK
 	pgcPtrSize    = int64(unsafe.Sizeof(uintptr(0)))
 )
 
 type (
+	// cached pages from one target's xs.LsoXact
 	pgcT struct {
 		si    *meta.Snode
 		pages []*cmn.LsoRes // pages[0].Entries[off:] not yet returned
 		tok   string        // target's continuation token
 		bytes int64         // retained page storage, excluding the pages slice
-		esize int64         // largest observed batch average, including entry pointers
+		esize int64         // largest observed average entry size, including pointers
 		flags uint32
 		off   int
 		done  bool // no more entries
 	}
-	pgcTargets struct {
+	// proxy-side cache state for one x-list UUID; target-side state: xs.LsoXact
+	pgcXact struct {
 		smap    *smapX
 		tgts    []*pgcT
 		bck     cmn.Bck    // first page
@@ -105,10 +113,10 @@ type (
 		atime    int64 // mono; refreshed on release
 		charged  int64
 		reserved int64 // estimated in-flight refill bytes
-		users    int
-		evict    bool // remove when the last user releases it
+		lsoReqs  int   // in-flight list-objects requests, including lock waiters
 		cnt      *pgcCounters
 		mu       sync.Mutex
+		evict    bool // remove when the last lso request releases it
 	}
 	pgcTunables struct {
 		limit int64 // total memory / pgcMemDiv; per listing: limit / pgcListingDiv
@@ -118,8 +126,8 @@ type (
 		evict int
 	}
 	pgc struct {
-		m         map[string]*pgcTargets // by x-list UUID
-		idle      list.List              // oldest released listing first
+		m         map[string]*pgcXact // by x-list UUID
+		idle      list.List           // oldest released listing first
 		tunables  pgcTunables
 		bytes     int64     // last accounted retained and working bytes, including pinned listings
 		reserved  int64     // estimated in-flight refill bytes
@@ -160,7 +168,7 @@ type (
 /////////
 
 func (pt *pgcTunables) init(config *cmn.Config) {
-	*pt = pgcTunables{evict: pgcEvictBatch}
+	*pt = pgcTunables{evict: pgcEvictPass}
 	pt.idle = pgcIdleMult * config.Lso.IdleTime.D()
 	pt.check = config.Periodic.StatsTime.D()
 	pt.log = config.Log.StatsTime.D()
@@ -168,10 +176,10 @@ func (pt *pgcTunables) init(config *cmn.Config) {
 }
 
 func (pgc *pgc) init() {
-	pgc.m = make(map[string]*pgcTargets, 8)
+	pgc.m = make(map[string]*pgcXact, 8)
 	pgc.tunables.init(cmn.GCO.Get())
 	pgc.refresh(mono.NanoTime())
-	hk.Reg("nbi-cache"+hk.NameSuffix, pgc.housekeep, pgc.interval())
+	hk.Reg("page-cache"+hk.NameSuffix, pgc.housekeep, pgc.interval())
 }
 
 // idle expiration is the only time-driven work: requests trim and account on their own
@@ -179,32 +187,32 @@ func (pgc *pgc) interval() time.Duration {
 	return pgc.tunables.idle / 2
 }
 
-func (pgc *pgc) get(uuid string) (cached *pgcTargets) {
+func (pgc *pgc) get(uuid string) (cached *pgcXact) {
 	pgc.mu.Lock()
 	cached = pgc.m[uuid]
 	if cached == nil {
 		pgc.integrate(mono.NanoTime())
-		cached = &pgcTargets{uuid: uuid, cnt: &pgc.cnt}
+		cached = &pgcXact{uuid: uuid, cnt: &pgc.cnt}
 		pgc.account(cached, cached.memSize())
 		pgc.m[uuid] = cached
 	} else if cached.idle != nil {
 		pgc.idle.Remove(cached.idle)
 		cached.idle = nil
 	}
-	cached.users++ // includes requests waiting on cached.mu
+	cached.lsoReqs++ // pin before waiting on cached.mu
 	pgc.mu.Unlock()
 	return cached
 }
 
-// release while holding cached.mu; keep evicted state reachable until its last user exits
-func (pgc *pgc) put(cached *pgcTargets, size int64) {
+// release while holding cached.mu; keep evicted state reachable until its last lso request exits
+func (pgc *pgc) put(cached *pgcXact, size int64) {
 	pgc.mu.Lock()
-	debug.Assert(pgc.m[cached.uuid] == cached && cached.users > 0)
+	debug.Assert(pgc.m[cached.uuid] == cached && cached.lsoReqs > 0)
 	now := pgc.charge(cached, size)
 	cached.evict = cached.evict || size > pgc.tunables.limit/pgcListingDiv || pgc.grade == load.Critical
-	cached.users--
+	cached.lsoReqs--
 	cached.atime = now
-	if cached.users == 0 {
+	if cached.lsoReqs == 0 {
 		if cached.evict {
 			pgc.remove(cached)
 		} else {
@@ -214,7 +222,7 @@ func (pgc *pgc) put(cached *pgcTargets, size int64) {
 	grade := pgc.grade
 	pgc.trim(now, grade)
 	// refuse new retention if a bounded eviction pass could not make room
-	if pgc.over(grade) && cached.users == 0 && pgc.m[cached.uuid] == cached {
+	if pgc.over(grade) && cached.lsoReqs == 0 && pgc.m[cached.uuid] == cached {
 		pgc.remove(cached)
 	}
 	pgc.mu.Unlock()
@@ -252,7 +260,7 @@ func pgcHeadroom(mem *sys.MemStat, lowWM uint64) int64 {
 }
 
 // under pgc.mu; called with cached.mu held
-func (pgc *pgc) account(cached *pgcTargets, size int64) {
+func (pgc *pgc) account(cached *pgcXact, size int64) {
 	pgc.bytes += size - cached.charged
 	pgc.cost.peak = max(pgc.cost.peak, pgc.bytes)
 	cached.charged = size
@@ -268,7 +276,7 @@ func (pgc *pgc) integrate(now int64) {
 }
 
 // under pgc.mu; called with cached.mu held
-func (pgc *pgc) charge(cached *pgcTargets, size int64) (now int64) {
+func (pgc *pgc) charge(cached *pgcXact, size int64) (now int64) {
 	now = mono.NanoTime()
 	pgc.refresh(now)
 	pgc.integrate(now)
@@ -276,8 +284,8 @@ func (pgc *pgc) charge(cached *pgcTargets, size int64) (now int64) {
 	return now
 }
 
-func (pgc *pgc) remove(cached *pgcTargets) {
-	debug.Assert(cached.users == 0 && cached.reserved == 0 && pgc.m[cached.uuid] == cached)
+func (pgc *pgc) remove(cached *pgcXact) {
+	debug.Assert(cached.lsoReqs == 0 && cached.reserved == 0 && pgc.m[cached.uuid] == cached)
 	if cached.idle != nil {
 		pgc.idle.Remove(cached.idle)
 		cached.idle = nil
@@ -301,14 +309,14 @@ func (pgc *pgc) budget(grade load.Load) int64 {
 func (pgc *pgc) over(grade load.Load) bool { return pgc.bytes+pgc.reserved > pgc.budget(grade) }
 
 // least recently released (nil if none)
-func (pgc *pgc) oldest() *pgcTargets {
+func (pgc *pgc) oldest() *pgcXact {
 	if front := pgc.idle.Front(); front != nil {
-		return front.Value.(*pgcTargets)
+		return front.Value.(*pgcXact)
 	}
 	return nil
 }
 
-// under pgc.mu; pinned entries never enter the idle list; return true when the batch ran out
+// under pgc.mu; pinned listings never enter the idle list; return true when the pass ran out
 func (pgc *pgc) trim(now int64, grade load.Load) (more bool) {
 	return pgc.trimTo(now, pgc.budget(grade)-pgc.reserved)
 }
@@ -357,12 +365,12 @@ func (pgc *pgc) housekeep(now int64) time.Duration {
 	return pgc.interval()
 }
 
-////////////////
-// pgcTargets //
-////////////////
+/////////////
+// pgcXact //
+/////////////
 
 // start the listing from `token`; one pgcT per active target
-func (cached *pgcTargets) init(smap *smapX, token string) {
+func (cached *pgcXact) init(smap *smapX, token string) {
 	cached.smap, cached.cursor, cached.last = smap, token, token
 	cached.tgts = make([]*pgcT, 0, len(smap.Tmap))
 	for _, tsi := range smap.Tmap {
@@ -374,7 +382,7 @@ func (cached *pgcTargets) init(smap *smapX, token string) {
 }
 
 // discard cached pages and restart from the client's last delivered token
-func (cached *pgcTargets) reset(smap *smapX, token string) {
+func (cached *pgcXact) reset(smap *smapX, token string) {
 	cached.cnt.discarded.Add(cached.pending())
 	cached.prev.token, cached.prev.entries, cached.prev.bytes = "", nil, 0
 	cached.prev.size, cached.prev.valid = 0, false
@@ -382,7 +390,7 @@ func (cached *pgcTargets) reset(smap *smapX, token string) {
 }
 
 // conservative retained-size estimate; shared strings and replayed entries may be counted twice
-func (cached *pgcTargets) memSize() int64 {
+func (cached *pgcXact) memSize() int64 {
 	size := int64(unsafe.Sizeof(*cached)+unsafe.Sizeof(list.Element{})) + int64(len(cached.uuid)+len(cached.cursor)+len(cached.last)+len(cached.prev.token))
 	size += int64(len(cached.orig.UUID) + len(cached.orig.Prefix) + len(cached.orig.Props) + len(cached.invName))
 	size += int64(len(cached.bck.Name) + len(cached.bck.Provider) + len(cached.bck.Ns.UUID) + len(cached.bck.Ns.Name))
@@ -393,12 +401,12 @@ func (cached *pgcTargets) memSize() int64 {
 	return size
 }
 
-func (cached *pgcTargets) expired(now int64, idle time.Duration) bool {
+func (cached *pgcXact) expired(now int64, idle time.Duration) bool {
 	return time.Duration(now-cached.atime) > idle
 }
 
 // cached entries not yet returned
-func (cached *pgcTargets) pending() (n int64) {
+func (cached *pgcXact) pending() (n int64) {
 	for _, t := range cached.tgts {
 		for i, lst := range t.pages {
 			n += int64(len(lst.Entries))
@@ -419,12 +427,12 @@ func pgcPageHdr(uuid, token string) int64 {
 	return int64(unsafe.Sizeof(cmn.LsoRes{})) + int64(len(uuid)+len(token))
 }
 
-func pgcPageSize(lst *cmn.LsoRes) int64 {
+func pgcPageBytes(lst *cmn.LsoRes) int64 {
 	return pgcPageHdr(lst.UUID, lst.ContinuationToken) + int64(cap(lst.Entries))*pgcPtrSize
 }
 
 // with an empty heap: entries up to the cut have all been returned
-func (cached *pgcTargets) cut() (cut string, all bool) {
+func (cached *pgcXact) cut() (cut string, all bool) {
 	all = true
 	for _, t := range cached.tgts {
 		if t.done {
@@ -443,7 +451,7 @@ func (cached *pgcTargets) cut() (cut string, all bool) {
 }
 
 // preserve flags from every response, including empty EOF pages
-func (cached *pgcTargets) flags() (flags uint32) {
+func (cached *pgcXact) flags() (flags uint32) {
 	for _, t := range cached.tgts {
 		flags |= t.flags
 	}
@@ -451,7 +459,7 @@ func (cached *pgcTargets) flags() (flags uint32) {
 }
 
 // all targets are done, nothing cached
-func (cached *pgcTargets) eof() bool {
+func (cached *pgcXact) eof() bool {
 	for _, t := range cached.tgts {
 		if !t.done || len(t.pages) > 0 {
 			return false
@@ -460,29 +468,29 @@ func (cached *pgcTargets) eof() bool {
 	return true
 }
 
-// targets with nothing cached (and more to list)
-func (cached *pgcTargets) dry() (dry []*pgcT) {
+// exhausted target buffers; exclude targets that reached EOF
+func (cached *pgcXact) exhausted() (exhausted []*pgcT) {
 	for _, t := range cached.tgts {
 		if !t.done && t.last() == "" {
-			dry = append(dry, t)
+			exhausted = append(exhausted, t)
 		}
 	}
-	return dry
+	return exhausted
 }
 
-// reserve one refill wave while holding cached.mu; no network calls under pgc.mu
-func (pgc *pgc) reserve(cached *pgcTargets, dry []*pgcT, optional bool) (count int, batch, reserved int64) {
+// reserve one batch of target requests while holding cached.mu; no network calls under pgc.mu
+func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT, optional bool) (count int, pageSize, reserved int64) {
 	size := cached.memSize()
 	pgc.mu.Lock()
-	debug.Assert(pgc.m[cached.uuid] == cached && cached.users > 0)
+	debug.Assert(pgc.m[cached.uuid] == cached && cached.lsoReqs > 0)
 	now := pgc.charge(cached, size)
-	count, batch, reserved = pgc.plan(cached, dry, now, optional)
+	count, pageSize, reserved = pgc.plan(cached, tgts, now, optional)
 	pgc.mu.Unlock()
 	return
 }
 
-// under pgc.mu; all sizes are estimates, reconciled after the wave completes
-func (pgc *pgc) plan(cached *pgcTargets, dry []*pgcT, now int64, optional bool) (count int, batch, reserved int64) {
+// under pgc.mu; all sizes are estimates, reconciled after the request batch completes
+func (pgc *pgc) plan(cached *pgcXact, tgts []*pgcT, now int64, optional bool) (count int, pageSize, reserved int64) {
 	if optional && cached.evict {
 		return 0, 0, 0
 	}
@@ -492,7 +500,7 @@ func (pgc *pgc) plan(cached *pgcTargets, dry []*pgcT, now int64, optional bool) 
 		probe bool
 	)
 
-	for _, t := range dry {
+	for _, t := range tgts {
 		esize = max(esize, t.esize)
 		page = max(page, pgcPageHdr(cached.uuid, t.tok)+pgcPtrSize)
 		probe = probe || t.esize == 0
@@ -504,31 +512,31 @@ func (pgc *pgc) plan(cached *pgcTargets, dry []*pgcT, now int64, optional bool) 
 	)
 
 	// reclaim idle state before
-	pgc.trimTo(now, limit-pgc.reserved-min(room, minimum*int64(len(dry))))
+	pgc.trimTo(now, limit-pgc.reserved-min(room, minimum*int64(len(tgts))))
 	room = max(0, min(room, limit-pgc.bytes-pgc.reserved))
-	count = int(min(int64(len(dry)), room/minimum))
+	count = int(min(int64(len(tgts)), room/minimum))
 	if count == 0 {
 		if optional {
 			return 0, 0, 0
 		}
-		// mandatory progress: minimum batches from all dry targets in parallel
+		// mandatory progress: minimum-size pages from all selected targets in parallel
 		// (serializing per target costs a roundtrip each - to save a few KiB)
-		count, batch = len(dry), apc.MinNBIPageSize
+		count, pageSize = len(tgts), apc.MinNBIPageSize
 		cached.evict = true
 	} else {
-		batch = min(int64(apc.DfltInvNamesPerChunk), (room/int64(count)-page)/esize)
+		pageSize = min(int64(apc.DfltInvNamesPerChunk), (room/int64(count)-page)/esize)
 		if probe {
-			batch = apc.MinNBIPageSize
+			pageSize = apc.MinNBIPageSize
 		}
 	}
-	reserved = int64(count) * (page + batch*esize)
+	reserved = int64(count) * (page + pageSize*esize)
 	pgc.reserved += reserved
 	cached.reserved += reserved
 
-	return count, batch, reserved
+	return count, pageSize, reserved
 }
 
-func (pgc *pgc) release(cached *pgcTargets, reserved int64) {
+func (pgc *pgc) release(cached *pgcXact, reserved int64) {
 	size := cached.memSize()
 	pgc.mu.Lock()
 	pgc.integrate(mono.NanoTime())
@@ -543,7 +551,7 @@ func (pgc *pgc) release(cached *pgcTargets, reserved int64) {
 }
 
 // merge cached pages: append up to `want` entries <= cut
-func (cached *pgcTargets) merge(out cmn.LsoEntries, want int, cut string, all bool) cmn.LsoEntries {
+func (cached *pgcXact) merge(out cmn.LsoEntries, want int, cut string, all bool) cmn.LsoEntries {
 	h := make(pgcHeap, 0, len(cached.tgts))
 	for _, t := range cached.tgts {
 		if t.head() != nil {
@@ -601,7 +609,7 @@ func (t *pgcT) next() bool {
 	if t.off < len(t.pages[0].Entries) {
 		return true
 	}
-	t.bytes -= pgcPageSize(t.pages[0])
+	t.bytes -= pgcPageBytes(t.pages[0])
 	copy(t.pages, t.pages[1:])
 	t.pages[len(t.pages)-1] = nil
 	t.pages = t.pages[:len(t.pages)-1]
@@ -615,7 +623,7 @@ func (t *pgcT) add(lst *cmn.LsoRes) {
 	t.done = t.tok == ""
 	if len(lst.Entries) > 0 {
 		debug.AssertFunc(func() bool { return t.last() == "" || lst.Entries[0].Name > t.last() })
-		size := pgcPageSize(lst)
+		size := pgcPageBytes(lst)
 		for _, en := range lst.Entries {
 			size += pgcEntrySize(en)
 		}

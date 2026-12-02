@@ -715,7 +715,7 @@ func TestNbiRefillErrors(t *testing.T) {
 	tassert.Fatalf(t, c.p.pagecache.reserved == 0, "failed refill retained reservations")
 	// listing stays (reset, idle) - for the client to retry
 	cached := c.p.pagecache.m[c.lsmsg.UUID]
-	tassert.Fatalf(t, cached != nil && cached.users == 0 && pgcEmpty(cached), "failed refill: expected reset idle listing")
+	tassert.Fatalf(t, cached != nil && cached.lsoReqs == 0 && pgcEmpty(cached), "failed refill: expected reset idle listing")
 	checkPageCacheAccounting(t, &c.p.pagecache)
 }
 
@@ -847,15 +847,15 @@ func TestPageCacheMerge(t *testing.T) {
 
 	for _, want := range []int{1, 10, 999, pgcAutoPage} {
 		var (
-			cached = &pgcTargets{}
+			cached = &pgcXact{}
 			calls  = make([]int, ntgts)
 			got    = make([]string, 0, len(all))
 		)
 		for i := range ntgts {
 			cached.tgts = append(cached.tgts, &pgcT{si: &meta.Snode{DaeID: strconv.Itoa(i)}})
 		}
-		fill := func(dry []*pgcT) {
-			for _, tgt := range dry {
+		fill := func(exhausted []*pgcT) {
+			for _, tgt := range exhausted {
 				k := mustAtoi(t, tgt.si.DaeID)
 				calls[k]++
 				names := owned[k]
@@ -875,8 +875,8 @@ func TestPageCacheMerge(t *testing.T) {
 		}
 		page := func() (out cmn.LsoEntries) { // (compare w/ lsoCtx.nbiPage)
 			for {
-				if dry := cached.dry(); len(dry) > 0 {
-					fill(dry)
+				if exhausted := cached.exhausted(); len(exhausted) > 0 {
+					fill(exhausted)
 					continue
 				}
 				cut, all := cached.cut()
@@ -917,14 +917,14 @@ func mustAtoi(t *testing.T, s string) int {
 
 func newTestPageCache() *pgc {
 	return &pgc{
-		m:        make(map[string]*pgcTargets),
-		tunables: pgcTunables{limit: cos.MiB, idle: time.Minute, check: time.Second, evict: pgcEvictBatch},
+		m:        make(map[string]*pgcXact),
+		tunables: pgcTunables{limit: cos.MiB, idle: time.Minute, check: time.Second, evict: pgcEvictPass},
 		headroom: cos.MiB, grade: load.Low,
 		nextCheck: int64(^uint64(0) >> 1), // deterministic load policy in these tests
 	}
 }
 
-func putTestPageCache(pgc *pgc, cached *pgcTargets) {
+func putTestPageCache(pgc *pgc, cached *pgcXact) {
 	cached.mu.Lock()
 	pgc.put(cached, cached.memSize())
 	cached.mu.Unlock()
@@ -939,7 +939,7 @@ func checkPageCacheAccounting(t *testing.T, pgc *pgc) {
 	for _, cached := range pgc.m {
 		total += cached.charged
 		reserved += cached.reserved
-		if cached.users == 0 {
+		if cached.lsoReqs == 0 {
 			idle++
 			tassert.Fatalf(t, cached.idle != nil, "idle listing missing from eviction queue")
 		} else {
@@ -955,14 +955,14 @@ func TestPageCacheLifetime(t *testing.T) {
 	pgc := newTestPageCache()
 	active := pgc.get("active")
 	queued := pgc.get("active")
-	tassert.Fatalf(t, active == queued && active.users == 2, "queued request must pin the same listing")
+	tassert.Fatalf(t, active == queued && active.lsoReqs == 2, "queued request must pin the same listing")
 	active.mu.Lock()
 	pgc.housekeep(mono.NanoTime() + int64(2*pgc.tunables.idle)) // must not wait on active.mu
 	tassert.Fatalf(t, pgc.m["active"] == active, "HK evicted an active listing")
 	active.evict = true
 	pgc.put(active, active.memSize())
 	active.mu.Unlock()
-	tassert.Fatalf(t, pgc.m["active"] == queued && queued.users == 1, "evicted listing lost its queued user")
+	tassert.Fatalf(t, pgc.m["active"] == queued && queued.lsoReqs == 1, "evicted listing lost its queued request")
 	next := pgc.get("active")
 	tassert.Fatalf(t, next == queued, "created a second mutable listing for the same UUID")
 	putTestPageCache(pgc, next)
@@ -979,11 +979,11 @@ func TestPageCacheLifetime(t *testing.T) {
 }
 
 // caller holds cached.mu; use deterministic memory samples for admission tests
-func reserveTestPageCache(pgc *pgc, cached *pgcTargets, dry []*pgcT) (int, int64, int64) {
+func reserveTestPageCache(pgc *pgc, cached *pgcXact, tgts []*pgcT) (int, int64, int64) {
 	pgc.mu.Lock()
 	defer pgc.mu.Unlock()
 	pgc.account(cached, cached.memSize())
-	return pgc.plan(cached, dry, mono.NanoTime(), false /*optional*/)
+	return pgc.plan(cached, tgts, mono.NanoTime(), false /*optional*/)
 }
 
 func TestPageCacheReservationsConcurrent(t *testing.T) {
@@ -1009,7 +1009,7 @@ func TestPageCacheReservationsConcurrent(t *testing.T) {
 	checkPageCacheAccounting(t, pgc)
 }
 
-func pgcEmpty(cached *pgcTargets) bool {
+func pgcEmpty(cached *pgcXact) bool {
 	for _, t := range cached.tgts {
 		if len(t.pages) > 0 || t.done {
 			return false

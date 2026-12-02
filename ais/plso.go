@@ -72,7 +72,7 @@ type (
 		// work
 		lsofcRes // valid for this page only - never carry over
 		config   *cmn.Config
-		cached   *pgcTargets // list via native bucket inventory (owner proxy cache)
+		cached   *pgcXact // list via native bucket inventory (owner proxy cache)
 		newls    bool
 	}
 
@@ -736,7 +736,7 @@ func dedupLso(entries cmn.LsoEntries, maxSize int) cmn.LsoEntries {
 // NBI cache -----------------------------------------------------------------------------------------
 //
 // list native bucket inventory (NBI) via owner proxy cache:
-// - [x-list UUID, target] => queued batches sized by the proxy
+// - [x-list UUID, target] => queued target pages sized by the proxy
 // - merge cached pages up to the cut: min(last cached name) across targets that are not done
 // - call only the targets that have nothing cached below the cut
 // - lifecycle and TODOs: see pagecache.go
@@ -843,8 +843,8 @@ func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, error) {
 	cached.working = int64(cap(out)) * pgcPtrSize
 	defer func() { cached.working = 0 }()
 	for {
-		if dry := cached.dry(); len(dry) > 0 {
-			if err := c.nbiRefill(dry); err != nil {
+		if exhausted := cached.exhausted(); len(exhausted) > 0 {
+			if err := c.nbiRefill(exhausted); err != nil {
 				return out, err
 			}
 			continue // (a target may return nothing and be done)
@@ -857,55 +857,55 @@ func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, error) {
 	}
 }
 
-// probe unknown streams, then top up while room remains (avoids tiny initial merge cuts)
-func (c *lsoCtx) nbiRefill(dry []*pgcT) error {
-	var warm []*pgcT
-	for _, t := range dry {
+// refill exhausted targets; after a probe, optionally refill again to avoid tiny initial merge cuts
+func (c *lsoCtx) nbiRefill(exhausted []*pgcT) error {
+	var probeTgts []*pgcT
+	for _, t := range exhausted {
 		if t.esize == 0 {
-			warm = append(warm, t)
+			probeTgts = append(probeTgts, t)
 		}
 	}
-	if err := c.nbiWaves(dry, false /*optional*/); err != nil {
+	if err := c.nbiRefillBatches(exhausted, false /*optional*/); err != nil {
 		return err
 	}
-	pending := warm[:0]
-	for _, t := range warm {
+	pending := probeTgts[:0]
+	for _, t := range probeTgts {
 		if !t.done {
 			pending = append(pending, t)
 		}
 	}
-	return c.nbiWaves(pending, true /*optional*/)
+	return c.nbiRefillBatches(pending, true /*optional*/)
 }
 
-// reserve, fill, and release - one wave at a time
-func (c *lsoCtx) nbiWaves(dry []*pgcT, optional bool) error {
+// reserve, fill, and release one batch of target requests at a time
+func (c *lsoCtx) nbiRefillBatches(tgts []*pgcT, optional bool) error {
 	var (
 		pgc    = &c.p.pagecache
 		cached = c.cached
 	)
-	for len(dry) > 0 {
-		count, batch, reserved := pgc.reserve(cached, dry, optional)
+	for len(tgts) > 0 {
+		count, pageSize, reserved := pgc.reserve(cached, tgts, optional)
 		if count == 0 {
 			return nil
 		}
-		err := c.fillNBI(dry[:count], batch)
+		err := c.fillNBI(tgts[:count], pageSize)
 		pgc.release(cached, reserved)
 		if err != nil {
 			return err
 		}
-		dry = dry[count:]
+		tgts = tgts[count:]
 	}
 	return nil
 }
 
-// call one reserved wave of targets in parallel, with explicit per-target PageSize
-func (c *lsoCtx) fillNBI(dry []*pgcT, batch int64) error {
+// call the selected targets in parallel, with explicit per-target PageSize
+func (c *lsoCtx) fillNBI(tgts []*pgcT, pageSize int64) error {
 	var (
 		p    = c.p
-		wg   = cos.NewClusterWaitGroup(sys.NumCPU(), len(dry)) // (compare w/ bcastNodes)
+		wg   = cos.NewClusterWaitGroup(sys.NumCPU(), len(tgts)) // (compare w/ bcastNodes)
 		errs = cos.NewErrs()
 	)
-	for _, t := range dry {
+	for _, t := range tgts {
 		// current address (membership is the same - see lsNBI)
 		si := c.smap.GetTarget(t.si.ID())
 		if si == nil {
@@ -913,7 +913,7 @@ func (c *lsoCtx) fillNBI(dry []*pgcT, batch int64) error {
 			return cmn.NewErrMembershipChange(lsotag, t.si.StringEx(), c.smap.StringEx())
 		}
 		msg := *c.lsmsg
-		msg.ContinuationToken, msg.PageSize = t.tok, batch
+		msg.ContinuationToken, msg.PageSize = t.tok, pageSize
 		cargs := allocCargs()
 		{
 			cargs.si = si
