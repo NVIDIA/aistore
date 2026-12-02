@@ -23,6 +23,7 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/tools"
@@ -32,6 +33,117 @@ import (
 	"github.com/NVIDIA/aistore/tools/trand"
 	"github.com/NVIDIA/aistore/xact"
 )
+
+// Inventories are built on the first list after provisioning, never between pages.
+// Requests are cloned; callers advance pagination explicitly from the returned page.
+// NBI assertions use snapshot metadata; regular listing assertions may check live cache state.
+type lsoMode struct {
+	nbi         bool
+	invName     string
+	inventories cos.StrSet
+}
+
+// Run both modes when the dataset and target membership stay fixed during listing.
+func runLsoModes(t *testing.T, bck cmn.Bck, test func(*testing.T, *lsoMode)) {
+	t.Helper()
+	if !bck.IsRemote() {
+		test(t, &lsoMode{})
+		return
+	}
+	for _, tc := range []struct {
+		name string
+		nbi  bool
+	}{
+		{name: "regular"},
+		{name: "nbi", nbi: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := &lsoMode{nbi: tc.nbi}
+			if mode.nbi {
+				mode.invName = "lso-parity-" + cos.GenTie()
+				mode.inventories = make(cos.StrSet)
+			}
+			test(t, mode)
+		})
+	}
+}
+
+func runLsoProviderTests(t *testing.T, test func(*testing.T, *meta.Bck, *lsoMode)) {
+	t.Helper()
+	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+		runLsoModes(t, bck.Clone(), func(t *testing.T, mode *lsoMode) {
+			test(t, bck, mode)
+		})
+	})
+}
+
+func (mode *lsoMode) prepare(t *testing.T, bp api.BaseParams, bck cmn.Bck, msg *apc.LsoMsg, args api.ListArgs) (*apc.LsoMsg, api.ListArgs) {
+	t.Helper()
+	if msg == nil {
+		msg = &apc.LsoMsg{}
+	} else {
+		msg = msg.Clone()
+	}
+	if !mode.nbi {
+		return msg, args
+	}
+	name := mode.invName
+	key := string(bck.MakeUname(name))
+	if !mode.inventories.Contains(key) {
+		// Do not replace an unrelated inventory on a caller-supplied remote bucket.
+		infos, err := api.GetNBI(bp, bck, "")
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(infos) == 0, "bucket %s already has an inventory; NBI listing tests require no pre-existing inventory", bck.Cname(""))
+		create := &apc.CreateNBIMsg{Name: name, NamesPerChunk: 17}
+		create.Props = strings.Join(apc.GetPropsAll, ",")
+		t.Cleanup(func() {
+			delete(mode.inventories, key)
+			err := api.DestroyNBI(bp, bck, name)
+			if !cmn.IsErrHTTPNotFound(err) {
+				tassert.CheckError(t, err)
+			}
+		})
+		// TODO: share the inventory create-and-wait code with _nbiReplace.create.
+		xid, err := api.CreateNBI(bp, bck, create)
+		tassert.CheckFatal(t, err)
+		wargs := &xact.ArgsMsg{ID: xid, Kind: apc.ActCreateNBI, Timeout: nbiCreateTimeout}
+		status, err := api.WaitForXactionIC(bp, wargs)
+		if err != nil {
+			// Stop a timed-out build before cleanup removes its partial inventory.
+			tassert.CheckError(t, api.AbortXaction(bp, wargs))
+			tassert.CheckError(t, api.WaitForXaction(bp, wargs))
+		}
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, status.IsFinished() && !status.IsAborted() && status.ErrMsg == "", "inventory creation failed: %+v", status)
+		mode.inventories.Set(key)
+	}
+	msg.SetFlag(apc.LsNBI)
+	args.Header = args.Header.Clone()
+	if args.Header == nil {
+		args.Header = make(http.Header)
+	}
+	args.Header.Set(apc.HdrInvName, name)
+	return msg, args
+}
+
+func (mode *lsoMode) list(t *testing.T, bp api.BaseParams, bck cmn.Bck, msg *apc.LsoMsg, args api.ListArgs) (*cmn.LsoRes, error) {
+	t.Helper()
+	msg, args = mode.prepare(t, bp, bck, msg, args)
+	return api.ListObjects(bp, bck, msg, args)
+}
+
+func (mode *lsoMode) checkCount(t *testing.T, bp api.BaseParams, bck cmn.Bck, msg *apc.LsoMsg, args api.ListArgs, expected int) {
+	t.Helper()
+	lst, err := mode.list(t, bp, bck, msg, args)
+	tassert.CheckFatal(t, err)
+	tassert.Errorf(t, len(lst.Entries) == expected, "number of listed objects (%d) is different from expected (%d)", len(lst.Entries), expected)
+}
+
+func (mode *lsoMode) page(t *testing.T, bp api.BaseParams, bck cmn.Bck, msg *apc.LsoMsg) (*cmn.LsoRes, error) {
+	t.Helper()
+	msg, args := mode.prepare(t, bp, bck, msg, api.ListArgs{})
+	return api.ListObjectsPage(bp, bck, msg, args)
+}
 
 func TestLso(t *testing.T) {
 	type objEntry struct {
@@ -197,6 +309,21 @@ func TestLso(t *testing.T) {
 }
 
 func TestLsoRemoteBucketVersions(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: cliBck})
+	p, err := api.HeadBucket(tools.BaseAPIParams(), cliBck, false /* don't add */)
+	tassert.CheckFatal(t, err)
+	if !p.Versioning.Enabled {
+		t.Skipf("%s requires a remote bucket with enabled versioning", t.Name())
+	}
+	runLsoModes(t, cliBck, func(t *testing.T, mode *lsoMode) {
+		if mode.nbi && cliBck.Provider == apc.AWS {
+			setBucketFeatures(t, cliBck, p, p.Features|feat.S3ListObjectVersions)
+		}
+		testLsoRemoteBucketVersions(t, mode)
+	})
+}
+
+func testLsoRemoteBucketVersions(t *testing.T, mode *lsoMode) {
 	var (
 		m = ioContext{
 			t:        t,
@@ -208,23 +335,14 @@ func TestLsoRemoteBucketVersions(t *testing.T) {
 		baseParams = tools.BaseAPIParams()
 	)
 
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: m.bck})
-
 	m.init(true /*cleanup*/)
-
-	p, err := api.HeadBucket(baseParams, m.bck, false /* don't add */)
-	tassert.CheckFatal(t, err)
-
-	if !p.Versioning.Enabled {
-		t.Skipf("%s requires a remote bucket with enabled versioning", t.Name())
-	}
 
 	m.puts()
 
 	tlog.Logfln("Listing %q objects", m.bck.String())
 	msg := &apc.LsoMsg{Prefix: m.prefix}
 	msg.AddProps(apc.GetPropsVersion, apc.GetPropsSize)
-	bckObjs, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+	bckObjs, err := mode.list(t, baseParams, m.bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 
 	tlog.Logfln("Checking %q object versions [total: %d]", m.bck.String(), len(bckObjs.Entries))
@@ -236,7 +354,7 @@ func TestLsoRemoteBucketVersions(t *testing.T) {
 
 // Minimalistic list objects test to check that everything works correctly.
 func TestLsoSmoke(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			baseParams = tools.BaseAPIParams()
 			m          = ioContext{
@@ -257,7 +375,7 @@ func TestLsoSmoke(t *testing.T) {
 		// Run couple iterations to see that we get deterministic results.
 		tlog.Logfln("run %d list objects iterations", iters)
 		for iter := range iters {
-			lst, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+			lst, err := mode.list(t, baseParams, m.bck, msg, api.ListArgs{})
 			tassert.CheckFatal(t, err)
 			tassert.Errorf(
 				t, len(lst.Entries) == m.num,
@@ -269,7 +387,7 @@ func TestLsoSmoke(t *testing.T) {
 }
 
 func TestLsoGoBack(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			baseParams = tools.BaseAPIParams()
 			m          = ioContext{
@@ -299,8 +417,9 @@ func TestLsoGoBack(t *testing.T) {
 		tlog.Logln("listing couple pages to move iterator on targets")
 		for range m.num / int(msg.PageSize) {
 			tokens = append(tokens, msg.ContinuationToken)
-			objPage, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+			objPage, err := mode.page(t, baseParams, m.bck, msg)
 			tassert.CheckFatal(t, err)
+			msg.UUID, msg.ContinuationToken = objPage.UUID, objPage.ContinuationToken
 			expectedEntries = append(expectedEntries, objPage.Entries...)
 		}
 
@@ -308,7 +427,7 @@ func TestLsoGoBack(t *testing.T) {
 
 		for i := len(tokens) - 1; i >= 0; i-- {
 			msg.ContinuationToken = tokens[i]
-			objPage, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+			objPage, err := mode.page(t, baseParams, m.bck, msg)
 			tassert.CheckFatal(t, err)
 			entries = append(entries, objPage.Entries...)
 		}
@@ -339,7 +458,7 @@ func TestLsoGoBack(t *testing.T) {
 }
 
 func TestLsoRerequestPage(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			baseParams = tools.BaseAPIParams()
 			m          = ioContext{
@@ -373,8 +492,11 @@ func TestLsoRerequestPage(t *testing.T) {
 			prevToken := msg.ContinuationToken
 			for range rerequests {
 				msg.ContinuationToken = prevToken
-				lst, err = api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+				request := msg.Clone()
+				lst, err = mode.page(t, baseParams, m.bck, msg)
 				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, reflect.DeepEqual(msg, request), "listing fixture modified the caller's request")
+				msg.UUID, msg.ContinuationToken = lst.UUID, lst.ContinuationToken
 			}
 			totalCnt += len(lst.Entries)
 			if lst.ContinuationToken == "" {
@@ -576,7 +698,7 @@ func TestLsoMisplacedPagination(t *testing.T) {
 }
 
 func TestLsoStartAfter(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			baseParams = tools.BaseAPIParams()
 			m          = ioContext{
@@ -597,17 +719,17 @@ func TestLsoStartAfter(t *testing.T) {
 		if m.bck.IsRemote() {
 			defer m.del()
 		}
-		lst, err := api.ListObjects(baseParams, m.bck, &apc.LsoMsg{Prefix: m.prefix}, api.ListArgs{})
+		lst, err := mode.list(t, baseParams, m.bck, &apc.LsoMsg{Prefix: m.prefix}, api.ListArgs{})
 		tassert.CheckFatal(t, err)
 
 		middleObjName := lst.Entries[m.num/2-1].Name
 		tlog.Logfln("start listing bucket after: %q...", middleObjName)
 
 		msg := &apc.LsoMsg{Prefix: m.prefix, PageSize: 10, StartAfter: middleObjName}
-		lst, err = api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+		lst, err = mode.list(t, baseParams, m.bck, msg, api.ListArgs{})
 
 		switch {
-		case bck.IsAIS() || bck.IsRemoteS3() || bck.IsRemoteGCP():
+		case mode.nbi || bck.IsAIS() || bck.IsRemoteS3() || bck.IsRemoteGCP():
 			tassert.CheckFatal(t, err)
 			tassert.Errorf(
 				t, len(lst.Entries) == m.num/2,
@@ -630,17 +752,19 @@ func TestLsoStartAfterNoRecursion(t *testing.T) {
 	t.Run("ais", func(t *testing.T) {
 		bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
 		tools.CreateBucket(t, tools.RandomProxyURL(t), bck, nil, true /*cleanup*/)
-		testLsoStartAfterNoRecursion(t, bck)
+		testLsoStartAfterNoRecursion(t, bck, &lsoMode{})
 	})
 	for _, provider := range []string{apc.AWS, apc.GCP} {
 		t.Run(apc.ToScheme(provider), func(t *testing.T) {
 			tools.CheckSkip(t, &tools.SkipTestArgs{RequiredCloudProvider: provider, Bck: cliBck})
-			testLsoStartAfterNoRecursion(t, cliBck)
+			runLsoModes(t, cliBck, func(t *testing.T, mode *lsoMode) {
+				testLsoStartAfterNoRecursion(t, cliBck, mode)
+			})
 		})
 	}
 }
 
-func testLsoStartAfterNoRecursion(t *testing.T, bck cmn.Bck) {
+func testLsoStartAfterNoRecursion(t *testing.T, bck cmn.Bck, mode *lsoMode) {
 	var (
 		proxyURL   = tools.RandomProxyURL(t)
 		baseParams = tools.BaseAPIParams(proxyURL)
@@ -672,7 +796,7 @@ func testLsoStartAfterNoRecursion(t *testing.T, bck cmn.Bck) {
 	}
 
 	msg := &apc.LsoMsg{Prefix: base + "/", Flags: apc.LsNoRecursion, StartAfter: after}
-	lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	lst, err := mode.list(t, baseParams, bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 
 	got := make(map[string]bool, len(lst.Entries))
@@ -692,17 +816,19 @@ func TestLsoStartAfterPages(t *testing.T) {
 	t.Run("ais", func(t *testing.T) {
 		bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
 		tools.CreateBucket(t, tools.RandomProxyURL(t), bck, nil, true /*cleanup*/)
-		testLsoStartAfterPages(t, bck)
+		testLsoStartAfterPages(t, bck, &lsoMode{})
 	})
 	for _, provider := range []string{apc.AWS, apc.GCP} {
 		t.Run(apc.ToScheme(provider), func(t *testing.T) {
 			tools.CheckSkip(t, &tools.SkipTestArgs{RequiredCloudProvider: provider, Bck: cliBck})
-			testLsoStartAfterPages(t, cliBck)
+			runLsoModes(t, cliBck, func(t *testing.T, mode *lsoMode) {
+				testLsoStartAfterPages(t, cliBck, mode)
+			})
 		})
 	}
 }
 
-func testLsoStartAfterPages(t *testing.T, bck cmn.Bck) {
+func testLsoStartAfterPages(t *testing.T, bck cmn.Bck, mode *lsoMode) {
 	var (
 		bp     = tools.BaseAPIParams()
 		prefix = trand.String(8) + "/"
@@ -728,8 +854,9 @@ func testLsoStartAfterPages(t *testing.T, bck cmn.Bck) {
 	} {
 		msg := &apc.LsoMsg{Prefix: prefix, StartAfter: prefix + tc.after, PageSize: int64(len(tc.firstPage)), Flags: tc.flags}
 		for i, want := range [][]string{tc.firstPage, {prefix + "e"}} {
-			page, err := api.ListObjectsPage(bp, bck, msg, api.ListArgs{})
+			page, err := mode.page(t, bp, bck, msg)
 			tassert.CheckFatal(t, err)
+			msg.UUID, msg.ContinuationToken = page.UUID, page.ContinuationToken
 			names := _lsoNames(page.Entries)
 			tassert.Fatalf(t, slices.Equal(names, want), "after %q page %d: got %q, expected %q", tc.after, i+1, names, want)
 			tassert.Fatalf(t, (page.ContinuationToken != "") == (i == 0), "after %q page %d: unexpected continuation token", tc.after, i+1)
@@ -739,116 +866,137 @@ func testLsoStartAfterPages(t *testing.T, bck cmn.Bck) {
 
 func TestLsoProps(t *testing.T) {
 	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
-		var (
-			baseParams = tools.BaseAPIParams()
-			m          = ioContext{
-				t:                   t,
-				num:                 rand.IntN(5000) + 1000,
-				bck:                 bck.Clone(),
-				fileSize:            128,
-				deleteRemoteBckObjs: true,
-			}
-			remoteVersioning bool
-		)
-
-		if !bck.IsAIS() {
-			m.num = rand.IntN(250) + 100
-		}
-
-		m.init(true /*cleanup*/)
-		m.puts()
-		if m.bck.IsRemote() {
-			defer m.del()
-
-			s := "disabled"
-			p, err := api.HeadBucket(baseParams, m.bck, false /* don't add */)
-			tassert.CheckFatal(t, err)
-			if remoteVersioning = p.Versioning.Enabled; remoteVersioning {
-				s = "enabled"
-			}
-			tlog.Logfln("%s: versioning is %s", m.bck.Cname(""), s)
-		}
-		checkProps := func(props []string, f func(en *cmn.LsoEnt)) {
-			msg := &apc.LsoMsg{PageSize: 100}
-			msg.AddProps(props...)
-			lst, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
-			tassert.CheckFatal(t, err)
-			tassert.Errorf(
-				t, len(lst.Entries) == m.num,
-				"unexpected number of entries (got: %d, expected: %d)", len(lst.Entries), m.num,
-			)
-			for _, en := range lst.Entries {
-				tassert.Errorf(t, en.Name != "", "name is not set")
-				f(en)
-			}
-		}
-
-		tlog.Logfln("trying empty (minimal) subset of props...")
-		checkProps([]string{}, func(en *cmn.LsoEnt) {
-			tassert.Errorf(t, en.Name != "", "name is not set")
-			tassert.Errorf(t, en.Size != 0, "size is not set")
-
-			tassert.Errorf(t, en.Atime == "", "atime is set")
-			tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
-			tassert.Errorf(t, en.Copies == 0, "copies is set")
-		})
-
-		tlog.Logfln("trying ais-default subset of props...")
-		checkProps(apc.GetPropsDefaultAIS, func(en *cmn.LsoEnt) {
-			tassert.Errorf(t, en.Size != 0, "size is not set")
-			tassert.Errorf(t, en.Checksum != "", "checksum is not set")
-			tassert.Errorf(t, en.Atime != "", "atime is not set")
-
-			tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
-			tassert.Errorf(t, en.Copies == 0, "copies is set")
-		})
-
-		tlog.Logfln("trying cloud-default subset of props...")
-		checkProps(apc.GetPropsDefaultCloud, func(en *cmn.LsoEnt) {
-			tassert.Errorf(t, en.Size != 0, "size is not set")
-			tassert.Errorf(t, en.Checksum != "", "checksum is not set")
-			if bck.IsAIS() || remoteVersioning {
-				tassert.Errorf(t, en.Version != "", "version is not set")
-			}
-			tassert.Errorf(t, !m.bck.IsCloud() || en.Custom != "", "custom is not set")
-
-			tassert.Errorf(t, en.Atime == "", "atime is set")
-			tassert.Errorf(t, en.Copies == 0, "copies is set")
-		})
-
-		tlog.Logfln("trying specific subset of props...")
-		checkProps(
-			[]string{apc.GetPropsChecksum, apc.GetPropsVersion, apc.GetPropsCopies}, func(en *cmn.LsoEnt) {
-				tassert.Errorf(t, en.Checksum != "", "checksum is not set")
-				if bck.IsAIS() || remoteVersioning {
-					tassert.Error(t, en.Version != "", "version is not set: "+m.bck.Cname(en.Name))
-				}
-				tassert.Error(t, en.Copies > 0, "copies is not set")
-
-				tassert.Error(t, en.Atime == "", "atime is set")
-				tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
+		if bck.IsRemoteAIS() {
+			// TestNbiRequestedProps covers inventory properties on remote AIS.
+			t.Run("regular", func(t *testing.T) {
+				testLsoProps(t, bck, &lsoMode{})
 			})
-
-		tlog.Logfln("trying small subset of props...")
-		checkProps([]string{apc.GetPropsSize}, func(en *cmn.LsoEnt) {
-			tassert.Errorf(t, en.Size != 0, "size is not set")
-
-			tassert.Errorf(t, en.Atime == "", "atime is set")
-			tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
-			tassert.Errorf(t, en.Copies == 0, "copies is set")
+			return
+		}
+		runLsoModes(t, bck.Clone(), func(t *testing.T, mode *lsoMode) {
+			testLsoProps(t, bck, mode)
 		})
+	})
+}
 
-		tlog.Logfln("trying all props...")
-		checkProps(apc.GetPropsAll, func(en *cmn.LsoEnt) {
-			tassert.Errorf(t, en.Size != 0, "size is not set")
-			if bck.IsAIS() || remoteVersioning {
+func testLsoProps(t *testing.T, bck *meta.Bck, mode *lsoMode) {
+	var (
+		baseParams = tools.BaseAPIParams()
+		m          = ioContext{
+			t:                   t,
+			num:                 rand.IntN(5000) + 1000,
+			bck:                 bck.Clone(),
+			fileSize:            128,
+			deleteRemoteBckObjs: true,
+		}
+		expectVersion = bck.IsAIS()
+	)
+
+	if !bck.IsAIS() {
+		m.num = rand.IntN(250) + 100
+	}
+
+	m.init(true /*cleanup*/)
+	m.puts()
+	if m.bck.IsRemote() {
+		t.Cleanup(func() { m.del() })
+
+		s := "disabled"
+		p, err := api.HeadBucket(baseParams, m.bck, false /* don't add */)
+		tassert.CheckFatal(t, err)
+		if p.Versioning.Enabled {
+			s = "enabled"
+			// TestLsoRemoteBucketVersions covers the opt-in S3 inventory versions.
+			expectVersion = !mode.nbi || m.bck.RemoteBck().Provider != apc.AWS
+		}
+		tlog.Logfln("%s: versioning is %s", m.bck.Cname(""), s)
+	}
+	checkProps := func(props []string, f func(en *cmn.LsoEnt)) {
+		msg := &apc.LsoMsg{PageSize: 100}
+		msg.AddProps(props...)
+		lst, err := mode.list(t, baseParams, m.bck, msg, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(
+			t, len(lst.Entries) == m.num,
+			"unexpected number of entries (got: %d, expected: %d)", len(lst.Entries), m.num,
+		)
+		for _, en := range lst.Entries {
+			tassert.Errorf(t, en.Name != "", "name is not set")
+			f(en)
+		}
+	}
+
+	tlog.Logfln("trying empty (minimal) subset of props...")
+	checkProps([]string{}, func(en *cmn.LsoEnt) {
+		tassert.Errorf(t, en.Name != "", "name is not set")
+		tassert.Errorf(t, en.Size != 0, "size is not set")
+
+		tassert.Errorf(t, en.Atime == "", "atime is set")
+		tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
+		tassert.Errorf(t, en.Copies == 0, "copies is set")
+	})
+
+	tlog.Logfln("trying ais-default subset of props...")
+	checkProps(apc.GetPropsDefaultAIS, func(en *cmn.LsoEnt) {
+		tassert.Errorf(t, en.Size != 0, "size is not set")
+		tassert.Errorf(t, en.Checksum != "", "checksum is not set")
+		if !mode.nbi {
+			tassert.Errorf(t, en.Atime != "", "atime is not set")
+		}
+
+		tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
+		tassert.Errorf(t, en.Copies == 0, "copies is set")
+	})
+
+	tlog.Logfln("trying cloud-default subset of props...")
+	checkProps(apc.GetPropsDefaultCloud, func(en *cmn.LsoEnt) {
+		tassert.Errorf(t, en.Size != 0, "size is not set")
+		tassert.Errorf(t, en.Checksum != "", "checksum is not set")
+		if expectVersion {
+			tassert.Errorf(t, en.Version != "", "version is not set")
+		}
+		tassert.Errorf(t, !m.bck.IsCloud() || en.Custom != "", "custom is not set")
+
+		tassert.Errorf(t, en.Atime == "", "atime is set")
+		tassert.Errorf(t, en.Copies == 0, "copies is set")
+	})
+
+	tlog.Logfln("trying specific subset of props...")
+	checkProps(
+		[]string{apc.GetPropsChecksum, apc.GetPropsVersion, apc.GetPropsCopies}, func(en *cmn.LsoEnt) {
+			tassert.Errorf(t, en.Checksum != "", "checksum is not set")
+			if expectVersion {
 				tassert.Error(t, en.Version != "", "version is not set: "+m.bck.Cname(en.Name))
 			}
-			tassert.Errorf(t, en.Checksum != "", "checksum is not set")
+			if !mode.nbi {
+				tassert.Error(t, en.Copies > 0, "copies is not set")
+			}
+
+			tassert.Error(t, en.Atime == "", "atime is set")
+			tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
+		})
+
+	tlog.Logfln("trying small subset of props...")
+	checkProps([]string{apc.GetPropsSize}, func(en *cmn.LsoEnt) {
+		tassert.Errorf(t, en.Size != 0, "size is not set")
+
+		tassert.Errorf(t, en.Atime == "", "atime is set")
+		tassert.Errorf(t, en.Location == "", "target location is set %q", en.Location)
+		tassert.Errorf(t, en.Copies == 0, "copies is set")
+	})
+
+	tlog.Logfln("trying all props...")
+	checkProps(apc.GetPropsAll, func(en *cmn.LsoEnt) {
+		tassert.Errorf(t, en.Size != 0, "size is not set")
+		if expectVersion {
+			tassert.Error(t, en.Version != "", "version is not set: "+m.bck.Cname(en.Name))
+		}
+		tassert.Errorf(t, en.Checksum != "", "checksum is not set")
+		if !mode.nbi {
 			tassert.Errorf(t, en.Atime != "", "atime is not set")
 			tassert.Errorf(t, en.Location != "", "target location is not set [%#v]", en)
 			tassert.Errorf(t, en.Copies != 0, "copies is not set")
-		})
+		}
 	})
 }
 
@@ -918,7 +1066,11 @@ func TestLsoRemoteCached(t *testing.T) {
 
 // Runs remote list objects while a target goes into maintenance (every page must return).
 // - check propagation before requesting the next page in a healthy cluster
+// TODO -- FIXME: reject NBI continuation when a membership change makes an inventory shard unavailable.
+// Completing an NBI listing across membership changes requires a full NBI durability feature.
 func TestLsoRemoteMembershipChange(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: cliBck, MinTargets: 3})
+
 	const maxWait = 30 * time.Second
 	var (
 		baseParams = tools.BaseAPIParams()
@@ -930,16 +1082,18 @@ func TestLsoRemoteMembershipChange(t *testing.T) {
 			prefix:   "lso-remote-membership-" + cos.GenTie() + "/",
 		}
 	)
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: m.bck, MinTargets: 3})
-
 	m.initAndSaveState(true /*cleanup*/)
 	m.remotePuts(false /*evict*/)
 
 	msg := &apc.LsoMsg{Prefix: m.prefix, PageSize: 2}
 	msg.AddProps(apc.GetPropsDefaultAIS...)
-	_, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+	lst, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, msg.ContinuationToken != "", "expecting more than one page")
+	names := make([]string, 0, m.num)
+	for _, en := range lst.Entries {
+		names = append(names, en.Name)
+	}
 
 	// keep the designated (paging) target
 	dt, err := m.smap.HrwTargetTask(msg.UUID)
@@ -977,7 +1131,12 @@ func TestLsoRemoteMembershipChange(t *testing.T) {
 	for page := 2; ; page++ {
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+			lst, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+			if err == nil {
+				for _, en := range lst.Entries {
+					names = append(names, en.Name)
+				}
+			}
 			errCh <- err
 		}()
 		select {
@@ -992,6 +1151,10 @@ func TestLsoRemoteMembershipChange(t *testing.T) {
 	}
 	if err != nil {
 		tassert.Errorf(t, strings.Contains(err.Error(), "membership change"), "expecting membership change, got: %v", err)
+	} else {
+		expected := slices.Clone(m.objNames)
+		slices.Sort(expected)
+		tassert.Fatalf(t, slices.Equal(names, expected), "successful listing lost, duplicated, or reordered objects after membership change: got %d, expected %d", len(names), len(expected))
 	}
 }
 
@@ -1151,7 +1314,7 @@ func checkPeersAborted(t *testing.T, smap *meta.Smap, xid string, dt *meta.Snode
 
 // Runs standard list objects but selects new random proxy every page.
 func TestLsoRandProxy(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			m = ioContext{
 				t:                   t,
@@ -1176,8 +1339,9 @@ func TestLsoRandProxy(t *testing.T) {
 		}
 		for {
 			baseParams := tools.BaseAPIParams()
-			lst, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+			lst, err := mode.page(t, baseParams, m.bck, msg)
 			tassert.CheckFatal(t, err)
+			msg.UUID, msg.ContinuationToken = lst.UUID, lst.ContinuationToken
 			totalCnt += len(lst.Entries)
 			if lst.ContinuationToken == "" {
 				break
@@ -1192,7 +1356,7 @@ func TestLsoRandProxy(t *testing.T) {
 
 // Runs standard list objects but changes the page size every request.
 func TestLsoRandPageSize(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			totalCnt   int
 			baseParams = tools.BaseAPIParams()
@@ -1205,6 +1369,9 @@ func TestLsoRandPageSize(t *testing.T) {
 			msg = &apc.LsoMsg{Flags: apc.LsCached}
 		)
 
+		if mode.nbi {
+			msg.ClearFlag(apc.LsCached) // inventory pagination, not cached-object listing
+		}
 		if !bck.IsAIS() {
 			m.num = rand.IntN(200) + 100
 		}
@@ -1217,8 +1384,9 @@ func TestLsoRandPageSize(t *testing.T) {
 		for {
 			msg.PageSize = rand.Int64N(50) + 50
 
-			lst, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+			lst, err := mode.page(t, baseParams, m.bck, msg)
 			tassert.CheckFatal(t, err)
+			msg.UUID, msg.ContinuationToken = lst.UUID, lst.ContinuationToken
 			totalCnt += len(lst.Entries)
 			if lst.ContinuationToken == "" {
 				break
@@ -1298,73 +1466,69 @@ func TestLsoPrefix(t *testing.T) {
 				tassert.CheckFatal(t, err)
 			}
 
-			tests := []struct {
-				name     string
-				prefix   string
-				pageSize int64
-				limit    int64
-				expected int
-			}{
-				{
-					"full_list_default_pageSize_no_limit",
-					"prefix", 0, 0,
-					objCnt,
-				},
-				{
-					"full_list_small_pageSize_no_limit",
-					"prefix", objCnt / 7, 0,
-					objCnt,
-				},
-				{
-					"full_list_limited",
-					"prefix", 0, 8,
-					8,
-				},
-				{
-					"full_list_prefixed",
-					"prefix/obj1", 0, 0,
-					11, // obj1 and obj10..obj19
-				},
-				{
-					"full_list_overlimited_prefixed",
-					"prefix/obj1", 0, 20,
-					11, // obj1 and obj10..obj19
-				},
-				{
-					"full_list_limited_prefixed",
-					"prefix/obj1", 0, 2,
-					2, // obj1 and obj10
-				},
-				{
-					"empty_list_prefixed",
-					"prefix/nothing", 0, 0,
-					0,
-				},
-			}
+			runLsoModes(t, bck, func(t *testing.T, mode *lsoMode) {
+				testLsoPrefix(t, baseParams, bck, mode, customPage, objCnt)
+			})
+		})
+	}
+}
 
-			for _, test := range tests {
-				if test.pageSize != 0 && !customPage {
-					tlog.Logfln("Bucket %s does not support custom paging, skipping...", bck.String())
-					continue
-				}
-				t.Run(test.name, func(t *testing.T) {
-					tlog.Logfln("Prefix: %q, Expected objects: %d", test.prefix, test.expected)
-					msg := &apc.LsoMsg{PageSize: test.pageSize, Prefix: test.prefix}
-					tlog.Logf(
-						"list_objects %s [prefix: %q, page_size: %d]\n",
-						bck.String(), msg.Prefix, msg.PageSize,
-					)
+func testLsoPrefix(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, mode *lsoMode, customPage bool, objCnt int) {
+	// Keep the inventory alive until all prefix cases finish.
+	mode.prepare(t, baseParams, bck, nil, api.ListArgs{})
+	tests := []struct {
+		name     string
+		prefix   string
+		pageSize int64
+		limit    int64
+		expected int
+	}{
+		{
+			"full_list_default_pageSize_no_limit",
+			"prefix", 0, 0,
+			objCnt,
+		},
+		{
+			"full_list_small_pageSize_no_limit",
+			"prefix", int64(objCnt / 7), 0,
+			objCnt,
+		},
+		{
+			"full_list_limited",
+			"prefix", 0, 8,
+			8,
+		},
+		{
+			"full_list_prefixed",
+			"prefix/obj1", 0, 0,
+			11, // obj1 and obj10..obj19
+		},
+		{
+			"full_list_overlimited_prefixed",
+			"prefix/obj1", 0, 20,
+			11, // obj1 and obj10..obj19
+		},
+		{
+			"full_list_limited_prefixed",
+			"prefix/obj1", 0, 2,
+			2, // obj1 and obj10
+		},
+		{
+			"empty_list_prefixed",
+			"prefix/nothing", 0, 0,
+			0,
+		},
+	}
 
-					lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{Limit: test.limit})
-					tassert.CheckFatal(t, err)
-
-					tlog.Logfln("list_objects output: %d objects", len(lst.Entries))
-
-					if len(lst.Entries) != test.expected {
-						t.Errorf("returned %d objects instead of %d", len(lst.Entries), test.expected)
-					}
-				})
-			}
+	for _, test := range tests {
+		if test.pageSize != 0 && !customPage {
+			tlog.Logfln("Bucket %s does not support custom paging, skipping...", bck.String())
+			continue
+		}
+		t.Run(test.name, func(t *testing.T) {
+			tlog.Logfln("Prefix: %q, Expected objects: %d", test.prefix, test.expected)
+			msg := &apc.LsoMsg{PageSize: test.pageSize, Prefix: test.prefix}
+			mode.checkCount(t, baseParams, bck, msg, api.ListArgs{Limit: test.limit}, test.expected)
 		})
 	}
 }
@@ -1549,6 +1713,7 @@ func TestLsoLocalGetLocation(t *testing.T) {
 }
 
 func TestLsoCloudGetLocation(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck})
 	var (
 		m = ioContext{
 			t:         t,
@@ -1567,8 +1732,6 @@ func TestLsoCloudGetLocation(t *testing.T) {
 		config                = tools.GetClusterConfig(t)
 		directAccessForbidden = config.Auth.RequiresProxyMediation()
 	)
-
-	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: bck})
 
 	m.initAndSaveState(true /*cleanup*/)
 	m.expectTargets(2)
@@ -1590,6 +1753,7 @@ func TestLsoCloudGetLocation(t *testing.T) {
 		tid := meta.N2ID(tmp[0])
 		targets[tid] = struct{}{}
 		tsi := smap.GetTarget(tid)
+		tassert.Fatalf(t, tsi != nil, "location %q does not name a target in this cluster", e.Location)
 		url := tsi.URL(cmn.NetPublic)
 		baseParams := tools.BaseAPIParams(url)
 

@@ -3212,14 +3212,13 @@ func TestBucketListAndSummary(t *testing.T) {
 				msg := &apc.LsoMsg{PageSize: int64(min(m.num/3, 256))} // mult. pages
 				if test.cached {
 					msg.Flags = apc.LsCached
+					mode := &lsoMode{}
+					mode.checkCount(t, bp, m.bck, msg, api.ListArgs{}, expectedFiles)
+					return
 				}
-				lst, err := api.ListObjects(bp, m.bck, msg, api.ListArgs{})
-				tassert.CheckFatal(t, err)
-
-				if len(lst.Entries) != expectedFiles {
-					t.Errorf("number of listed objects (%d) is different from expected (%d)",
-						len(lst.Entries), expectedFiles)
-				}
+				runLsoModes(t, m.bck, func(t *testing.T, mode *lsoMode) {
+					mode.checkCount(t, bp, m.bck, msg, api.ListArgs{}, expectedFiles)
+				})
 			}
 		})
 	}

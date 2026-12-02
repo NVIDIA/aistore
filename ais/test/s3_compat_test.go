@@ -599,7 +599,10 @@ func testS3ListMultipartUploadsPages(t *testing.T, proxyURL string, bck cmn.Bck)
 // i.e. the R-flow, where the continuation token underneath the compound one is the backend's own opaque string.
 func TestS3ListObjectsRemotePages(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Bck: cliBck, CloudBck: true})
+	runLsoModes(t, cliBck, testS3ListObjectsRemotePages)
+}
 
+func testS3ListObjectsRemotePages(t *testing.T, mode *lsoMode) {
 	m := ioContext{
 		t:                   t,
 		bck:                 cliBck,
@@ -621,7 +624,8 @@ func TestS3ListObjectsRemotePages(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
 	cfg.BaseEndpoint = aws.String(m.proxyURL + "/s3")
-	s3Client := s3.NewFromConfig(cfg)
+	_, args := mode.prepare(t, tools.BaseAPIParams(m.proxyURL), m.bck, nil, api.ListArgs{})
+	s3Client := s3.NewFromConfig(cfg, s3.WithAPIOptions(smithyhttp.AddHeaderValue(apc.HdrInvName, args.Header.Get(apc.HdrInvName))))
 
 	var (
 		seen  []string
@@ -659,11 +663,15 @@ func TestS3ListObjectsRemotePages(t *testing.T) {
 		}
 		tassert.Fatalf(t, nextUUID == uuid, "page %d: x-list UUID changed mid-listing: %q => %q", page, uuid, nextUUID)
 
-		// A-flow tokens name an object already returned; OCI markers name the next object.
+		// Regular cloud listing forwards the backend's token. NBI instead resumes after the last returned name. The token formats differ
 		tassert.Fatalf(t, orig != "",
-			"page %d: truncated page must include a backend token", page)
-		tassert.Fatalf(t, !slices.Contains(seen, orig),
-			"page %d: token %q names an object already listed - A-flow?", page, orig)
+			"page %d: truncated page must include a continuation marker", page)
+		if mode.nbi {
+			tassert.Fatalf(t, len(seen) > 0 && orig == seen[len(seen)-1], "page %d: NBI marker must name the last returned object", page)
+		} else {
+			tassert.Fatalf(t, !slices.Contains(seen, orig),
+				"page %d: token %q names an object already listed - A-flow?", page, orig)
+		}
 
 		tlog.Logfln("page %d: %d entries, uuid=%s, remote token=%.24s...", page, len(out.Contents), nextUUID, orig)
 	}

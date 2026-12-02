@@ -72,12 +72,12 @@ func prefixCreateFiles(t *testing.T, proxyURL string, bck cmn.Bck, cksumType str
 	return fileNames
 }
 
-func prefixLookup(t *testing.T, proxyURL string, bck cmn.Bck, fileNames []string) {
-	prefixLookupDefault(t, proxyURL, bck, fileNames)
-	prefixLookupCornerCases(t, proxyURL, bck, fileNames)
+func prefixLookup(t *testing.T, proxyURL string, bck cmn.Bck, fileNames []string, mode *lsoMode) {
+	prefixLookupDefault(t, proxyURL, bck, fileNames, mode)
+	prefixLookupCornerCases(t, proxyURL, bck, fileNames, mode)
 }
 
-func prefixLookupDefault(t *testing.T, proxyURL string, bck cmn.Bck, fileNames []string) {
+func prefixLookupDefault(t *testing.T, proxyURL string, bck cmn.Bck, fileNames []string, mode *lsoMode) {
 	tlog.Logfln("Looking up for files in alphabetic order")
 
 	var (
@@ -88,7 +88,7 @@ func prefixLookupDefault(t *testing.T, proxyURL string, bck cmn.Bck, fileNames [
 		key := letters[i : i+1]
 		lookFor := fmt.Sprintf("%s/%s", prefixDir, key)
 		msg := &apc.LsoMsg{Prefix: lookFor}
-		lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+		lst, err := mode.list(t, baseParams, bck, msg, api.ListArgs{})
 		if err != nil {
 			t.Errorf("List files with prefix failed, err = %v", err)
 			return
@@ -111,7 +111,7 @@ func prefixLookupDefault(t *testing.T, proxyURL string, bck cmn.Bck, fileNames [
 	}
 }
 
-func prefixLookupCornerCases(t *testing.T, proxyURL string, bck cmn.Bck, objNames []string) {
+func prefixLookupCornerCases(t *testing.T, proxyURL string, bck cmn.Bck, objNames []string, mode *lsoMode) {
 	tlog.Logln("Testing corner cases")
 
 	if bck.IsRemoteAIS() {
@@ -144,7 +144,7 @@ func prefixLookupCornerCases(t *testing.T, proxyURL string, bck cmn.Bck, objName
 
 		tlog.Logfln("%d. Prefix: %s [%s]", idx, test.title, fullPrefix)
 		msg := &apc.LsoMsg{Prefix: fullPrefix}
-		lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+		lst, err := mode.list(t, baseParams, bck, msg, api.ListArgs{})
 		if err != nil {
 			t.Errorf("List files with prefix failed, err = %v", err)
 			return

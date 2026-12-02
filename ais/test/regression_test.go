@@ -306,13 +306,13 @@ func TestRenameObjects(t *testing.T) {
 }
 
 func TestObjectPrefix(t *testing.T) {
-	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
+	runLsoProviderTests(t, func(t *testing.T, bck *meta.Bck, mode *lsoMode) {
 		var (
 			proxyURL  = tools.RandomProxyURL(t)
 			b         = bck.Clone()
 			fileNames = prefixCreateFiles(t, proxyURL, b, bck.Props.Cksum.Type)
 		)
-		prefixLookup(t, proxyURL, b, fileNames)
+		prefixLookup(t, proxyURL, b, fileNames, mode)
 		prefixCleanup(t, proxyURL, b, fileNames)
 	})
 }

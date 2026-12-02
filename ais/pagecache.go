@@ -64,7 +64,7 @@ import (
 //    target-global count of all in-flight requests
 // 4. performance: read-ahead (background refill when plenty of memory)
 // 5. housekeeping: review forced GC; optimize
-// 6. integration and stress testing
+// 6. stress testing
 // 7. large-cluster bench
 // 8. reuse pagecache for A-flow (!)
 
