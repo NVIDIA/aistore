@@ -3,30 +3,28 @@
 //
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{self, HeaderMap, HeaderValue};
+use reqwest::{Method, StatusCode};
 use url::{Origin, Url};
 
-use crate::consts::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, USER_AGENT};
-use crate::errors::{BoxError, ClientBuildError};
+use crate::consts::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_RESPONSE_HEADER_TIMEOUT, QPARAM_PRIMARY_READY_REB,
+    URL_PATH_HEALTH, USER_AGENT,
+};
+use crate::errors::{AisError, BoxError, ClientBuildError};
+use crate::request::{Request, RequestExecutor};
 
 /// AIStore client configured to connect to a cluster's proxy endpoint.
 ///
 /// Create a client with [`Client::builder`]. Reuse it across requests to share
-/// HTTP connections. It can also be shared across concurrent tasks using
-/// [`Arc`](std::sync::Arc).
-#[derive(Debug)]
+/// HTTP connections. Cloning a client is cheap and shares its connections, so
+/// clone it to use it from concurrent tasks.
+#[derive(Clone, Debug)]
 pub struct Client {
-    endpoint: Url,
-    #[expect(dead_code, reason = "used by request execution")]
-    http: reqwest::Client,
-    #[expect(dead_code, reason = "used by redirect validation")]
-    redirect_origins: Vec<Origin>,
-    // reqwest's read timeout also bounds the upload until response headers
-    // arrive, so request execution applies this between body reads instead.
-    #[expect(dead_code, reason = "used by request execution")]
-    read_timeout: Duration,
+    executor: Arc<RequestExecutor>,
 }
 
 impl Client {
@@ -41,7 +39,32 @@ impl Client {
     /// Returns the AIS proxy URL that requests are sent to.
     #[must_use]
     pub fn endpoint(&self) -> &str {
-        self.endpoint.as_str()
+        self.executor.endpoint().as_str()
+    }
+
+    /// Checks whether the cluster is up and its primary is ready to rebalance it.
+    ///
+    /// Returns `false` if the proxy responds that the cluster is not healthy,
+    /// such as while it is starting up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AisError`] if the proxy cannot be reached, such as before it
+    /// starts listening, or responds with an error other than not healthy.
+    pub async fn is_healthy(&self) -> Result<bool, AisError> {
+        let request =
+            Request::new(Method::GET, URL_PATH_HEALTH).query(QPARAM_PRIMARY_READY_REB, "true");
+        match self.executor.execute(&request).await {
+            Ok(_) => Ok(true),
+            // AIS returns 503 until the cluster has started and the primary is
+            // ready to rebalance it.
+            Err(AisError::Http { status, .. })
+                if status == StatusCode::SERVICE_UNAVAILABLE.as_u16() =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -57,7 +80,8 @@ pub struct ClientBuilder {
     ca_cert_pem: Option<Vec<u8>>,
     redirect_origins: Vec<String>,
     connect_timeout: Duration,
-    read_timeout: Duration,
+    response_header_timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 impl ClientBuilder {
@@ -68,7 +92,8 @@ impl ClientBuilder {
             ca_cert_pem: None,
             redirect_origins: Vec::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            read_timeout: DEFAULT_READ_TIMEOUT,
+            response_header_timeout: DEFAULT_RESPONSE_HEADER_TIMEOUT,
+            timeout: None,
         }
     }
 
@@ -89,7 +114,8 @@ impl ClientBuilder {
     /// Sets the origins, in `scheme://host[:port]` form, that the proxy may
     /// redirect requests to.
     ///
-    /// Redirects within the endpoint's origin are always allowed. Each call
+    /// Redirected requests include the bearer token, so list only trusted AIS
+    /// nodes. Redirects within the endpoint's origin are always allowed. Each call
     /// replaces the previously set origins.
     pub fn allowed_redirect_origins<I>(mut self, origins: I) -> Self
     where
@@ -108,11 +134,20 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the maximum time to wait for each read from a connection.
+    /// Sets the maximum time to wait for response headers after connecting.
     ///
-    /// Defaults to 20 seconds.
-    pub fn read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = timeout;
+    /// The same limit applies to reading the body of each redirect or error
+    /// response. Defaults to 20 seconds.
+    pub fn response_header_timeout(mut self, timeout: Duration) -> Self {
+        self.response_header_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum time to receive a response, including redirects.
+    ///
+    /// No limit by default.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -138,6 +173,7 @@ impl ClientBuilder {
 
         let mut http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            // The executor follows redirects so it can restrict their origins.
             .redirect(reqwest::redirect::Policy::none())
             .https_only(https_only)
             .connect_timeout(self.connect_timeout)
@@ -171,10 +207,14 @@ impl ClientBuilder {
             .map_err(|e| ClientBuildError::ClientInit(e.into()))?;
 
         Ok(Client {
-            endpoint,
-            http,
-            redirect_origins,
-            read_timeout: self.read_timeout,
+            executor: Arc::new(RequestExecutor::new(
+                http,
+                endpoint,
+                redirect_origins,
+                self.connect_timeout,
+                self.response_header_timeout,
+                self.timeout,
+            )),
         })
     }
 
@@ -248,7 +288,8 @@ impl fmt::Debug for ClientBuilder {
                     .collect::<Vec<_>>(),
             )
             .field("connect_timeout", &self.connect_timeout)
-            .field("read_timeout", &self.read_timeout)
+            .field("response_header_timeout", &self.response_header_timeout)
+            .field("timeout", &self.timeout)
             .finish()
     }
 }

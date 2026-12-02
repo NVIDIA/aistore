@@ -13,10 +13,15 @@
 //! listing, reading, and writing objects across local and remote storage.
 //! The SDK follows AIStore redirects and automatic pagination as
 //! applications iterate through object listings.
+//!
+//! Requests run on Tokio; use `#[tokio::main]` or a Tokio runtime with
+//! `enable_all()`.
 
 mod client;
 mod consts;
 mod errors;
+mod request;
+mod types;
 
 pub use client::{Client, ClientBuilder};
-pub use errors::ClientBuildError;
+pub use errors::{AisError, ClientBuildError};

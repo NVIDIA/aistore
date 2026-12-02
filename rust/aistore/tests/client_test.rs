@@ -5,7 +5,7 @@
 use std::error::Error as _;
 use std::time::Duration;
 
-use aistore::{Client, ClientBuildError, ClientBuilder};
+use aistore::{AisError, Client, ClientBuildError, ClientBuilder};
 
 const TOKEN: &str = "test-token-value";
 
@@ -28,6 +28,14 @@ fn client_is_send_sync() {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<Client>();
     assert_send_sync::<ClientBuildError>();
+    assert_send_sync::<AisError>();
+
+    fn assert_clone<T: Clone>() {}
+    assert_clone::<Client>();
+
+    fn assert_send<T: Send>(_: &T) {}
+    let client = Client::builder("http://localhost:8080").build().unwrap();
+    assert_send(&client.is_healthy());
 }
 
 #[test]
@@ -39,7 +47,7 @@ fn build_with_all_settings() {
             "https://target-2.example:8080/",
         ])
         .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(60))
+        .response_header_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
     assert_eq!(client.endpoint(), "https://proxy.example:8080/");
@@ -145,4 +153,12 @@ fn debug_redacts_credentials() {
     let builder = Client::builder("http://user:secret@localhost:8080")
         .allowed_redirect_origins(["http://user:secret@target:8080"]);
     assert!(!format!("{builder:?}").contains("secret"));
+}
+
+#[tokio::test]
+async fn is_healthy() {
+    let endpoint =
+        std::env::var("AIS_ENDPOINT").unwrap_or_else(|_| "http://localhost:8080".to_owned());
+    let client = Client::builder(endpoint).build().unwrap();
+    assert!(client.is_healthy().await.unwrap());
 }
