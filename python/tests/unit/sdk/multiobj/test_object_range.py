@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import unittest
 
 from aistore.sdk.errors import InvalidObjectRangeIndex
@@ -45,6 +49,7 @@ class TestObjectRange(unittest.TestCase):
 
     @cases(
         (1, 25, 0, True),
+        (5, 5, 0, True),
         (25, 1, 0, False),
         (20, 25, 1, False),
         (None, 25, 1, False),

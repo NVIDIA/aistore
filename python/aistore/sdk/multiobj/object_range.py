@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import re
 
@@ -75,8 +76,7 @@ class ObjectRange(ObjectCollection):
     @staticmethod
     def _validate_indices(min_index, max_index, pad_width):
         """
-        Validate the indices passed to create a range: min_index < max_index and pad_width (if set) can fit the indices
-            provided.
+        Validate inclusive index bounds and the padding width.
 
         Raises:
             InvalidObjectRangeIndex: If the indices passed to the range are not valid
@@ -89,8 +89,10 @@ class ObjectRange(ObjectCollection):
                 )
             return
 
-        if min_index >= max_index:
-            raise InvalidObjectRangeIndex(f"{min_index} must be less than {max_index}")
+        if min_index > max_index:
+            raise InvalidObjectRangeIndex(
+                f"{min_index} must be less than or equal to {max_index}"
+            )
         if pad_width != 0 and len(str(min_index)) > pad_width:
             raise InvalidObjectRangeIndex(
                 f"Number of digits in min index {min_index} must not be greater than pad width {pad_width}"

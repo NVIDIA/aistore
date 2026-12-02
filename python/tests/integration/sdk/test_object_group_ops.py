@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import hashlib
 import io
@@ -14,6 +15,7 @@ from aistore.sdk.const import LOREM, DUIS
 from aistore.sdk.provider import Provider
 from aistore.sdk.errors import InvalidBckProvider, AISError, JobInfoNotFound
 from aistore.sdk.etl.webserver.http_multi_threaded_server import HTTPMultiThreadedServer
+from aistore.sdk.multiobj import ObjectRange
 from tests.const import (
     BLOB_FILE_SIZE,
     OBJECT_COUNT,
@@ -249,6 +251,22 @@ class TestObjectGroupOps(ParallelTestBase):
         # NOTE: Force local bucket for CI stability (override remote bucket if set)
         self.bucket = self._create_bucket() if REMOTE_SET else self.bucket
         self._copy_objects_test_helper()
+
+    def test_copy_single_element_range(self):
+        """Copy exactly one object when the range endpoints are equal."""
+        source = self._create_bucket() if REMOTE_SET else self.bucket
+        for name in ("item-5", "item-6"):
+            source.object(name).get_writer().put_content(b"test")
+        destination = self._create_bucket()
+        group = source.objects(obj_range=ObjectRange.from_string("item-{5..5}"))
+        self.assertEqual(group.list_names(), ["item-5"])
+
+        for job_id in call_with_busy_retry(group.copy, destination):
+            result = self.client.job(job_id=job_id).wait_for_idle(timeout=TEST_TIMEOUT)
+            self.assertTrue(result.success)
+        self.assertEqual(
+            [entry.name for entry in destination.list_all_objects()], ["item-5"]
+        )
 
     def test_copy_objects_with_num_workers(self):
         # NOTE: Force local bucket for CI stability (override remote bucket if set)
