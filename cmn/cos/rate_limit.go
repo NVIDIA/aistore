@@ -340,21 +340,20 @@ func (brl *BurstRateLim) TryAcquire() bool {
 	brl.mu.Lock()
 	defer brl.mu.Unlock()
 
-	reason := brl.RateLim.acquire()
-	switch reason {
+	switch brl.RateLim.acquire() {
 	case acquireOK:
 	case acquireNoTokens:
 		return false
 	case acquireTooSoon:
-		if brl.stats.burstLeft > 0 {
-			// adjust for burstiness and try again
-			brl.recompute(1 - float64(brl.stats.burstLeft)/brl.maxTokens)
-			reason = brl.RateLim.acquire()
-			if reason != acquireOK {
-				return false
-			}
-			brl.stats.burstLeft--
+		if brl.stats.burstLeft <= 0 {
+			return false
 		}
+		// adjust for burstiness and try again
+		brl.recompute(1 - float64(brl.stats.burstLeft)/brl.maxTokens)
+		if brl.RateLim.acquire() != acquireOK {
+			return false
+		}
+		brl.stats.burstLeft--
 	}
 
 	brl.stats.n++
