@@ -2201,10 +2201,6 @@ func (p *proxy) _bcr(w http.ResponseWriter, r *http.Request, query url.Values, m
 	}
 
 	// 7. finally
-	if bck.Props == nil {
-		bargs := bckPropsArgs{bck: bck}
-		bck.Props = bargs.inheritMerge() // all cluster-defaults
-	}
 	if err := p.createBucket(msg, bck, remoteHdr); err != nil {
 		p.writeErr(w, r, err, crerrStatus(err))
 	}

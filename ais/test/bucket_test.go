@@ -326,6 +326,50 @@ func TestCreateRemoteBucket(t *testing.T) {
 	}
 }
 
+// registering a remote bucket (explicitly or on first access) must keep its discovered AWS region
+func TestRemoteBucketRegionOnAdd(t *testing.T) {
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+	)
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, RequiredCloudProvider: apc.AWS, Bck: cliBck})
+
+	// remote truth: HEAD without adding to BMD
+	probe := cmn.Bck{Provider: cliBck.Provider, Name: cliBck.Name, Ns: cmn.Ns{Name: trand.String(8)}}
+	expected, err := api.HeadBucket(bp, probe, true /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, expected.Extra.AWS.CloudRegion != "", "%s: no region discovered", probe.Cname(""))
+
+	tests := []struct {
+		name     string
+		explicit bool
+	}{
+		{name: "create", explicit: true},
+		{name: "first-access", explicit: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			bck := cmn.Bck{Provider: cliBck.Provider, Name: cliBck.Name, Ns: cmn.Ns{Name: trand.String(8)}}
+			if test.explicit {
+				err = api.CreateBucket(bp, bck, nil)
+			} else {
+				_, err = api.HeadBucket(bp, bck, false /*dontAddRemote*/)
+			}
+			tassert.CheckFatal(t, err)
+			t.Cleanup(func() {
+				tools.EvictRemoteBucket(t, proxyURL, bck, false /*keepMD*/)
+			})
+
+			_, props, _, err := api.GetBucketInfo(bp, bck, &api.BinfoArgs{FltPresence: apc.FltPresent})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, props.Extra.AWS.CloudRegion == expected.Extra.AWS.CloudRegion,
+				"%s: expected region %q, got %q", bck.Cname(""), expected.Extra.AWS.CloudRegion, props.Extra.AWS.CloudRegion)
+			tassert.Fatalf(t, props.Versioning.Enabled == expected.Versioning.Enabled,
+				"%s: expected versioning %t, got %t", bck.Cname(""), expected.Versioning.Enabled, props.Versioning.Enabled)
+		})
+	}
+}
+
 // SSRF: S3 requests to a per-bucket `extra.aws.endpoint` must not reach loopback
 func TestRemoteBucketEndpointEgress(t *testing.T) {
 	var (
