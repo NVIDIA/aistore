@@ -304,7 +304,7 @@ func TestLsoMappedS3Receiver(t *testing.T) {
 	bck := meta.NewBck("bucket", apc.AWS, cmn.NsGlobal)
 	bmd := newBucketMD()
 	bmd.add(bck, &cmn.Bprops{})
-	bo := newBMDOwnerPrx(cmn.GCO.Get())
+	bo := newBMDOwnerPrx(cmn.GCO.Get(), &owner.pagecache)
 	bo.put(bmd)
 	owner.owner.bmd = bo
 
@@ -406,7 +406,7 @@ func TestLsoRflowAbort(t *testing.T) {
 		p.owner.smap.smap.Store(smap)
 		bmd := newBucketMD()
 		bmd.add(bck, bck.Props)
-		bo := newBMDOwnerPrx(cmn.GCO.Get())
+		bo := newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
 		bo.put(bmd)
 		p.owner.bmd = bo
 		return p
@@ -562,8 +562,11 @@ func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
 	smap.InitDigests()
 	p.owner.smap = &smapOwner{}
 	p.owner.smap.smap.Store(smap)
-	bo := newBMDOwnerPrx(cmn.GCO.Get())
-	bo.put(newBucketMD())
+	bck := meta.NewBck("bucket", apc.AWS, cmn.NsGlobal, &cmn.Bprops{BID: 1})
+	bmd := newBucketMD()
+	bmd.add(bck, bck.Props)
+	bo := newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	bo.put(bmd)
 	p.owner.bmd = bo
 	fixture := newTestPageCache()
 	p.pagecache.m, p.pagecache.tunables = fixture.m, fixture.tunables
@@ -571,7 +574,7 @@ func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
 	c := &lsoCtx{
 		p: p, smap: smap,
 		r:     httptest.NewRequest(http.MethodGet, "/v1/buckets/bucket", http.NoBody),
-		bck:   meta.NewBck("bucket", apc.AWS, cmn.NsGlobal, &cmn.Bprops{BID: 1}),
+		bck:   bck,
 		lsmsg: &apc.LsoMsg{UUID: "Xk3nZq4i1", Flags: apc.LsNBI, Props: "name", PageSize: 2},
 	}
 	c.r.Header.Set(apc.HdrInvName, "inventory-one")

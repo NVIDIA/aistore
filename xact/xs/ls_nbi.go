@@ -425,6 +425,9 @@ func (nbi *nbiCtx) nextPage(msg *apc.LsoMsg, lst *cmn.LsoRes) error {
 	lst.Entries = lst.Entries[:0]
 	lst.ContinuationToken = ""
 
+	if err := nbi.checkInv(); err != nil {
+		return err
+	}
 	if nbi.ufest.Count() == 0 {
 		return nil
 	}

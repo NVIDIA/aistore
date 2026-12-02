@@ -1386,7 +1386,7 @@ func (r *_tcbfin) cb(nl nl.Listener) {
 // create bucket inventory
 //
 
-func (p *proxy) createNBI(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
+func (p *proxy) createNBI(msg *apc.ActMsg, cimsg *apc.CreateNBIMsg, bck *meta.Bck) (string, error) {
 	var (
 		uuid = xact.PrefixInvID + cos.GenUUID()
 		c    = &txnCln{p: p}
@@ -1405,11 +1405,19 @@ func (p *proxy) createNBI(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 
 	// commit
 	xid, _, err := c.commit(bck, c.cmtTout(false))
+	var errP error
+	if cimsg.Force {
+		errP = p.pgcInvalidate(msg.Action, bck, cos.Left(cimsg.Name, c.uuid))
+	}
 	if err != nil {
 		c.bcastAbort(bck, err)
 		return "", err
 	}
 	debug.Assert(xid == c.uuid, xid, " vs ", c.uuid)
+	if errP != nil {
+		err := fmt.Errorf("%s: %s[%s] started, but failed to invalidate cached listings of %s: %v", p, msg.Action, xid, bck.Cname(""), errP)
+		return "", cmn.NewErrHTTP(nil, err, http.StatusInternalServerError)
+	}
 	return xid, nil
 }
 

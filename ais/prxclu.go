@@ -1261,14 +1261,7 @@ func (p *proxy) pgcStop(xargs *xact.ArgsMsg, body []byte) (err error) {
 		owner = psi.ID()
 	}
 
-	args := allocBcArgs()
-	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathDae.S, Body: body}
-	args.to = core.Proxies
-	args.smap = smap
-	// pre-5.3 has no page cache (unknown version, e.g. after reelection, still gets the stop)
-	args.minVer, args.nodeVer = cmn.MinVerPageCache, p.primary().nodeVer
-	results := p.bcastGroup(args)
-	freeBcArgs(args)
+	results := p.pgcBcast(smap, body)
 	for _, res := range results {
 		if res.err == nil {
 			continue
@@ -1283,6 +1276,32 @@ func (p *proxy) pgcStop(xargs *xact.ArgsMsg, body []byte) (err error) {
 	}
 	freeBcastRes(results)
 	return err
+}
+
+// terminate the cached listings of an inventory on all proxies
+func (p *proxy) pgcInvalidate(action string, bck *meta.Bck, invName string) (err error) {
+	p.pagecache.invalidate(action, bck.Bucket(), invName)
+
+	body := cos.MustMarshal(apc.ActMsg{Action: action, Name: invName, Value: bck.Bucket()})
+	results := p.pgcBcast(p.owner.smap.get(), body)
+	for _, res := range results {
+		if res.err != nil && err == nil {
+			err = res.toErr()
+		}
+	}
+	freeBcastRes(results)
+	return err
+}
+
+func (p *proxy) pgcBcast(smap *smapX, body []byte) sliceResults {
+	args := allocBcArgs()
+	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathDae.S, Body: body}
+	args.to = core.Proxies
+	args.smap = smap
+	args.minVer, args.nodeVer = cmn.MinVerPageCache, p.primary().nodeVer
+	results := p.bcastGroup(args)
+	freeBcArgs(args)
+	return results
 }
 
 func (p *proxy) _checkMaint(xargs *xact.ArgsMsg) error {

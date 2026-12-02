@@ -266,7 +266,7 @@ func (p *proxy) pready(smap *smapX, withRR bool /* also check readiness to rebal
 func (p *proxy) Run() error {
 	config := cmn.GCO.Get()
 	p.htrun.initPhase2(config)
-	p.owner.bmd = newBMDOwnerPrx(config)
+	p.owner.bmd = newBMDOwnerPrx(config, &p.pagecache)
 	p.owner.etl = newEtlMDOwnerPrx(config)
 
 	p.owner.bmd.init() // initialize owner and load BMD
@@ -1981,10 +1981,19 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			p.writeErr(w, r, errRemoteOnlyNBI(bck))
 			return
 		}
+		cimsg := &apc.CreateNBIMsg{}
+		if err := cos.MorphMarshal(msg.Value, cimsg); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p, msg.Action, msg.Value, err)
+			return
+		}
+		// create --force: the primary broadcasts page cache invalidation
+		if cimsg.Force && p.forwardCP(w, r, msg, bucket) {
+			return
+		}
 		if err := p.initTrySysBck(w, r, msg, meta.SysBckNBI()); err != nil {
 			return
 		}
-		if xid, err = p.createNBI(msg, bck); err != nil {
+		if xid, err = p.createNBI(msg, cimsg, bck); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
@@ -3185,6 +3194,16 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.pagecache.abort(&xargs)
+	case apc.ActDestroyNBI, apc.ActCreateNBI:
+		if !p.ensureIntraControl(w, r, nil, true /*from primary*/) {
+			return
+		}
+		var bck cmn.Bck
+		if err := cos.MorphMarshal(msg.Value, &bck); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			return
+		}
+		p.pagecache.invalidate(msg.Action, &bck, msg.Name)
 	case apc.ActSetConfig:
 		p.setDaemonConfigMsg(w, r, msg, query)
 	case apc.ActResetConfig:

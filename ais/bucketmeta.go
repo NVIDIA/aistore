@@ -69,6 +69,7 @@ type (
 		sync.Mutex
 	}
 	bmdOwnerPrx struct {
+		pgc *pgc
 		bmdOwnerBase
 		fpath string
 	}
@@ -284,8 +285,14 @@ func (*bmdOwnerBase) persistBytes(payload msPayload, fpath string) (done bool) {
 // bmdOwnerPrx //
 /////////////////
 
-func newBMDOwnerPrx(config *cmn.Config) *bmdOwnerPrx {
-	return &bmdOwnerPrx{fpath: filepath.Join(config.ConfigDir, fname.Bmd)}
+func newBMDOwnerPrx(config *cmn.Config, pgc *pgc) *bmdOwnerPrx {
+	return &bmdOwnerPrx{pgc: pgc, fpath: filepath.Join(config.ConfigDir, fname.Bmd)}
+}
+
+// all proxy BMD updates terminate the listings of removed buckets
+func (bo *bmdOwnerPrx) put(bmd *bucketMD) {
+	bo.bmdOwnerBase.put(bmd)
+	bo.pgc.bmdChanged(bmd)
 }
 
 func (bo *bmdOwnerPrx) init() (prev bool) {

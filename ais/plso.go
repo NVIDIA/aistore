@@ -91,9 +91,19 @@ var _ecntID atomic.Int64
 
 func (c *lsoCtx) writeErr(err error) {
 	c.p.statsT.IncBck(stats.ErrListCount, c.bck.Bucket())
-	if c.s3tok != nil {
-		s3.WriteErr(c.w, c.r, s3.ErrInfo{Err: err})
-	} else {
+	var status int
+	switch {
+	case errors.Is(err, errPgcReplaced):
+		status = http.StatusGone
+	case cos.IsNotExist(err):
+		status = http.StatusNotFound
+	}
+	switch {
+	case c.s3tok != nil:
+		s3.WriteErr(c.w, c.r, s3.ErrInfo{Err: err, Status: status})
+	case status != 0:
+		c.p.writeErr(c.w, c.r, err, status)
+	default:
 		c.p.writeErr(c.w, c.r, err)
 	}
 }
@@ -790,7 +800,9 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 
 	switch {
 	case cached.smap == nil:
-		cached.invName = invName
+		if err := p.pagecache.bind(cached, invName, c.bck, p.owner.bmd); err != nil {
+			return nil, err
+		}
 		cached.orig = apc.LsoMsg{UUID: lsmsg.UUID, Prefix: lsmsg.Prefix, Props: lsmsg.Props, Flags: lsmsg.Flags}
 		cached.init(c.smap, token)
 	case token == cached.prev.token && cached.prev.valid:

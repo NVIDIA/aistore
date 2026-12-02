@@ -509,7 +509,7 @@ func TestPlacementWeightsPre(t *testing.T) {
 			p := &proxy{prim: &primary{}}
 			plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: cmn.VersionAIStore})
 			p.si, p.owner.rmd = m.Primary, &rmdOwner{}
-			p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get())
+			p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
 			p.owner.bmd.put(placementTestBMD(test.override))
 			p.startup.cluster.Store(1)
 			ctx := &smapModifier{pre: p._placementWeightsPre, smap: m,
@@ -867,7 +867,7 @@ func TestPlacementFastKaliveVer(t *testing.T) {
 	m := placementTestSmap()
 	p := plTestProxy()
 	p.si = m.Primary
-	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get())
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
 	p.owner.bmd.put(placementTestBMD(false))
 	si := m.Tmap[plT1]
 

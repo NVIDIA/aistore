@@ -8,6 +8,8 @@ package ais
 import (
 	"container/heap"
 	"container/list"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 	"unsafe"
@@ -50,31 +52,29 @@ import (
 // - terminate:  x-list stop marks the listing without waiting on cached.mu;
 //               requests fail before replay, refill, and returning a page;
 //               the last request removes it (targets reject the stopped UUID)
+// - invalidate: terminate when the inventory is removed or replaced, or the bucket is removed
 //
 // internal terminology:
 // - pin:          retain the listing for an lso (list-objects) request
 // - cut:          minimum of each non-EOF target's highest (ie, lexicographically greatest) buffered object name
 // - probe:        request a minimum-size target page to estimate bytes per entry
 // - refill batch: parallel target requests admitted under one memory reservation
-// - terminated:   listing marked with the abort error until its last lso request exits
+// - terminated:   listing marked with its cause (abort, 404, or 410) until its last lso request exits
 //
 // TODO:
-// 1. terminal invalidation, including queued requests and late refill results:
-//   - create-nbi with the same inventory name
-//   - destroy-inventory
-//   - evict-bucket
-//   - destroy-bucket
-// 2. support lookup by bucket and inventory
-// 3. avoid the broadcast to all proxies
-// 4. observability: consider cache-only pages, refills, eviction reasons, and/or
+// 1. support lookup by bucket and inventory
+// 2. avoid the broadcast to all proxies
+// 3. observability: consider cache-only pages, refills, eviction reasons, and/or
 //    target-global count of all in-flight requests
-// 5. performance: read-ahead (background refill when plenty of memory)
-// 6. housekeeping: review forced GC; optimize
-// 7. stress testing
-// 8. large-cluster bench
-// 9. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
+// 4. performance: read-ahead (background refill when plenty of memory)
+// 5. housekeeping: review forced GC; optimize
+// 6. stress testing
+// 7. large-cluster bench
+// 8. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
 
 const pgcAutoPage = apc.MaxPageSizeAIS // when lsmsg.PageSize == 0
+
+var errPgcReplaced = errors.New("replaced while listing")
 
 // cache policy; byte limits and timers are derived at init
 const (
@@ -104,6 +104,7 @@ type (
 		bck     cmn.Bck    // first page
 		orig    apc.LsoMsg // UUID and immutable values only (see apc.LsoMsg)
 		invName string     // first page's inventory selection
+		bid     uint64     // first page's bucket ID
 		cursor  string     // continuation token returned with the last page
 		last    string     // last returned name (across pages)
 		working int64      // current response while assembling a page
@@ -316,12 +317,12 @@ func (pgc *pgc) abort(xargs *xact.ArgsMsg) (n int) {
 	}
 	pgc.mu.Lock()
 	if xargs.ID != "" {
-		if cached := pgc.m[xargs.ID]; cached != nil && pgc.terminate(cached) {
+		if cached := pgc.m[xargs.ID]; cached != nil && pgc.terminate(cached, errUserStop(cached)) {
 			n++
 		}
 	} else {
 		for _, cached := range pgc.m {
-			if (xargs.Bck.IsEmpty() || xargs.Bck.Equal(&cached.bck)) && pgc.terminate(cached) {
+			if (xargs.Bck.IsEmpty() || xargs.Bck.Equal(&cached.bck)) && pgc.terminate(cached, errUserStop(cached)) {
 				n++
 			}
 		}
@@ -333,11 +334,90 @@ func (pgc *pgc) abort(xargs *xact.ArgsMsg) (n int) {
 	return n
 }
 
-func (pgc *pgc) terminate(cached *pgcXact) bool {
+// terminate the listings of a removed or replaced inventory
+func (pgc *pgc) invalidate(action string, bck *cmn.Bck, invName string) {
+	debug.Assert(action == apc.ActDestroyNBI || action == apc.ActCreateNBI, action)
+	var n int
+	pgc.mu.Lock()
+	for _, cached := range pgc.m {
+		if !bck.Equal(&cached.bck) {
+			continue
+		}
+		var replaced bool
+		switch action {
+		case apc.ActCreateNBI:
+			replaced = cached.invName == "" || cached.invName == invName
+		case apc.ActDestroyNBI:
+			if invName != "" && cached.invName != "" && cached.invName != invName {
+				continue
+			}
+		}
+		what := fmt.Sprintf("inventory %q", cached.invName)
+		if cached.invName == "" {
+			what = "inventory of " + cached.bck.Cname("")
+		}
+		var cause error
+		if replaced {
+			cause = fmt.Errorf("%s was %w (restart the listing)", what, errPgcReplaced)
+		} else {
+			cause = cos.NewErrNotFoundFmt(nil, "%s not found (removed while listing)", what)
+		}
+		if pgc.terminate(cached, cause) {
+			n++
+		}
+	}
+	pgc.mu.Unlock()
+	if n > 0 {
+		nlog.Infoln("page cache:", action, bck.Cname(""), "[", invName, "] terminated", n, "listing(s)")
+	}
+}
+
+func (pgc *pgc) bind(cached *pgcXact, invName string, bck *meta.Bck, bo bmdOwner) (err error) {
+	pgc.mu.Lock()
+	cached.invName, cached.bid = invName, bck.Props.BID
+	if props, present := bo.get().Get(bck); !present || props.BID != cached.bid {
+		pgc.rmBck(cached)
+		err = cached.cause
+	}
+	pgc.mu.Unlock()
+	return err
+}
+
+// terminate the listings of each bucket that the new BMD removed
+func (pgc *pgc) bmdChanged(bmd *bucketMD) {
+	var n int
+	pgc.mu.Lock()
+	for _, cached := range pgc.m {
+		if cached.bid == 0 {
+			continue
+		}
+		if props, present := bmd.Get((*meta.Bck)(&cached.bck)); present && props.BID == cached.bid {
+			continue
+		}
+		if pgc.rmBck(cached) {
+			n++
+		}
+	}
+	pgc.mu.Unlock()
+	if n > 0 {
+		nlog.Infoln("page cache:", bmd.String(), "terminated", n, "listing(s)")
+	}
+}
+
+// under pgc.mu
+func (pgc *pgc) rmBck(cached *pgcXact) bool {
+	return pgc.terminate(cached, cos.NewErrNotFoundFmt(nil, "bucket %s was removed while listing", cached.bck.Cname("")))
+}
+
+func errUserStop(cached *pgcXact) error {
+	return cmn.NewErrAborted(xact.Cname(apc.ActList, cached.uuid), "", cmn.ErrXactUserAbort)
+}
+
+func (pgc *pgc) terminate(cached *pgcXact, cause error) bool {
 	if cached.cause != nil {
 		return false
 	}
-	cached.cause = cmn.NewErrAborted(xact.Cname(apc.ActList, cached.uuid), "", cmn.ErrXactUserAbort)
+	cached.cause = cause
 	if cached.lsoReqs == 0 {
 		pgc.integrate(mono.NanoTime())
 		pgc.remove(cached)
@@ -540,9 +620,11 @@ func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT, optional bool) (count int
 	size := cached.memSize()
 	pgc.mu.Lock()
 	debug.Assert(pgc.m[cached.uuid] == cached && cached.lsoReqs > 0)
-	if err = cached.cause; err == nil {
+	if cached.cause == nil {
 		now := pgc.charge(cached, size)
 		count, pageSize, reserved = pgc.plan(cached, tgts, now, optional)
+	} else {
+		err = cached.cause
 	}
 	pgc.mu.Unlock()
 	return

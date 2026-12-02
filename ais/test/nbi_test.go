@@ -1465,8 +1465,6 @@ func _checkNames(t *testing.T, exp, got []string, after, via string) {
 
 // create-inventory --force (remove and replace an existing inventory)
 func TestInventoryReplace(t *testing.T) {
-	// TODO -- FIXME: invalidate proxy-cached pages when an inventory is replaced.
-	t.Skipf("skipping %s: inventory replacement requires a focused page-cache fix", t.Name())
 	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck})
 
 	var (
@@ -1597,6 +1595,37 @@ func TestInventoryReplace(t *testing.T) {
 		r.create(t, invName)
 		r.listAll(t, invName)
 	})
+
+	primaryOwner := smap.CountActivePs() < 2
+	t.Run("terminate-rm", func(t *testing.T) {
+		invName := "inv-term-rm-" + cos.GenTie()
+		r.create(t, invName)
+		msg := r.startOwned(t, invName, smap, primaryOwner)
+		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		r.checkTerm(t, invName, msg, "'not found'", cmn.IsStatusNotFound)
+	})
+	t.Run("terminate-force", func(t *testing.T) {
+		oldInv, newInv := "inv-term-old-"+cos.GenTie(), "inv-term-new-"+cos.GenTie()
+		r.create(t, oldInv)
+		msg := r.startOwned(t, oldInv, smap, primaryOwner)
+		r.create(t, newInv)
+		r.checkTerm(t, oldInv, msg, "'not found'", cmn.IsStatusNotFound)
+	})
+	t.Run("terminate-same-name", func(t *testing.T) {
+		invName := "inv-term-same-" + cos.GenTie()
+		r.create(t, invName)
+		msg := r.startOwned(t, invName, smap, primaryOwner)
+		r.create(t, invName)
+		r.checkTerm(t, invName, msg, "'gone'", cmn.IsStatusGone)
+		r.listAll(t, invName)
+	})
+	t.Run("terminate-evict", func(t *testing.T) {
+		invName := "inv-term-evict-" + cos.GenTie()
+		r.create(t, invName)
+		msg := r.startOwned(t, invName, smap, primaryOwner)
+		tools.EvictRemoteBucket(t, r.bp.URL, m.bck, false /*keepMD*/)
+		r.checkTerm(t, invName, msg, "'not found'", cmn.IsStatusNotFound)
+	})
 }
 
 func TestInventoryListAbort(t *testing.T) {
@@ -1706,16 +1735,21 @@ func (r *_nbiReplace) startOwned(t *testing.T, invName string, smap *meta.Smap, 
 }
 
 func (r *_nbiReplace) checkAborted(t *testing.T, invName string, msg *apc.LsoMsg) {
+	r.checkTerm(t, invName, msg, "ErrAborted", func(err error) bool {
+		herr := cmn.AsErrHTTP(err)
+		return herr != nil && herr.TypeCode == "ErrAborted"
+	})
+	r.listAll(t, invName)
+}
+
+func (r *_nbiReplace) checkTerm(t *testing.T, invName string, msg *apc.LsoMsg, expect string, cond func(error) bool) {
 	retry := *msg
 	retry.ContinuationToken = ""
-	for _, lsmsg := range []*apc.LsoMsg{&retry, msg} {
+	for _, lsmsg := range []*apc.LsoMsg{msg, &retry} {
 		token := lsmsg.ContinuationToken
 		_, err := r.list(lsmsg, invName)
-		herr := cmn.AsErrHTTP(err)
-		tassert.Fatalf(t, herr != nil && herr.TypeCode == "ErrAborted",
-			"listing %s (token %q) after the stop: expecting ErrAborted, got: %v", msg.UUID, token, err)
+		tassert.Fatalf(t, cond(err), "listing %s (token %q): expecting %s, got: %v", msg.UUID, token, expect, err)
 	}
-	r.listAll(t, invName)
 }
 
 func (r *_nbiReplace) create(t *testing.T, invName string) {

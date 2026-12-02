@@ -132,23 +132,32 @@ func (p *proxy) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bck
 	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
 		return
 	}
+	if p.forwardCP(w, r, am.msg, bck.Name) {
+		return
+	}
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: r.Method, Path: r.URL.Path, Body: am.body}
 	args.req.Query = bck.AddToQuery(nil)
 	args.timeout = 2*cmn.Rom.MaxKeepalive() + cmn.Rom.CplaneOperation()
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
+	var err error
 	for _, res := range results {
-		if res.err == nil {
-			continue
+		if res.err != nil {
+			err = res.toErr()
+			break
 		}
-		err := res.toErr()
-		freeBcastRes(results)
+	}
+	freeBcastRes(results)
+
+	if errP := p.pgcInvalidate(am.msg.Action, bck, am.msg.Name); err == nil {
+		err = errP
+	}
+	if err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
 	nlog.Infoln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]")
-	freeBcastRes(results)
 }
 
 //

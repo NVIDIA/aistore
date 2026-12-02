@@ -337,17 +337,15 @@ The owner proxy retains one cached listing per list-objects UUID, including all 
 * **EOF:** return an empty continuation token and retain the final reply for retries, including a valid empty reply. EOF listings follow the same idle, budget, and memory-pressure eviction policy as other listings.
 * **Evict and rebuild:** eviction removes the entire cached listing, including unread queues and the replay reply. A later request with that UUID rebuilds at the client's token using the target seek path. Proxy restart or a different owner proxy likewise loses the cached state.
 * **Terminate:** stopping the x-list (e.g. `ais stop list JOB_ID`) terminates the cached listing on all proxies. Queued requests, retries, and late refill results fail with the abort error, and the last in-flight request removes the listing. Targets reject a later request with that UUID while the x-list remains in their job history, including an x-list that finished on idle before the stop. A stop has no effect on a listing that is neither cached nor in the job history of the targets.
+* **Terminal invalidation:** the following events terminate the affected listings on all proxies:
+  * removing an NBI (404)
+  * creating an NBI with `--force` (410 if the inventory name is the same or the listing names no inventory, 404 otherwise)
+  * evicting the bucket, unless with `--keep-md` (404)
+  * destroying the bucket (404)
+
+  The primary runs `ais nbi rm` and `ais nbi create --force`, then invalidates the cached listings on all active proxies (other proxies forward these requests to the primary). If an active proxy does not get the invalidation, the command fails, but `ais nbi create --force` still runs the job and names it in the error. For a bucket eviction or removal, each proxy terminates the affected listings when it applies the new bucket metadata (BMD).
 
 Idle expiration is measured from the last release; it is an eligibility threshold, not an exact removal deadline. See [Proxy cache memory](#proxy-cache-memory) for trimming and housekeeping intervals.
-
-**Pending terminal invalidation:** cache eviction and reset currently allow a listing to restart. The following events must instead terminate the affected listings, including queued requests, retained replies, and in-flight refill results:
-
-* creating an NBI with the same inventory name;
-* removing an NBI;
-* evicting the bucket;
-* destroying the bucket.
-
-These cache hooks are not implemented yet. They require lookup by inventory. Current target-side inventory checks alone do not invalidate replies already held by the proxy.
 
 ### Proxy cache memory
 
@@ -486,7 +484,7 @@ That is why several options that make sense for a live list request do **not** m
 
 `ais nbi rm` fails with a conflict (409) while a `create-inventory` job runs for the same bucket. Targets that finished the job can remove their part of the inventory before the others return 409. Wait for the job to finish, then run `ais nbi rm` again.
 
-If an inventory is removed or replaced while a listing reads it (e.g. `ais nbi create --force` or `ais nbi rm`), a target detects the change when it opens an inventory chunk that it has not cached. Proxy queues and replay replies can still serve pages before that check; a fully buffered listing may finish without another target call. See the pending terminal hooks in [Proxy cache lifecycle](#proxy-cache-lifecycle). If the inventory is replaced, wait for the `create-inventory` job to finish, then start a new listing.
+If an inventory is removed or replaced while a listing reads it (e.g. `ais nbi create --force` or `ais nbi rm`), the listing fails (see Terminal invalidation in [Proxy cache lifecycle](#proxy-cache-lifecycle)). If the inventory is replaced, wait for the `create-inventory` job to finish, then start a new listing.
 
 In short, NBI is optimized for fast, repeated listing of a previously captured bucket snapshot.
 
