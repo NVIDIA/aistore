@@ -42,6 +42,15 @@ RUN case "${GO_VERSION}" in \
 ENV PATH="/usr/local/go/bin:${PATH}"
 ENV GOBIN="/bin"
 
+# Install Rust, rustfmt, and Clippy
+ENV RUSTUP_HOME=/usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo
+ENV PATH="${CARGO_HOME}/bin:${PATH}"
+RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
+  && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+    --default-toolchain 1.100.0 --component rustfmt --component clippy \
+  && rm /tmp/rustup-init.sh
+
 # Install `uv` and multiple Python versions for testing
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 RUN uv python install 3.10 3.11 3.12 3.13 3.14 3.15 \
