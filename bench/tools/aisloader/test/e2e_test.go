@@ -210,6 +210,20 @@ func TestAISLoaderCleanup(t *testing.T) {
 		if runner.created {
 			tools.CreateBucket(t, runner.proxyURL, runner.bck, nil, false)
 		}
+
+		const seedCount = 3
+		seeded := runner.rootPrefix + "/seeded"
+		_, _, err := tools.PutRandObjs(tools.PutObjectsArgs{
+			Context:   t.Context(),
+			ProxyURL:  runner.proxyURL,
+			Bck:       runner.bck,
+			ObjPath:   seeded,
+			ObjCnt:    seedCount,
+			ObjSize:   cos.KiB,
+			FixedSize: true,
+		})
+		tassert.CheckFatal(t, err)
+
 		args := append(slices.Clone(runner.baseArgs),
 			"-subdir="+runner.rootPrefix,
 			"-duration=10s",
@@ -230,10 +244,53 @@ func TestAISLoaderCleanup(t *testing.T) {
 			t.Run(strings.Join(flags, ","), func(t *testing.T) {
 				cmdArgs := append(slices.Clone(args), flags...)
 				output, err := runner.exec(t, "cleanup-repeatable-existing", time.Minute, cmdArgs...)
-				tassert.Fatalf(t, err != nil && strings.Contains(string(output), "PUT object names can repeat across runs"),
-					"expected cleanup rejection, got err=%v\n%s", err, output)
+				tassert.Fatalf(t, err == nil, "aisloader failed: %v\n%s", err, output)
+
+				const wantWarn = "Warning: PUT object names can repeat across runs"
+				tassert.Fatalf(t, strings.Contains(string(output), wantWarn), "missing %q:\n%s", wantWarn, output)
+				wantCleanupWarn := "Cleanup deletes any objects those PUTs overwrite in " + runner.bck.Cname("") + "."
+				tassert.Fatalf(t, strings.Contains(string(output), wantCleanupWarn), "missing %q:\n%s", wantCleanupWarn, output)
+
+				bp := tools.BaseAPIParams(runner.proxyURL)
+				result, err := api.ListObjects(bp, runner.bck, &apc.LsoMsg{Prefix: runner.rootPrefix + "/"}, api.ListArgs{})
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, len(result.Entries) == seedCount, "expected %d seeded objects, got %d", seedCount, len(result.Entries))
+				for _, entry := range result.Entries {
+					tassert.Fatalf(t, strings.HasPrefix(entry.Name, seeded+"/"), "run-created object survived cleanup: %s", entry.Name)
+				}
 			})
 		}
+
+		t.Run("Overwrite With -randomname=false", func(t *testing.T) {
+			const maxPuts = 10
+			args := []string{
+				"-subdir="+runner.rootPrefix,
+				"-randomname=false",
+				"-pctput=100",
+				"-maxputs="+strconv.Itoa(maxPuts),
+				"-minsize=1KiB",
+				"-maxsize=1KiB",
+			}
+
+			report := runner.run(t, "populate-repeatable", time.Minute, time.Minute, false, args...)
+			assertOperation(t, "PUT", report.Put)
+			before, err := tools.ListObjectNames(runner.proxyURL, runner.bck, runner.rootPrefix+"/", 0, false)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(before) == seedCount+maxPuts, "expected %d objects before overwrite, got %d", seedCount+maxPuts, len(before))
+
+			// overwrite previous run and verify cleanup
+			report = runner.run(t, "overwrite-cleanup", time.Minute, time.Minute, true, args...)
+			assertOperation(t, "overwrite PUT", report.Put)
+			tassert.Fatalf(t, report.Put.Count == maxPuts, "expected %d overwrite PUTs, got %d", maxPuts, report.Put.Count)
+
+			// only the seeded objects remain
+			remaining, err := tools.ListObjectNames(runner.proxyURL, runner.bck, runner.rootPrefix+"/", 0, false)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(remaining) == seedCount, "expected %d seeded objects, got %d", seedCount, len(remaining))
+			for _, name := range remaining {
+				tassert.Fatalf(t, strings.HasPrefix(name, seeded+"/"), "overwritten object survived cleanup: %s", name)
+			}
+		})
 	})
 }
 

@@ -263,13 +263,20 @@ func Start(version, buildtime string) (err error) {
 	if err := setupBucket(runParams, &created); err != nil {
 		return err
 	}
-	// a bucket created by this run is destroyed as a whole - no need to track names
-	if runParams.cleanUp.Val && !created {
-		if len(repeatFlags) > 0 {
-			return fmt.Errorf("'-cleanup=true' with existing bucket %s is incompatible with %s: PUT object names can repeat across runs",
-				runParams.bck.Cname(""), strings.Join(repeatFlags, ", "))
+	if !created {
+		if runParams.putPct > 0 && runParams.subDir == "" {
+			fmt.Fprintln(os.Stderr, "Warning: use '-subdir' with an unused prefix to keep this run's PUTs separate from existing objects.")
 		}
-		putNames = []string{}
+		if len(repeatFlags) > 0 {
+			fmt.Fprintf(os.Stderr, "Warning: PUT object names can repeat across runs with %s and overwrite existing objects.\n", strings.Join(repeatFlags, ", "))
+			if runParams.cleanUp.Val {
+				fmt.Fprintf(os.Stderr, "Cleanup deletes any objects those PUTs overwrite in %s.\n", runParams.bck.Cname(""))
+			}
+		}
+		// a bucket created by this run is destroyed as a whole - no need to track names
+		if runParams.cleanUp.Val {
+			putNames = []string{}
+		}
 	}
 
 	if isDirectS3() {

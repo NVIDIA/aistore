@@ -363,7 +363,7 @@ The above will run for two hours or until it writes around 4GB data into the buc
 
 ### Write vs Read
 
-You can choose a percentage of writing (versus reading) by setting the option `-pctput=<put percentage>`.
+You can choose a percentage of writing (versus reading) by setting the option `-pctput=<put percentage>`. It is recommended to set `-subdir` with an unused prefix whenever a run generates objects in an existing bucket.
 
 Example with a mixed PUT=30% and GET=70% load:
 
@@ -470,7 +470,9 @@ $ aisloader -bucket=ais://abc -duration 1h -pctput=30 -cleanup=true
 
 The first line in this example above fills the bucket "abc" with 16MiB of random data. The latter uses existing data to test mixed read/write performance for 1 hour, and then removes the objects it wrote.
 
-Objects the run did not PUT are preserved. When the benchmark bucket already exists and the workload has PUTs, `-cleanup=true` is incompatible with options that make object names repeat across runs: `-randomname=false`, `-loadernum`, `-loaderidhashlen`, or a non-zero `-seed`. PUT "updates" (`-pctupdate`) overwrite existing objects but are not deleted on cleanup.
+By default, aisloader generates 32-character random names for PUTs. Reusing a non-zero `-seed` can repeat those names across runs. With `-randomname=false`, a positive `-loadernum`, or a positive `-loaderidhashlen`, aisloader generates hexadecimal names from a counter.
+
+**Warning:** A PUT with a repeatable name can overwrite a matching object in an existing bucket. With `-cleanup=true`, aisloader warns and continues, then deletes the objects it PUT, including any it overwrote. Cleanup preserves unrelated objects and skips PUT updates (`-pctupdate`).
 
 To destroy a bucket, use `ais bucket rm <BUCKET>`. Alternatively, to empty a bucket, use `ais object rm <BUCKET> --all`.
 
