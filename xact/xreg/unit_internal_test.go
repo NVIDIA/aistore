@@ -517,3 +517,29 @@ func TestBriefHistoryRetention(t *testing.T) {
 	check(batch, true)
 	tassert.Fatalf(t, r.finDelta.Load() == 0, "brief history drained but cleanup still armed")
 }
+
+// user stop of an x-list that finished on idle
+func TestStopFinishedBrief(t *testing.T) {
+	TestReset()
+	old := hk.OldAgeXshortV + hk.OldAgeXstopped
+	e := newFakeEntry(apc.ActList)
+	x := &historyXact{XactMock: e.Get().(*mock.XactMock), end: time.Now().Add(-old)}
+	x.SetStopping()
+	dreg.entries.mtx.Lock()
+	dreg.entries._add(&historyEntry{Renewable: e, xctn: x})
+	dreg.entries.mtx.Unlock()
+
+	DoAbort(&Flt{ID: x.ID(), Kind: apc.ActList}, cmn.ErrXactUserAbort)
+	tassert.Fatalf(t, dreg.entries.findStopped(x.ID()) == x, "%s: expecting stopped", x.ID())
+
+	dreg.finDelta.Inc()
+	dreg.hkPruneActive(mono.NanoTime())
+	tassert.Fatalf(t, dreg.entries.findStopped(x.ID()) == x, "%s: removed before hk.OldAgeXstopped since the stop", x.ID())
+
+	dreg.entries.stopped[x] = time.Now().Add(-old)
+	dreg.finDelta.Inc()
+	dreg.hkPruneActive(mono.NanoTime())
+	found, err := dreg.getXact(x.ID())
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, found == nil && len(dreg.entries.stopped) == 0, "%s: expecting removed with its stop record", x.ID())
+}

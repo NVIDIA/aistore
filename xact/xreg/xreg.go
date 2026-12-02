@@ -103,9 +103,10 @@ type (
 	}
 
 	entries struct {
-		active   []Renewable // accepting work; stopping and finished entries are lazily pruned by hkPruneActive
-		roActive []Renewable // read-only copy; reused by the single `periodic` caller (see getAllRunning)
-		all      []Renewable // running and finished, in chronological order (superset of `active`)
+		active   []Renewable             // accepting work; stopping and finished entries are lazily pruned by hkPruneActive
+		roActive []Renewable             // read-only copy; reused by the single `periodic` caller (see getAllRunning)
+		all      []Renewable             // running and finished, in chronological order (superset of `active`)
+		stopped  map[core.Xact]time.Time // user stop time of finished brief entries (see findStopped)
 		mtx      sync.RWMutex
 	}
 	// xaction factories (by kind) and entries; finished entries are lazily
@@ -139,6 +140,7 @@ func newRegistry() (r *registry) {
 			all:      make([]Renewable, 0, initialCap),
 			active:   make([]Renewable, 0, initialCapActive),
 			roActive: make([]Renewable, 0, initialCapROActive),
+			stopped:  make(map[core.Xact]time.Time),
 		},
 		bckXacts:    make(map[string]Renewable, 32),
 		nonbckXacts: make(map[string]Renewable, 32),
@@ -152,7 +154,7 @@ func newRegistry() (r *registry) {
 // - Finished `Brief` entries become eligible after hk.OldAgeXshort (hk.OldAgeXshortV
 //   at V(4, ModXs)) and are removed by hkPruneActive, independently of keepOldThreshold.
 // - Brief entries stopped by user stay for hk.OldAgeXstopped (at least): renew by ID
-//   refuses to restart them (see _renewLocked).
+//   refuses to restart them (see _renewLocked), including those stopped after finishing.
 // - Other finished entries become eligible after hk.OldAgeX; hkDelOld removes
 //   the oldest eligible entries while preserving keepOldThreshold non-brief
 //   entries, including running and stopping ones. This is not a hard cap.
@@ -297,6 +299,17 @@ func AbortKind(err error, kind string) {
 func AbortByNewReb(err error) { dreg.abort(&abortArgs{err: err, newreb: true}) }
 
 func DoAbort(flt *Flt, err error) {
+	if !cmn.IsUserAbort(err) {
+		doAbort(flt, err)
+		return
+	}
+	dreg.renewMtx.Lock()
+	doAbort(flt, err)
+	dreg.entries.markStopped(flt)
+	dreg.renewMtx.Unlock()
+}
+
+func doAbort(flt *Flt, err error) {
 	switch {
 	case flt.ID != "":
 		xctn, errV := dreg.getXact(flt.ID)
@@ -485,11 +498,15 @@ func (r *registry) hkPruneActive(now int64) time.Duration {
 			continue
 		}
 		xage := age
-		if cmn.IsUserAbort(xctn.AbortErr()) {
+		if e.isStopped(xctn) {
 			xage = max(age, hk.OldAgeXstopped)
 		}
 		// (zero EndTime: stopping, not yet finished)
-		if et := xctn.EndTime(); !et.IsZero() && tnow.Sub(et) >= xage {
+		et := xctn.EndTime()
+		if st, ok := e.stopped[xctn]; ok && !et.IsZero() && st.After(et) {
+			et = st
+		}
+		if !et.IsZero() && tnow.Sub(et) >= xage {
 			toRemove = append(toRemove, entry)
 		} else {
 			pending = true
@@ -613,13 +630,33 @@ func (e *entries) findStopped(uuid string) core.Xact {
 	defer e.mtx.RUnlock()
 	for i := len(e.all) - 1; i >= 0; i-- {
 		if xctn := e.all[i].Get(); xctn != nil && xctn.ID() == uuid {
-			if cmn.IsUserAbort(xctn.AbortErr()) {
+			if e.isStopped(xctn) {
 				return xctn
 			}
 			return nil
 		}
 	}
 	return nil
+}
+
+// under rlock
+func (e *entries) isStopped(xctn core.Xact) bool {
+	if _, ok := e.stopped[xctn]; ok {
+		return true
+	}
+	return cmn.IsUserAbort(xctn.AbortErr())
+}
+
+func (e *entries) markStopped(flt *Flt) {
+	now := time.Now()
+	e.mtx.Lock()
+	for _, entry := range e.all {
+		xctn := entry.Get()
+		if xctn.IsDone() && !xctn.IsAborted() && xact.Table[xctn.Kind()].Brief && flt.Matches(xctn) {
+			e.stopped[xctn] = now
+		}
+	}
+	e.mtx.Unlock()
 }
 
 // internal use, special case: Flt{Kind: kind}; NOTE: the caller must take rlock
@@ -677,6 +714,9 @@ func (e *entries) del(toRemove []Renewable) {
 	matches := func(entry Renewable) bool { _, ok := tmp[entry]; return ok }
 	e.all = slices.DeleteFunc(e.all, matches)
 	e.active = slices.DeleteFunc(e.active, matches)
+	for entry := range tmp {
+		delete(e.stopped, entry.Get())
+	}
 }
 
 // shrink only when the excess is large, so that steady-state churn does not re-allocate

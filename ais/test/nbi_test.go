@@ -1599,6 +1599,74 @@ func TestInventoryReplace(t *testing.T) {
 	})
 }
 
+func TestInventoryListAbort(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck})
+
+	var (
+		smap = tools.GetClusterMap(t, tools.GetPrimaryURL())
+		m    = &ioContext{
+			t:      t,
+			num:    12*smap.CountActiveTs() + 1,
+			bck:    cliBck,
+			prefix: "nbi-abort-" + cos.GenTie() + "/",
+		}
+		r       = &_nbiReplace{m: m, bp: tools.BaseAPIParams()}
+		invName = "inv-abort-" + cos.GenTie()
+	)
+	_nbiIniCln(t, m.bck)
+	m.init(true /*cleanup*/)
+	m.remotePuts(true /*evict*/)
+	r.create(t, invName)
+
+	owners := []bool{true}
+	if smap.CountActivePs() >= 2 {
+		owners = append(owners, false)
+	}
+	for _, primaryOwner := range owners {
+		t.Run(fmt.Sprintf("by-uuid/primary-owner=%t", primaryOwner), func(t *testing.T) {
+			msg := r.startOwned(t, invName, smap, primaryOwner)
+			tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList}))
+			r.checkAborted(t, invName, msg)
+		})
+	}
+	t.Run("by-kind-and-bucket", func(t *testing.T) {
+		msg := r.startOwned(t, invName, smap, smap.CountActivePs() < 2)
+		tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{Kind: apc.ActList, Bck: m.bck}))
+		r.checkAborted(t, invName, msg)
+	})
+	t.Run("after-target-idle", func(t *testing.T) {
+		msg := r.startOwned(t, invName, smap, smap.CountActivePs() < 2)
+		idle := tools.GetClusterConfig(t).Lso.IdleTime.D()
+		xargs := &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList, Timeout: 3 * idle}
+		_, err := api.WaitForSnaps(r.bp, xargs, func(snaps xact.MultiSnap) (bool, bool, error) {
+			return allTargetsFinished(snaps, smap.CountActiveTs()), false, nil
+		})
+		tassert.CheckFatal(t, err)
+		tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList}))
+		r.checkAborted(t, invName, msg)
+	})
+	t.Run("live-listing", func(t *testing.T) {
+		msg := &apc.LsoMsg{Prefix: m.prefix, Props: apc.GetPropsName, PageSize: 4}
+		lst, err := api.ListObjectsPage(r.bp, m.bck, msg, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, lst.ContinuationToken != "", "expecting more than one page")
+		tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList}))
+		_, err = api.ListObjectsPage(r.bp, m.bck, msg, api.ListArgs{})
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr != nil && herr.TypeCode == "ErrAborted",
+			"listing %s (token %q) after the stop: expecting ErrAborted, got: %v", msg.UUID, msg.ContinuationToken, err)
+	})
+	t.Run("unknown-provider", func(t *testing.T) {
+		msg := r.startOwned(t, invName, smap, smap.CountActivePs() < 2)
+		err := api.AbortXaction(r.bp, &xact.ArgsMsg{Kind: apc.ActList, Bck: cmn.Bck{Provider: "unknown"}})
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest && strings.Contains(herr.Message, "invalid backend provider"),
+			"expecting 400 invalid backend provider, got: %v", err)
+		_, err = r.list(msg, invName)
+		tassert.CheckFatal(t, err)
+	})
+}
+
 // TestInventoryReplace helpers
 type _nbiReplace struct {
 	m  *ioContext
@@ -1612,6 +1680,42 @@ func (r *_nbiReplace) lsmsg() *apc.LsoMsg {
 func (r *_nbiReplace) list(msg *apc.LsoMsg, invName string) (*cmn.LsoRes, error) {
 	args := api.ListArgs{Header: http.Header{apc.HdrInvName: []string{invName}}}
 	return api.ListObjectsPage(r.bp, r.m.bck, msg, args)
+}
+
+// listing UUID owned by the primary or by another proxy
+func ownedUUID(t *testing.T, smap *meta.Smap, primaryOwner bool) string {
+	for {
+		uuid := cos.GenUUID()
+		owner, err := smap.HrwProxyTask(uuid)
+		tassert.CheckFatal(t, err)
+		if (owner.ID() == smap.Primary.ID()) == primaryOwner {
+			tlog.Logfln("listing %s: owner %s (primary %s)", uuid, owner.StringEx(), smap.Primary.StringEx())
+			return uuid
+		}
+	}
+}
+
+// start a multi-page listing owned by the primary or by another proxy
+func (r *_nbiReplace) startOwned(t *testing.T, invName string, smap *meta.Smap, primaryOwner bool) *apc.LsoMsg {
+	msg := r.lsmsg()
+	msg.UUID = ownedUUID(t, smap, primaryOwner)
+	lst, err := r.list(msg, invName)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, lst.ContinuationToken != "", "expecting more than one page")
+	return msg
+}
+
+func (r *_nbiReplace) checkAborted(t *testing.T, invName string, msg *apc.LsoMsg) {
+	retry := *msg
+	retry.ContinuationToken = ""
+	for _, lsmsg := range []*apc.LsoMsg{&retry, msg} {
+		token := lsmsg.ContinuationToken
+		_, err := r.list(lsmsg, invName)
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr != nil && herr.TypeCode == "ErrAborted",
+			"listing %s (token %q) after the stop: expecting ErrAborted, got: %v", msg.UUID, token, err)
+	}
+	r.listAll(t, invName)
 }
 
 func (r *_nbiReplace) create(t *testing.T, invName string) {

@@ -1182,6 +1182,11 @@ func (h *htrun) bcastNodes(bargs *bcastArgs) sliceResults {
 			if !bargs.ignoreMaintenance && si.InMaintOrDecomm() {
 				continue
 			}
+			if bargs.minVer != "" && bargs.nodeVer != nil {
+				if ver := bargs.nodeVer(si.ID()); ver != "" && !cos.VersionAtLeast(ver, bargs.minVer) {
+					continue
+				}
+			}
 			wg.Add(1)
 			go f(si)
 		}

@@ -3134,6 +3134,16 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 
 	// (II) miscellaneous
 	switch msg.Action {
+	case apc.ActXactStop:
+		if !p.ensureIntraControl(w, r, nil, true /*from primary*/) {
+			return
+		}
+		var xargs xact.ArgsMsg
+		if err := cos.MorphMarshal(msg.Value, &xargs); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			return
+		}
+		p.pagecache.abort(&xargs)
 	case apc.ActSetConfig:
 		p.setDaemonConfigMsg(w, r, msg, query)
 	case apc.ActResetConfig:

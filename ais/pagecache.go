@@ -25,6 +25,7 @@ import (
 	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/sys"
+	"github.com/NVIDIA/aistore/xact"
 )
 
 // proxy page cache: [x-list UUID, target] => queued pages
@@ -46,27 +47,32 @@ import (
 // - trim:       requests and HK evict idle listings in bounded passes, oldest released first
 //               (after 3 × lso.idle_time, over budget, or under memory pressure)
 // - post evict: rebuild at the client's token
+// - terminate:  x-list stop marks the listing without waiting on cached.mu;
+//               requests fail before replay, refill, and returning a page;
+//               the last request removes it (targets reject the stopped UUID)
 //
 // internal terminology:
 // - pin:          retain the listing for an lso (list-objects) request
 // - cut:          minimum of each non-EOF target's highest (ie, lexicographically greatest) buffered object name
 // - probe:        request a minimum-size target page to estimate bytes per entry
 // - refill batch: parallel target requests admitted under one memory reservation
+// - terminated:   listing marked with the abort error until its last lso request exits
 //
 // TODO:
 // 1. terminal invalidation, including queued requests and late refill results:
-//   - x-list abort
 //   - create-nbi with the same inventory name
+//   - destroy-inventory
 //   - evict-bucket
 //   - destroy-bucket
 // 2. support lookup by bucket and inventory
-// 3. observability: consider cache-only pages, refills, eviction reasons, and/or
+// 3. avoid the broadcast to all proxies
+// 4. observability: consider cache-only pages, refills, eviction reasons, and/or
 //    target-global count of all in-flight requests
-// 4. performance: read-ahead (background refill when plenty of memory)
-// 5. housekeeping: review forced GC; optimize
-// 6. stress testing
-// 7. large-cluster bench
-// 8. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
+// 5. performance: read-ahead (background refill when plenty of memory)
+// 6. housekeeping: review forced GC; optimize
+// 7. stress testing
+// 8. large-cluster bench
+// 9. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
 
 const pgcAutoPage = apc.MaxPageSizeAIS // when lsmsg.PageSize == 0
 
@@ -110,6 +116,7 @@ type (
 		}
 		// protected by pgc.mu; callers pin before acquiring mu
 		uuid     string
+		cause    error
 		idle     *list.Element
 		atime    int64 // mono; refreshed on release
 		charged  int64
@@ -186,17 +193,16 @@ func (pgc *pgc) interval() time.Duration {
 	return pgc.tunables.idle / 2
 }
 
-func (pgc *pgc) get(uuid string) (cached *pgcXact) {
+func (pgc *pgc) get(uuid string, bck *cmn.Bck) (cached *pgcXact) {
 	pgc.mu.Lock()
 	cached = pgc.m[uuid]
 	if cached == nil {
 		pgc.integrate(mono.NanoTime())
-		cached = &pgcXact{uuid: uuid, cnt: &pgc.cnt}
+		cached = &pgcXact{uuid: uuid, bck: cmn.Bck{Name: bck.Name, Provider: bck.Provider, Ns: bck.Ns}, cnt: &pgc.cnt}
 		pgc.account(cached, cached.memSize())
 		pgc.m[uuid] = cached
-	} else if cached.idle != nil {
-		pgc.idle.Remove(cached.idle)
-		cached.idle = nil
+	} else {
+		pgc.unqueue(cached)
 	}
 	cached.lsoReqs++ // pin before waiting on cached.mu
 	pgc.mu.Unlock()
@@ -212,7 +218,7 @@ func (pgc *pgc) put(cached *pgcXact, size int64) {
 	cached.lsoReqs--
 	cached.atime = now
 	if cached.lsoReqs == 0 {
-		if cached.evict {
+		if cached.evict || cached.cause != nil {
 			pgc.remove(cached)
 		} else {
 			cached.idle = pgc.idle.PushBack(cached)
@@ -285,13 +291,65 @@ func (pgc *pgc) charge(cached *pgcXact, size int64) (now int64) {
 
 func (pgc *pgc) remove(cached *pgcXact) {
 	debug.Assert(cached.lsoReqs == 0 && cached.reserved == 0 && pgc.m[cached.uuid] == cached)
+	pgc.unqueue(cached)
+	pgc.cnt.discarded.Add(cached.pending())
+	pgc.bytes -= cached.charged
+	delete(pgc.m, cached.uuid)
+}
+
+// under pgc.mu
+func (pgc *pgc) unqueue(cached *pgcXact) {
 	if cached.idle != nil {
 		pgc.idle.Remove(cached.idle)
 		cached.idle = nil
 	}
-	pgc.cnt.discarded.Add(cached.pending())
-	pgc.bytes -= cached.charged
-	delete(pgc.m, cached.uuid)
+}
+
+// stop by UUID or by x-list kind (compare with xreg.DoAbort)
+func pgcStops(xargs *xact.ArgsMsg) bool {
+	return xargs.Kind == apc.ActList || (xargs.Kind == "" && xargs.ID != "")
+}
+
+func (pgc *pgc) abort(xargs *xact.ArgsMsg) (n int) {
+	if !pgcStops(xargs) {
+		return 0
+	}
+	pgc.mu.Lock()
+	if xargs.ID != "" {
+		if cached := pgc.m[xargs.ID]; cached != nil && pgc.terminate(cached) {
+			n++
+		}
+	} else {
+		for _, cached := range pgc.m {
+			if (xargs.Bck.IsEmpty() || xargs.Bck.Equal(&cached.bck)) && pgc.terminate(cached) {
+				n++
+			}
+		}
+	}
+	pgc.mu.Unlock()
+	if n > 0 {
+		nlog.Infoln("page cache:", xargs.String(), "terminated", n, "listing(s)")
+	}
+	return n
+}
+
+func (pgc *pgc) terminate(cached *pgcXact) bool {
+	if cached.cause != nil {
+		return false
+	}
+	cached.cause = cmn.NewErrAborted(xact.Cname(apc.ActList, cached.uuid), "", cmn.ErrXactUserAbort)
+	if cached.lsoReqs == 0 {
+		pgc.integrate(mono.NanoTime())
+		pgc.remove(cached)
+	}
+	return true
+}
+
+func (pgc *pgc) terminated(cached *pgcXact) (cause error) {
+	pgc.mu.Lock()
+	cause = cached.cause
+	pgc.mu.Unlock()
+	return cause
 }
 
 func (pgc *pgc) budget(grade load.Load) int64 {
@@ -378,10 +436,14 @@ func (cached *pgcXact) init(smap *smapX, token string) {
 
 // discard cached pages and restart from the client's last delivered token
 func (cached *pgcXact) reset(smap *smapX, token string) {
+	cached.drop()
+	cached.init(smap, token)
+}
+
+func (cached *pgcXact) drop() {
 	cached.cnt.discarded.Add(cached.pending())
 	cached.prev.token, cached.prev.entries, cached.prev.bytes = "", nil, 0
 	cached.prev.size, cached.prev.valid = 0, false
-	cached.init(smap, token)
 }
 
 // conservative retained-size estimate; shared strings and replayed entries may be counted twice
@@ -474,12 +536,14 @@ func (cached *pgcXact) exhausted() (exhausted []*pgcT) {
 }
 
 // reserve one batch of target requests while holding cached.mu; no network calls under pgc.mu
-func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT, optional bool) (count int, pageSize, reserved int64) {
+func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT, optional bool) (count int, pageSize, reserved int64, err error) {
 	size := cached.memSize()
 	pgc.mu.Lock()
 	debug.Assert(pgc.m[cached.uuid] == cached && cached.lsoReqs > 0)
-	now := pgc.charge(cached, size)
-	count, pageSize, reserved = pgc.plan(cached, tgts, now, optional)
+	if err = cached.cause; err == nil {
+		now := pgc.charge(cached, size)
+		count, pageSize, reserved = pgc.plan(cached, tgts, now, optional)
+	}
 	pgc.mu.Unlock()
 	return
 }

@@ -752,7 +752,7 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 		p       = c.p
 		lsmsg   = c.lsmsg
 		token   = lsmsg.ContinuationToken
-		cached  = p.pagecache.get(lsmsg.UUID)
+		cached  = p.pagecache.get(lsmsg.UUID, c.bck.Bucket())
 		want    = int(lsmsg.PageSize)
 		invName = c.r.Header.Get(apc.HdrInvName)
 	)
@@ -766,15 +766,20 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 		cached.mu.Unlock()
 	}()
 
+	// fail queued requests and retries of a terminated listing (before replay)
+	if err := p.pagecache.terminated(cached); err != nil {
+		return nil, err
+	}
+
 	// may have waited on cached.mu: never compare (or reset) against an older Smap
 	c.smap = p.owner.smap.get()
 
 	// same listing: same bucket and immutable values (see apc.LsoMsg)
+	if !c.bck.Eq(&cached.bck) {
+		return nil, fmt.Errorf("%s: listing %q: bucket cannot change between pages (%s vs %s)",
+			apc.BadLsoRequest, lsmsg.UUID, c.bck.Cname(""), cached.bck.Cname(""))
+	}
 	if cached.smap != nil {
-		if !c.bck.Eq(&cached.bck) {
-			return nil, fmt.Errorf("%s: listing %q: bucket cannot change between pages (%s vs %s)",
-				apc.BadLsoRequest, lsmsg.UUID, c.bck.Cname(""), cached.bck.Cname(""))
-		}
 		if err := cached.orig.CheckImmutable(lsmsg); err != nil {
 			return nil, err
 		}
@@ -785,8 +790,7 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 
 	switch {
 	case cached.smap == nil:
-		cached.bck, cached.invName = c.bck.Clone(), invName
-		cached.bck.Props = nil // only name, provider, and namespace are used
+		cached.invName = invName
 		cached.orig = apc.LsoMsg{UUID: lsmsg.UUID, Prefix: lsmsg.Prefix, Props: lsmsg.Props, Flags: lsmsg.Flags}
 		cached.init(c.smap, token)
 	case token == cached.prev.token && cached.prev.valid:
@@ -810,6 +814,12 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 
 	c.cached = cached
 	out, err := c.nbiPage(want)
+
+	// discard late refill results and partial output of a terminated listing
+	if cause := p.pagecache.terminated(cached); cause != nil {
+		cached.cnt.discarded.Add(int64(len(out)))
+		return nil, cause
+	}
 	if err != nil {
 		cached.cnt.discarded.Add(int64(len(out)))
 		cached.reset(c.smap, token) // queued requests must not inherit partially consumed output
@@ -885,11 +895,11 @@ func (c *lsoCtx) nbiRefillBatches(tgts []*pgcT, optional bool) error {
 		cached = c.cached
 	)
 	for len(tgts) > 0 {
-		count, pageSize, reserved := pgc.reserve(cached, tgts, optional)
-		if count == 0 {
-			return nil
+		count, pageSize, reserved, err := pgc.reserve(cached, tgts, optional)
+		if err != nil || count == 0 {
+			return err
 		}
-		err := c.fillNBI(tgts[:count], pageSize)
+		err = c.fillNBI(tgts[:count], pageSize)
 		pgc.release(cached, reserved)
 		if err != nil {
 			return err

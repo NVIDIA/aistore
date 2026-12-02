@@ -51,6 +51,7 @@ const (
 	MinVerPlacement        = "5.2" // weighted Smap and bucket placement overrides
 	MinVerBsummPerTarget   = "5.2" // per-target bucket summary (apc.BsummCtrlMsg.PerTarget; proxy-side)
 	MinVerBackendOnDemand  = "5.3" // on_demand field in cluster config and BMD
+	MinVerPageCache        = "5.3" // proxy page cache (NBI listing)
 )
 
 // NOTE: for (local) LOM meta-versions, see core/lom*

@@ -336,17 +336,18 @@ The owner proxy retains one cached listing per list-objects UUID, including all 
 * **Release:** reconcile memory and drop the pin while still holding the listing mutex. The last request makes the listing idle, or removes it if retention was refused. A listing marked for removal stays reachable until its last in-flight request exits, so queued requests cannot create a second mutable listing for the same UUID.
 * **EOF:** return an empty continuation token and retain the final reply for retries, including a valid empty reply. EOF listings follow the same idle, budget, and memory-pressure eviction policy as other listings.
 * **Evict and rebuild:** eviction removes the entire cached listing, including unread queues and the replay reply. A later request with that UUID rebuilds at the client's token using the target seek path. Proxy restart or a different owner proxy likewise loses the cached state.
+* **Terminate:** stopping the x-list (e.g. `ais stop list JOB_ID`) terminates the cached listing on all proxies. Queued requests, retries, and late refill results fail with the abort error, and the last in-flight request removes the listing. Targets reject a later request with that UUID while the x-list remains in their job history, including an x-list that finished on idle before the stop. A stop has no effect on a listing that is neither cached nor in the job history of the targets.
 
 Idle expiration is measured from the last release; it is an eligibility threshold, not an exact removal deadline. See [Proxy cache memory](#proxy-cache-memory) for trimming and housekeeping intervals.
 
-**Pending terminal invalidation:** cache eviction and reset currently allow a listing to restart. The following four events must instead terminate the affected listings, including queued requests, retained replies, and in-flight refill results:
+**Pending terminal invalidation:** cache eviction and reset currently allow a listing to restart. The following events must instead terminate the affected listings, including queued requests, retained replies, and in-flight refill results:
 
-* aborting the x-list;
 * creating an NBI with the same inventory name;
+* removing an NBI;
 * evicting the bucket;
 * destroying the bucket.
 
-These cache hooks are not implemented yet. They require lookup by bucket and inventory, accounting for all in-flight requests, and preventing a terminated UUID from replaying or restarting after its cached pages are removed. Current target-side abort and inventory checks alone do not invalidate replies already held by the proxy.
+These cache hooks are not implemented yet. They require lookup by inventory. Current target-side inventory checks alone do not invalidate replies already held by the proxy.
 
 ### Proxy cache memory
 
@@ -382,7 +383,7 @@ page-cache[pages=35 tcalls=18 discarded=28000 listings=0 bytes=0 peak=4795959 ki
 * `tcalls`: actual list requests sent to targets, including probes and optional refills. For a fixed active target count, compare with `pages` × targets as the cost without the cache. The difference can be negative for short or abandoned listings.
 
 * `discarded`: fetched entries never returned, counted on reset or eviction, including partial output abandoned after a later refill fails. Dropping a retained replay copy does not count entries already returned to the client.
-* `listings`, `bytes`, `peak`: cached listings (active, idle, or at EOF), current and peak accounted memory.
+* `listings`, `bytes`, `peak`: cached listings (active, idle, at EOF, or terminated), current and peak accounted memory.
 * `kib-sec`: accounted memory integrated over time, in KiB × seconds. The increase between two samples divided by elapsed seconds gives average accounted KiB over that interval.
 
 These are estimates, rather than hard heap limits: entry strings can exceed previous observations and response decoding allocates before the actual size is known. If even one minimum-size page cannot fit, a foreground request still makes progress: it fetches minimum-size pages from all exhausted targets in parallel and retires its state on release. The client-requested output page can also exceed the cache allowance. Background refill remains a subsequent optimization.

@@ -1189,6 +1189,18 @@ func (p *proxy) xstop(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
 
 	xargs.Kind, _ = xact.GetKindName(xargs.Kind) // display name => kind
 
+	if !xargs.Bck.IsEmpty() {
+		np, err := cmn.NormalizeProvider(xargs.Bck.Provider)
+		if err != nil {
+			p.writeErrf(w, r, "%v: %s", err, xargs.String())
+			return
+		}
+		xargs.Bck.Provider = np
+		if xargs.Bck.IsRemoteAIS() {
+			xargs.Bck.Ns.UUID = p.a2u(xargs.Bck.Ns.UUID)
+		}
+	}
+
 	// note: of all xaction kinds only rebalance can have a "valid rebalance ID" (see `cos.GenUUID`)
 	// make an exception for rebalance: assign its kind to reinforce maintenance check below
 	if xargs.Kind == "" && xact.IsValidRebID(xargs.ID) {
@@ -1209,19 +1221,68 @@ func (p *proxy) xstop(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
 	}
 
 	body := cos.MustMarshal(apc.ActMsg{Action: msg.Action, Value: xargs})
+
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathXactions.S, Body: body}
 	args.to = core.Targets
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
 
+	var err error
 	for _, res := range results {
 		if res.err != nil {
-			p.writeErr(w, r, res.toErr())
+			err = res.toErr()
 			break
 		}
 	}
 	freeBcastRes(results)
+
+	if pgcStops(&xargs) {
+		if errP := p.pgcStop(&xargs, body); err == nil {
+			err = errP
+		}
+	}
+	if err != nil {
+		p.writeErr(w, r, err)
+	}
+}
+
+func (p *proxy) pgcStop(xargs *xact.ArgsMsg, body []byte) (err error) {
+	var (
+		owner string
+		smap  = p.owner.smap.get()
+	)
+	p.pagecache.abort(xargs)
+	if xargs.ID != "" {
+		psi, errV := smap.HrwProxyTask(xargs.ID)
+		if errV != nil {
+			return errV
+		}
+		owner = psi.ID()
+	}
+
+	args := allocBcArgs()
+	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathDae.S, Body: body}
+	args.to = core.Proxies
+	args.smap = smap
+	// pre-5.3 has no page cache (unknown version, e.g. after reelection, still gets the stop)
+	args.minVer, args.nodeVer = cmn.MinVerPageCache, p.primary().nodeVer
+	results := p.bcastGroup(args)
+	freeBcArgs(args)
+	for _, res := range results {
+		if res.err == nil {
+			continue
+		}
+		if xargs.ID == "" || res.si.ID() == owner {
+			if err == nil {
+				err = res.toErr()
+			}
+		} else {
+			nlog.Warningln(p.String(), "failed to stop", xargs.String(), "on", res.si.StringEx()+":", res.err)
+		}
+	}
+	freeBcastRes(results)
+	return err
 }
 
 func (p *proxy) _checkMaint(xargs *xact.ArgsMsg) error {

@@ -35,6 +35,7 @@ import (
 	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools/tassert"
+	"github.com/NVIDIA/aistore/xact"
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/tinylib/msgp/msgp"
@@ -817,6 +818,117 @@ func TestNbiCounters(t *testing.T) {
 	tassert.Fatalf(t, cnt.discarded.Load() == pending, "discarded=%d, expected %d", cnt.discarded.Load(), pending)
 }
 
+// x-list stop fails the in-flight and queued requests and discards late target replies
+func TestNbiAbort(t *testing.T) {
+	c, calls := newTestNbiContext(t)
+	var (
+		fixture = g.client.control.Transport
+		arrived = make(chan struct{}, 8)
+		resume  = make(chan struct{})
+	)
+	client := &http.Client{Timeout: time.Minute, Transport: lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		arrived <- struct{}{}
+		<-resume
+		return fixture.RoundTrip(r)
+	})}
+	g.client.control, g.client.controlLong, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client, client
+
+	var (
+		pgc  = &c.p.pagecache
+		uuid = c.lsmsg.UUID
+		errs = make(chan error, 2)
+	)
+	go nbiRequest(c, errs)
+	<-arrived
+	go nbiRequest(c, errs)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		pgc.mu.Lock()
+		reqs := pgc.m[uuid].lsoReqs
+		pgc.mu.Unlock()
+		if reqs == 2 {
+			break
+		}
+		tassert.Fatalf(t, time.Now().Before(deadline), "second request did not queue")
+		time.Sleep(time.Millisecond)
+	}
+
+	n := pgc.abort(&xact.ArgsMsg{ID: uuid, Kind: apc.ActList})
+	tassert.Fatalf(t, n == 1, "terminated %d listings", n)
+	close(resume)
+
+	for range 2 {
+		err := <-errs
+		tassert.Fatalf(t, cmn.IsErrAborted(err), "expected abort, got %v", err)
+	}
+	inflight := int32(len(c.smap.Tmap))
+	tassert.Fatalf(t, calls.Load() == inflight, "target calls: %d, expected %d", calls.Load(), inflight)
+	tassert.Fatalf(t, pgc.reserved == 0, "terminated refill retained reservations")
+	tassert.Fatalf(t, pgc.m[uuid] == nil && pgc.bytes == 0, "last request did not remove the terminated listing")
+	checkPageCacheAccounting(t, pgc)
+}
+
+func nbiRequest(c *lsoCtx, errs chan<- error) {
+	ctx, msg := *c, *c.lsmsg
+	ctx.lsmsg = &msg
+	_, err := ctx.lsNBI()
+	errs <- err
+}
+
+// stop by UUID, by kind, and by kind & bucket
+func TestPageCacheAbortScope(t *testing.T) {
+	var (
+		pgc  = newTestPageCache()
+		bckA = cmn.Bck{Name: "a", Provider: apc.AWS}
+		bckB = cmn.Bck{Name: "b", Provider: apc.AWS}
+	)
+	for _, id := range []string{"a1", "a2", "b1"} {
+		bck := &bckA
+		if id[0] == 'b' {
+			bck = &bckB
+		}
+		cached := pgc.get(id, bck)
+		cached.mu.Lock()
+		cached.tgts = []*pgcT{{pages: []*cmn.LsoRes{{Entries: cmn.LsoEntries{{Name: "x"}}}}}}
+		pgc.put(cached, cached.memSize())
+		cached.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		xargs xact.ArgsMsg
+		n     int
+	}{
+		{xact.ArgsMsg{Kind: apc.ActPrefetchObjects}, 0},
+		{xact.ArgsMsg{ID: "a1", Kind: apc.ActPrefetchObjects}, 0},
+		{xact.ArgsMsg{ID: "a1"}, 1},
+		{xact.ArgsMsg{ID: "a1", Kind: apc.ActList}, 0},
+		{xact.ArgsMsg{Kind: apc.ActList, Bck: bckB}, 1},
+		{xact.ArgsMsg{Kind: apc.ActList}, 1},
+	} {
+		n := pgc.abort(&tc.xargs)
+		tassert.Fatalf(t, n == tc.n, "%s: terminated %d, expected %d", tc.xargs.String(), n, tc.n)
+	}
+	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.idle.Len() == 0, "idle terminated listings were not removed")
+	tassert.Fatalf(t, pgc.cnt.discarded.Load() == 3, "discarded=%d", pgc.cnt.discarded.Load())
+
+	cached := pgc.get("a3", &bckA)
+	cached.mu.Lock()
+	cached.tgts = []*pgcT{{esize: 1024}}
+	n := pgc.abort(&xact.ArgsMsg{Kind: apc.ActList, Bck: bckA})
+	count, _, reserved, err := pgc.reserve(cached, cached.tgts, false /*optional*/)
+	tassert.Fatalf(t, n == 1 && cmn.IsErrAborted(err) && count == 0 && reserved == 0 && pgc.reserved == 0,
+		"refill admitted after the stop: n=%d count=%d reserved=%d err=%v", n, count, reserved, err)
+	pgc.put(cached, cached.memSize())
+	cached.mu.Unlock()
+	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "pinned listing was not removed by its last request")
+
+	early := cos.GenUUID()
+	for _, xargs := range []xact.ArgsMsg{{ID: early}, {ID: early, Kind: apc.ActList}} {
+		n := pgc.abort(&xargs)
+		tassert.Fatalf(t, n == 0 && pgc.m[xargs.ID] == nil, "%s: added a terminated listing", xargs.String())
+	}
+	checkPageCacheAccounting(t, pgc)
+}
+
 //
 // page cache ---------------------------------------------------------------------------------------
 //
@@ -940,11 +1052,14 @@ func checkPageCacheAccounting(t *testing.T, pgc *pgc) {
 	for _, cached := range pgc.m {
 		total += cached.charged
 		reserved += cached.reserved
-		if cached.lsoReqs == 0 {
+		switch {
+		case cached.lsoReqs > 0:
+			tassert.Fatalf(t, cached.idle == nil, "active listing entered eviction queue")
+		case cached.cause != nil:
+			tassert.Fatalf(t, false, "terminated listing outlived its last request")
+		default:
 			idle++
 			tassert.Fatalf(t, cached.idle != nil, "idle listing missing from eviction queue")
-		} else {
-			tassert.Fatalf(t, cached.idle == nil, "active listing entered eviction queue")
 		}
 	}
 	tassert.Fatalf(t, total == pgc.bytes && pgc.bytes >= 0, "accounted %d bytes, expected %d", pgc.bytes, total)
@@ -954,8 +1069,8 @@ func checkPageCacheAccounting(t *testing.T, pgc *pgc) {
 
 func TestPageCacheLifetime(t *testing.T) {
 	pgc := newTestPageCache()
-	active := pgc.get("active")
-	queued := pgc.get("active")
+	active := pgc.get("active", &cmn.Bck{})
+	queued := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, active == queued && active.lsoReqs == 2, "queued request must pin the same listing")
 	active.mu.Lock()
 	pgc.housekeep(mono.NanoTime() + int64(2*pgc.tunables.idle)) // must not wait on active.mu
@@ -964,12 +1079,12 @@ func TestPageCacheLifetime(t *testing.T) {
 	pgc.put(active, active.memSize())
 	active.mu.Unlock()
 	tassert.Fatalf(t, pgc.m["active"] == queued && queued.lsoReqs == 1, "evicted listing lost its queued request")
-	next := pgc.get("active")
+	next := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, next == queued, "created a second mutable listing for the same UUID")
 	putTestPageCache(pgc, next)
 	putTestPageCache(pgc, queued)
 	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "evicted listing was retained")
-	replacement := pgc.get("active")
+	replacement := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, replacement != active, "evicted listing was reused")
 	putTestPageCache(pgc, replacement)
 	checkPageCacheAccounting(t, pgc)
@@ -993,7 +1108,7 @@ func TestPageCacheReservationsConcurrent(t *testing.T) {
 	for _, id := range []string{"one", "two"} {
 		wg.Go(func() {
 			for range 100 {
-				cached := pgc.get(id)
+				cached := pgc.get(id, &cmn.Bck{})
 				cached.mu.Lock()
 				if len(cached.tgts) == 0 {
 					cached.tgts = []*pgcT{{esize: 1024}}

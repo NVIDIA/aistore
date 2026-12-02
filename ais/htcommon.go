@@ -123,6 +123,9 @@ type (
 		allAtOnce         bool           // launch every destination without the intra-cluster broadcast limit
 		ignoreMaintenance bool           // do not skip nodes in maintenance mode
 		noResults         bool           // ignore results
+
+		minVer  string                  // skip peers known to be older (see cmn.MinVer*)
+		nodeVer func(sid string) string // peer version lookup for minVer ("" if unknown)
 	}
 
 	networkHandler struct {
