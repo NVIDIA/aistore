@@ -1,6 +1,7 @@
 // Package apc_test: tests for API control messages and constants.
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package apc_test
 

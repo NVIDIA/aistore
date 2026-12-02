@@ -1,6 +1,7 @@
 // Package integration contains AIStore integration tests.
 /*
- * Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 

@@ -1,6 +1,7 @@
 // Package meta: cluster-level metadata
 /*
- * Copyright (c) 2018-2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 //msgp:shim cos.BitFlags as:uint64 using:(uint64)/cos.BitFlags
 package meta

@@ -1,6 +1,7 @@
 // Package binpack provides primitives to pack and unpack binary intra-cluster messages
 /*
- * Copyright (c) 2018-2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package binpack
 

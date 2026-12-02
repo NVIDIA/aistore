@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Python script designed to analyze and amalgamate the data from
 AIS Loader-generated files into a cohesive report
@@ -6,8 +10,6 @@ Example Usage:
 python consolidate_results.py output/get_batch/ais-bench-1MiB/16 get_batch
 python consolidate_results.py output/get/ais-bench-1MiB
 python consolidate_results.py output/put/ais-bench-1MiB put
-
-Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
 """
 
 import os

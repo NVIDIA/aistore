@@ -1,6 +1,7 @@
 // Package certloader loads and reloads X.509 certs.
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package certloader
 

@@ -2,7 +2,8 @@
 
 // Package tracing offers support for distributed tracing utilizing OpenTelemetry (OTEL).
 /*
- * Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tracing
 

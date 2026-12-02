@@ -1,7 +1,8 @@
 //nolint:usetesting // need mkdir(dir = bdir)
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 

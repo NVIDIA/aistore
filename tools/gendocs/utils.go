@@ -1,6 +1,8 @@
 // Package main provides utility functions for the AIStore API documentation generator.
-//
-// Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
 package main
 
 import (

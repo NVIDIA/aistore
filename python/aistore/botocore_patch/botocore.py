@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 """
 Allow use of Amazon's boto3 and botocore libraries with AIStore.

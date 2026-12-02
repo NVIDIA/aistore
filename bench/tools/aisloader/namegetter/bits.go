@@ -1,6 +1,7 @@
 // Package namegetter is a utility to provide random object and archived file names to aisloader
 /*
- * Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package namegetter
 

@@ -1,6 +1,7 @@
 // Package lstat compares access(), stat() and lstat() (syscall) latencies
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 
 // # Generate files prior to running this one, e.g.:

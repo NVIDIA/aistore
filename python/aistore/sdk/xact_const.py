@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 # Mirror of the Go xaction kind table (`xact/api_table.go`): kind constants
 # plus the idle/known sets and predicates used by Job.wait() dispatch.

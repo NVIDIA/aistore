@@ -1,6 +1,7 @@
 // Package nstlvl is intended to measure impact (or lack of thereof) of POSIX directory nesting on random read performance.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package nstlvl
 

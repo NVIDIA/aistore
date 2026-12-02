@@ -2,7 +2,8 @@
 
 // Package test_test provides E2E tests of the aisloader binary against a running cluster
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package test_test
 
