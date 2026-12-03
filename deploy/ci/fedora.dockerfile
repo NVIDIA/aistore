@@ -1,4 +1,4 @@
-FROM quay.io/podman/stable:latest
+FROM quay.io/podman/stable:v6.2.1
 
 # Resolve the latest patch at build time
 ARG GO_VERSION=1.27
