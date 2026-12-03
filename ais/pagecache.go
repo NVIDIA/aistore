@@ -151,9 +151,7 @@ type (
 		pages     atomic.Int64 // pages served, including replays
 		tcalls    atomic.Int64 // target calls (refills)
 		discarded atomic.Int64 // entries fetched and never returned (reset, eviction)
-		// housekeeper only
-		lastLog   int64 // mono
-		lastStats pgcStats
+		logged    cos.StatsLog[pgcStats]
 	}
 	pgcStats struct {
 		pages, tcalls, discarded    int64
@@ -171,8 +169,8 @@ func (pt *pgcTunables) init(config *cmn.Config) {
 	*pt = pgcTunables{evict: pgcEvictPass}
 	pt.idle = pgcIdleMult * config.Lso.IdleTime.D()
 	pt.check = config.Periodic.StatsTime.D()
-	pt.log = config.Log.StatsTime.D()
-	debug.Assert(pt.idle > 0 && pt.check > 0 && pt.log > 0)
+	pt.log = config.Log.StatsIval()
+	debug.Assert(pt.idle > 0 && pt.check > 0)
 }
 
 func (pgc *pgc) init() {
@@ -352,11 +350,7 @@ func (pgc *pgc) housekeep(now int64) time.Duration {
 	if grade == load.Critical {
 		oom.FreeToOS(true)
 	}
-	logIval := pgc.tunables.log
-	if cmn.Rom.V(5, cos.ModAIS) {
-		logIval = pgc.interval()
-	}
-	if pgc.cnt.logDue(now, logIval, &stats) {
+	if _, ok := pgc.cnt.logged.Due(now, pgc.tunables.log, cmn.Rom.V(5, cos.ModAIS), func() pgcStats { return stats }); ok {
 		nlog.Infoln(stats.String())
 	}
 	if pending {
@@ -663,18 +657,6 @@ func (pgc *pgc) snapshot() pgcStats {
 	}
 }
 
-// emit only changed values, at most once per interval
-func (c *pgcCounters) logDue(now int64, interval time.Duration, stats *pgcStats) bool {
-	if c.lastLog != 0 && time.Duration(now-c.lastLog) < interval {
-		return false
-	}
-	if *stats == c.lastStats {
-		return false
-	}
-	c.lastStats, c.lastLog = *stats, now
-	return true
-}
-
 // pgcStats.String() order
 var pgcStatNames = [...]string{
 	"pages", "tcalls", "discarded", "listings", "bytes", "peak", "kib-sec",
@@ -684,17 +666,5 @@ func (s *pgcStats) String() string {
 	vals := [len(pgcStatNames)]int64{
 		s.pages, s.tcalls, s.discarded, s.listings, s.bytes, s.peak, s.kibs,
 	}
-	var sb cos.SB
-	sb.Init(len("page-cache[]") + len(pgcStatNames)*24)
-	sb.WriteString("page-cache[")
-	for i, name := range pgcStatNames {
-		if i > 0 {
-			sb.WriteUint8(' ')
-		}
-		sb.WriteString(name)
-		sb.WriteUint8('=')
-		sb.WriteInt64(vals[i])
-	}
-	sb.WriteUint8(']')
-	return sb.String()
+	return cos.StatsLine("page-cache", pgcStatNames[:], vals[:])
 }

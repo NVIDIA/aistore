@@ -1051,12 +1051,16 @@ func TestPageCacheLogDue(t *testing.T) {
 		now   = int64(time.Hour)
 		ival  = time.Minute
 	)
-	tassert.Fatalf(t, !cnt.logDue(now, ival, &stats), "empty stats logged")
+	logDue := func(now int64) bool {
+		_, ok := cnt.logged.Due(now, ival, false, func() pgcStats { return stats })
+		return ok
+	}
+	tassert.Fatalf(t, !logDue(now), "empty stats logged")
 	stats.pages = 1
-	tassert.Fatalf(t, cnt.logDue(now, ival, &stats), "first change not logged")
+	tassert.Fatalf(t, logDue(now), "first change not logged")
 	stats.pages = 2
-	tassert.Fatalf(t, !cnt.logDue(now+int64(ival)-1, ival, &stats), "logged before interval elapsed")
-	tassert.Fatalf(t, cnt.logDue(now+int64(ival), ival, &stats), "change not logged after interval")
-	tassert.Fatalf(t, !cnt.logDue(now+int64(time.Hour), ival, &stats), "unchanged stats logged")
+	tassert.Fatalf(t, !logDue(now+int64(ival)-1), "logged before interval elapsed")
+	tassert.Fatalf(t, logDue(now+int64(ival)), "change not logged after interval")
+	tassert.Fatalf(t, !logDue(now+int64(time.Hour)), "unchanged stats logged")
 	tassert.Fatalf(t, strings.HasPrefix(stats.String(), "page-cache[pages=2 tcalls=0 discarded=0 "), "unexpected %s", stats.String())
 }

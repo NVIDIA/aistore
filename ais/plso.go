@@ -246,7 +246,7 @@ func (c *lsoCtx) owner() (psi *meta.Snode, err error) {
 	c.newls = lsmsg.UUID == ""
 	if c.newls {
 		if c.s3tok == nil && lsmsg.ContinuationToken != "" {
-			cmn.SparseWarn(cos.ModAIS, _ecntID.Inc(), p, apc.ActList, bck.Cname(""),
+			cos.SparseWarn(cmn.Rom.V(5, cos.ModAIS), _ecntID.Inc(), p, apc.ActList, bck.Cname(""),
 				"continuation token without UUID: starting a new listing (note: retain LsoMsg.UUID across pages)")
 		}
 		lsmsg.UUID = cos.GenUUID()

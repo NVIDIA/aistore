@@ -252,7 +252,7 @@ func (hb *HdbBatcher) send(g *hdbGroup) {
 		hb.cnt.throttled.Add(int64(len(g.ents)))
 		if !hb.isStrict() {
 			n := hb.cnt.ndropped.Inc()
-			cmn.SparseWarn(hb.mod, n, hb.logHdr, apc.HdbTag, "dropped", len(g.ents), "objects at Critical load [ groups:", n, "]")
+			cos.SparseWarn(cmn.Rom.V(5, hb.mod), n, hb.logHdr, apc.HdbTag, "dropped", len(g.ents), "objects at Critical load [ groups:", n, "]")
 			hb.drop(g)
 			return
 		}
@@ -348,7 +348,7 @@ func (s *hdbSender) skip(n int) bool {
 	case !s.smap.CompareTargets(cur):
 		hb.cnt.smapChanged.Add(int64(n))
 		cnt := hb.cnt.nchanged.Inc()
-		cmn.SparseWarn(hb.mod, cnt, hb.logHdr, apc.HdbTag, "targets changed:", s.smap.StringEx(), "=>", cur.StringEx(),
+		cos.SparseWarn(cmn.Rom.V(5, hb.mod), cnt, hb.logHdr, apc.HdbTag, "targets changed:", s.smap.StringEx(), "=>", cur.StringEx(),
 			"[ skipped:", n, "objects, groups:", cnt, "]")
 	default:
 		s.smap = cur // same targets
@@ -381,7 +381,7 @@ func (s *hdbSender) batch(ents []HdbEnt, tsi *meta.Snode) {
 	resp, err := T.HeadBatchT2T(req, tsi)
 	if err != nil {
 		if cmn.IsErrHdbUnsupported(err) {
-			cmn.SparseWarn(hb.mod, nb, hb.logHdr, tsi.StringEx(), apc.HdbTag, "of", len(ents),
+			cos.SparseWarn(cmn.Rom.V(5, hb.mod), nb, hb.logHdr, tsi.StringEx(), apc.HdbTag, "of", len(ents),
 				"unsupported:", err, "[ falling back to per-object HEAD ]")
 			s.fallback(ents, tsi)
 			return
@@ -394,7 +394,7 @@ func (s *hdbSender) batch(ents []HdbEnt, tsi *meta.Snode) {
 		} else {
 			hb.cnt.unanswered.Add(int64(len(ents)))
 		}
-		cmn.SparseWarn(hb.mod, nb, hb.logHdr, tsi.StringEx(), apc.HdbTag, "of", len(ents),
+		cos.SparseWarn(cmn.Rom.V(5, hb.mod), nb, hb.logHdr, tsi.StringEx(), apc.HdbTag, "of", len(ents),
 			tag, err, "[ no per-object fallback ]")
 		cause := err.Error()
 		for i := range ents {

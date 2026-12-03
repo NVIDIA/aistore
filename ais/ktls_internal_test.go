@@ -1441,35 +1441,32 @@ func TestKTLSTxCounters(t *testing.T) {
 }
 
 func TestKTLSTxLogInterval(t *testing.T) {
-	tassert.Errorf(t, ktlsLogInterval > 2*ktlsVerboseLogInterval,
-		"ktlsLogInterval = %s vs ktlsVerboseLogInterval = %s", ktlsLogInterval, ktlsVerboseLogInterval)
-
+	const ival = 10 * time.Minute
 	var counters ktlsCounters
 	now := int64(time.Hour)
-	tassert.Errorf(t, counters.logDue(now, ktlsLogInterval) == nil, "empty counters produced a summary")
+	tassert.Errorf(t, testktlsDue(&counters, now, ival) == nil, "empty counters produced a summary")
 	counters.armed.Add(1)
-	stats := counters.logDue(now, ktlsLogInterval)
+	stats := testktlsDue(&counters, now, ival)
 	tassert.Fatalf(t, stats != nil && stats.armed == 1, "first changed summary was suppressed")
-	for _, elapsed := range []time.Duration{ktlsLogInterval, time.Hour, 30 * 24 * time.Hour} {
-		tassert.Errorf(t, counters.logDue(now+int64(elapsed), ktlsLogInterval) == nil, "unchanged counters logged after %s", elapsed)
+	for _, elapsed := range []time.Duration{ival, time.Hour, 30 * 24 * time.Hour} {
+		tassert.Errorf(t, testktlsDue(&counters, now+int64(elapsed), ival) == nil, "unchanged counters logged after %s", elapsed)
 	}
-	tassert.Errorf(t, counters.lastLog.Load() == now, "suppressed summary advanced the last-log timestamp")
 
 	// High event counts must not bypass the clock. Changing the interval
 	// uses the timestamp of the last emitted summary.
 	counters.armed.Store(1 << 30)
-	tassert.Errorf(t, counters.logDue(now+int64(ktlsLogInterval)-1, ktlsLogInterval) == nil, "summary before interval elapsed")
-	tassert.Errorf(t, counters.logDue(now+int64(ktlsVerboseLogInterval)-1, ktlsVerboseLogInterval) == nil, "verbose summary too early")
-	stats = counters.logDue(now+int64(ktlsVerboseLogInterval), ktlsVerboseLogInterval)
-	tassert.Fatalf(t, stats != nil && stats.armed == 1<<30, "verbose interval ignored")
+	tassert.Errorf(t, testktlsDue(&counters, now+int64(ival)-1, ival) == nil, "summary before interval elapsed")
+	tassert.Errorf(t, testktlsDue(&counters, now+int64(time.Minute)-1, time.Minute) == nil, "1-minute summary too early")
+	stats = testktlsDue(&counters, now+int64(time.Minute), time.Minute)
+	tassert.Fatalf(t, stats != nil && stats.armed == 1<<30, "1-minute interval ignored")
 	counters.retiring.Add(1)
 	tassert.Errorf(t, stats.retiring == 0, "returned summary changed after capture")
-	now += int64(ktlsVerboseLogInterval + ktlsLogInterval)
+	now += int64(time.Minute + ival)
 	var logged atomic.Int64
 	var wg sync.WaitGroup
 	for range 64 {
 		wg.Go(func() {
-			if counters.logDue(now, ktlsLogInterval) != nil {
+			if testktlsDue(&counters, now, ival) != nil {
 				logged.Add(1)
 			}
 		})
@@ -1479,6 +1476,13 @@ func TestKTLSTxLogInterval(t *testing.T) {
 }
 
 type testktlsCounterValues = ktlsCounterValues
+
+func testktlsDue(c *ktlsCounters, now int64, interval time.Duration) *ktlsCounterValues {
+	if stats, ok := c.logged.Due(now, interval, false, c.snapshot); ok {
+		return &stats
+	}
+	return nil
+}
 
 func testktlsCounterSnapshot() *testktlsCounterValues {
 	stats := ktlsCnt.snapshot()

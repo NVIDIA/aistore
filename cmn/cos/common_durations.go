@@ -26,6 +26,13 @@ const (
 	SchedLatencyCritMax = 500 * time.Millisecond
 )
 
+// sparse logging intervals
+const (
+	StatsLogMin = time.Minute      // internal stats
+	JobLogMin   = 30 * time.Second // running job (progress and warnings)
+	JobLogMax   = time.Minute
+)
+
 // wait duration => probing frequency
 func ProbingFrequency(dur time.Duration) time.Duration {
 	sleep := min(dur>>3, time.Second)

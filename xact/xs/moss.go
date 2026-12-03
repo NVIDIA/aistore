@@ -92,7 +92,6 @@ const (
 	sendersStartupFail = max(mossAbandonTime>>2, sendersStartupWarn*3)
 
 	// log
-	sparseLog       = time.Minute // low-level stats: total processed files, objects, etc.
 	sparseAdvice    = time.Minute // initial interval to check memory, CPU, etc.
 	sparseLogWIMask = 0xff        // verbose mode: log an already assembled work item every 256 requests
 
@@ -207,7 +206,8 @@ type (
 		abortedWIDs sync.Map // wid => error from DT
 		xact.DemandBase
 		activeWG     sync.WaitGroup // active asm()
-		lastLog      atomic.Int64   // last log timestamp (sparse)
+		logged       cos.SparseLog  // CtlMsg snapshot
+		warned       cos.SparseLog  // throttle warning
 		advNextCheck atomic.Int64
 		pendingCnt   atomic.Int64
 		lastAbrtWID  atomic.Int64 // mon-time(abortedWIDs.Store)
@@ -516,10 +516,8 @@ func (r *XactMoss) PrepRx(req *apc.MossReq, config *cmn.Config, smap *meta.Smap,
 		}
 		wi.recv.ch = make(chan int, len(req.In)<<1) // extra cap
 
-		interval := cos.Ternary(cmn.Rom.V(4, cos.ModXs), sparseLog/2, sparseLog)
-		if since := time.Duration(wi.started - r.lastLog.Load()); since > interval {
+		if r.logged.Due(wi.started, config.Log.JobIval(), cmn.Rom.V(4, cos.ModXs)) {
 			nlog.Infoln(r.Cname(), "ctlmsg (", r.CtlMsg(), ")")
-			r.lastLog.Store(wi.started)
 		}
 
 		wi.startup.nat = int64(nat)
@@ -585,12 +583,8 @@ func (r *XactMoss) admit(config *cmn.Config, wid string, now int64) (throttled b
 	sleep := adv.Sleep
 	if (sleep > 0 && adv.MemLoad() >= load.High) || pdt >= pendingHighWm {
 		sleep = cos.NonZero(sleep, pendingThrottle)
-		if cmn.Rom.V(4, cos.ModXs) || time.Duration(now-r.lastLog.Load()) > sparseLog {
+		if r.warned.Due(now, config.Log.JobIval(), cmn.Rom.V(4, cos.ModXs)) {
 			nlog.Warningln(r.Name(), "pending:", pdt, "resource pressure:", adv.String(), "throttle:", sleep)
-
-			// shared between two log sites: the throttle warning (in admit) and the CtlMsg snapshot
-			// (split if need be)
-			r.lastLog.Store(now)
 		}
 		time.Sleep(sleep)
 		tstats.Add(stats.GetBatchThrottleTotal, int64(sleep))

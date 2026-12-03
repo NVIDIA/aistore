@@ -224,9 +224,7 @@ type (
 		retiring       atomic.Int64 // retirement requested, not necessarily completed
 		stopped        atomic.Int64 // armed TX shutdown accounted, including CloseWrite
 		stopBytes      atomic.Int64 // actual plaintext bytes on stopped TX sides, including headers
-		lastLog        atomic.Int64 // monotonic timestamp; independent of event counts
-		logMu          sync.Mutex
-		lastStats      ktlsCounterValues // last emitted summary, under logMu
+		logged         cos.StatsLog[ktlsCounterValues]
 	}
 	ktlsCounterValues struct {
 		armed, skipped                         int64
@@ -259,9 +257,6 @@ const (
 	ktlsMaxBytes = int64(1 << 38)
 	ktlsHeadroom = int64(64 * cos.KiB) // response headers and net/http framing
 	ktlsMinSize  = int64(cos.MiB)      // minimum first-response payload for offload
-
-	ktlsLogInterval        = 10 * time.Minute
-	ktlsVerboseLogInterval = time.Minute
 
 	tlsRecordHeaderSize           = 5
 	tlsRecordTypeChangeCipherSpec = 20
@@ -669,57 +664,16 @@ func (c ktlsCounterValues) String() string {
 		c.armed, c.skipped, c.refused, c.unsupported, c.failed, c.notEstablished,
 		c.poisoned, c.exhausted, c.retiring, c.stopped, c.stopBytes, avg,
 	}
-
-	// upper bound: " name=" plus max int64 digits (w/ sign) per counter
-	n := len("ktls-tx[]")
-	for _, name := range ktlsStatNames {
-		n += len(name) + 2 + 20
-	}
-	var sb cos.SB
-	sb.Init(n)
-	sb.WriteString("ktls-tx[")
-	for i, name := range ktlsStatNames {
-		if i > 0 {
-			sb.WriteUint8(' ')
-		}
-		sb.WriteString(name)
-		sb.WriteUint8('=')
-		sb.WriteInt64(vals[i])
-	}
-	sb.WriteUint8(']')
-	return sb.String()
+	return cos.StatsLine("ktls-tx", ktlsStatNames[:], vals[:])
 }
 
-// Activity-driven: emit only changed counters, at most once per interval.
-// Detailed errors remain sparse.
+// Activity-driven (see cos.StatsLog). Detailed errors remain sparse.
 func (c *ktlsCounters) log() bool {
-	interval := ktlsLogInterval
-	if cmn.Rom.V(5, cos.ModKTLS) {
-		interval = ktlsVerboseLogInterval
-	}
-	if stats := c.logDue(mono.NanoTime(), interval); stats != nil {
+	stats, ok := c.logged.Due(mono.NanoTime(), cmn.GCO.Get().Log.StatsIval(), cmn.Rom.V(5, cos.ModKTLS), c.snapshot)
+	if ok {
 		nlog.Infoln(stats.String())
-		return true
 	}
-	return false
-}
-
-func (c *ktlsCounters) logDue(now int64, interval time.Duration) *ktlsCounterValues {
-	last := c.lastLog.Load()
-	if (last != 0 && time.Duration(now-last) < interval) || !c.logMu.TryLock() {
-		return nil
-	}
-	defer c.logMu.Unlock()
-	if last = c.lastLog.Load(); last != 0 && time.Duration(now-last) < interval {
-		return nil
-	}
-	stats := c.snapshot()
-	if stats == c.lastStats {
-		return nil
-	}
-	c.lastStats = stats
-	c.lastLog.Store(now)
-	return &stats
+	return ok
 }
 
 // arm() bailed before reaching the installer: a missing secret, session tickets,

@@ -372,7 +372,7 @@ Only memory load affects this policy, using `cmn/load`:
 
 Idle listings become eligible for expiration after three times `lso.idle_time` since their last release. Requests and housekeeping trim idle listings oldest first, at most 64 per pass; pinned listings are not removed until their last in-flight request releases them. The idle duration and sampling interval (`periodic.stats_time`) are derived at proxy initialization. Housekeeping never waits on a listing's mutex. Its normal interval is half the idle duration (30s by default). If a trimming pass reaches its limit and idle listings remain, the next interval is one quarter of normal (7.5s by default). Housekeeping samples memory only when the cache holds listings.
 
-The owner proxy logs a summary line from housekeeping when values change, at most once per `log.stats_time` (3 minutes by default), or once per normal housekeeping interval at verbosity 5 or higher:
+The owner proxy logs a summary line from housekeeping when values change, at most once per log.stats_time (3 minutes by default), or at most once per one tenth of it at verbosity 5 or higher (or with ais in log.modules):
 
 ```
 page-cache[pages=35 tcalls=18 discarded=28000 listings=0 bytes=0 peak=4795959 kib-sec=480324]

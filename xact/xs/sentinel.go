@@ -165,7 +165,7 @@ func (s *sentinel) status(tid string, progressTimeout time.Duration, ecnt *atomi
 	tsi := s.smap.GetTarget(tid)
 	rs, flags, cause, err := s.base.QueryStatus(tsi)
 	if err != nil {
-		cmn.SparseWarn(cos.ModXs, ecnt.Inc(), s.r.Name(), xact.OpcodeStatus, tsi.StringEx(), err)
+		cos.SparseWarn(cmn.Rom.V(5, cos.ModXs), ecnt.Inc(), s.r.Name(), xact.OpcodeStatus, tsi.StringEx(), err)
 		s.pend.mu.Lock()
 		last, pending := s.pend.last[tid]
 		s.pend.mu.Unlock()
