@@ -278,7 +278,20 @@ func IsClientGone(err error) bool {
 	return errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, context.Canceled)
+		errors.Is(err, context.Canceled) ||
+		isKtlsAbort(err)
+}
+
+// kTLS: aborted TX (sk_err = EBADMSG), typically when the peer resets mid-transmit
+// - socket-side only: EBADMSG within net.OpError
+// - excluding reader (local file) errors that TCPConn.ReadFrom wraps as well (copy fallback)
+func isKtlsAbort(err error) bool {
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if !ok || !errors.Is(opErr, syscall.EBADMSG) {
+		return false
+	}
+	_, local := errors.AsType[*fs.PathError](opErr)
+	return !local
 }
 
 // request/HTTP client timeout
@@ -381,7 +394,7 @@ func checkMvErr(err error, dst string) error {
 }
 
 func IsErrMv(err error) bool {
-	_, ok := err.(*ErrMv)
+	_, ok := errors.AsType[*ErrMv](err)
 	return ok
 }
 

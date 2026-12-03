@@ -1080,15 +1080,64 @@ func TestTxErrClassify(t *testing.T) {
 			canceled:  true,
 			wantTxerr: txerrNone,
 		},
+		{
+			name:      "canceled-ctx-sendfile-ebadmsg",
+			err:       txConnErr("readfrom", syscall.EBADMSG),
+			canceled:  true,
+			wantTxerr: txerrClientGone,
+		},
+		{
+			name:      "live-ctx-sendfile-ebadmsg",
+			err:       txConnErr("readfrom", syscall.EBADMSG),
+			wantTxerr: txerrClientGone,
+		},
+		{
+			name: "live-ctx-readfrom-file-ebadmsg", // reader error wrapped by TCPConn.ReadFrom (copy fallback)
+			err: &net.OpError{Op: "readfrom", Err: &os.PathError{Op: "read", Path: lom.FQN,
+				Err: syscall.EBADMSG}},
+			wantTxerr: txerrNone,
+		},
+		{
+			name:      "live-ctx-file-ebadmsg",
+			err:       &os.PathError{Op: "read", Path: lom.FQN, Err: os.NewSyscallError("read", syscall.EBADMSG)},
+			wantTxerr: txerrNone,
+		},
+		{
+			name:      "canceled-ctx-write-ebadmsg",
+			err:       txConnErr("write", syscall.EBADMSG),
+			canceled:  true,
+			wantTxerr: txerrClientGone,
+		},
+		{
+			name:      "canceled-ctx-sendfile-eio",
+			err:       txConnErr("readfrom", syscall.EIO),
+			canceled:  true,
+			wantTxerr: txerrNone,
+		},
+		{
+			name:      "canceled-ctx-file-syscall-eio",
+			err:       os.NewSyscallError("read", syscall.EIO),
+			canceled:  true,
+			wantTxerr: txerrNone,
+		},
+		{
+			name: "canceled-ctx-file-path-erofs", // (not ENOSPC: FSHC => OOS => space cleanup)
+			err: &os.PathError{Op: "read", Path: lom.FQN,
+				Err: os.NewSyscallError("read", syscall.EROFS)},
+			canceled:  true,
+			wantTxerr: txerrNone,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			goi := getOI{t: mockTarget, lom: lom, wtout: time.Minute}
+			ctx := t.Context()
 			if tc.canceled {
-				ctx, cancel := context.WithCancel(t.Context())
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
 				cancel()
-				goi.req = httptest.NewRequestWithContext(ctx, http.MethodGet, "/", http.NoBody)
 			}
+			goi.req = httptest.NewRequestWithContext(ctx, http.MethodGet, "/", http.NoBody)
 			if tc.withWctrl {
 				goi.wctrl = &wdlCountingWriter{}
 			}
