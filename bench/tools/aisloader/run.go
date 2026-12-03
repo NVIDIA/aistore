@@ -245,7 +245,7 @@ func Start(version, buildtime string) (err error) {
 	}
 
 	// check stats destination before creating benchmark bucket
-	if runParams.statsOutputObj != "" && !runParams.dryRun {
+	if runParams.statsOutputObj != "" {
 		if err := runParams.checkStatsOutputObj(); err != nil {
 			return err
 		}

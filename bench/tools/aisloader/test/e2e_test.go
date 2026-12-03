@@ -479,11 +479,13 @@ func TestAISLoaderStatsOutputObj(t *testing.T) {
 			"-cleanup=false",
 			"-stats-output-obj="+uri,
 		)
-		output, err := runner.exec(t, "missing-stats-bucket", time.Minute, args...)
-		var exitErr *exec.ExitError
-		tassert.Fatalf(t, errors.As(err, &exitErr), "expected failure: %v\n%s", err, output)
 		wantErr := "failed to check '-stats-output-obj=" + uri + "' bucket"
-		tassert.Fatalf(t, strings.Contains(string(output), wantErr), "missing %q:\n%s", wantErr, output)
+		for _, dryRun := range []string{"-dry-run=false", "-dry-run=true"} {
+			output, err := runner.exec(t, "missing-stats-bucket", time.Minute, append(slices.Clone(args), dryRun)...)
+			var exitErr *exec.ExitError
+			tassert.Fatalf(t, errors.As(err, &exitErr), "%s: expected failure: %v\n%s", dryRun, err, output)
+			tassert.Fatalf(t, strings.Contains(string(output), wantErr), "%s: missing %q:\n%s", dryRun, wantErr, output)
+		}
 
 		exists, _ := tools.BucketExists(t, runner.proxyURL, runner.bck)
 		tassert.Fatalf(t, !exists, "expected benchmark bucket %s to be absent after the run", runner.bck.String())
@@ -524,7 +526,12 @@ func TestAISLoaderStatsOutputObj(t *testing.T) {
 			if test.local {
 				args = append(args, "-stats-output="+localPath)
 			}
-			output, err := runner.exec(t, "stats-output-obj", time.Minute, args...)
+			output, err := runner.exec(t, "stats-output-obj", time.Minute, append(slices.Clone(args), "-dry-run")...)
+			tassert.Fatalf(t, err == nil, "dry-run failed: %v\n%s", err, output)
+			_, err = api.HeadObjectV2(tools.BaseAPIParams(runner.proxyURL), statsBck, object, apc.GetPropsName, api.HeadArgs{Silent: true})
+			tassert.Fatalf(t, cmn.IsErrHTTPNotFound(err), "expected %s to remain absent, got %v", statsBck.Cname(object), err)
+
+			output, err = runner.exec(t, "stats-output-obj", time.Minute, args...)
 			tassert.Fatalf(t, err == nil, "aisloader failed: %v\n%s", err, output)
 
 			var data bytes.Buffer

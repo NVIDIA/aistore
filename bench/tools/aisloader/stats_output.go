@@ -34,7 +34,7 @@ func (p *params) checkStatsOutputObj() error {
 		return err
 	}
 	if !p.statsBck.Equal(&benchmarkBck) {
-		if _, err := api.HeadBucket(p.bp, p.statsBck, false); err != nil {
+		if _, err := api.HeadBucket(p.bp, p.statsBck, true); err != nil {
 			return fmt.Errorf("failed to check '-stats-output-obj=%s' bucket: %w", p.statsOutputObj, err)
 		}
 	}

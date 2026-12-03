@@ -104,7 +104,7 @@ Values follow CLI parsing rules, whether quoted or unquoted. See the [complete s
 
 ## Dry Runs
 
-Add `-dry-run` to preview the settings and exit before the workload starts. For a named AIS bucket, `aisloader` checks whether it exists but skips bucket creation, property changes, and object listing.
+Add `-dry-run` to preview the settings and exit before the workload starts. For a named AIS bucket, `aisloader` checks whether it exists but skips bucket creation, property changes, and object listing. Dry-run checks are read-only and do not modify the cluster.
 
 
 Standard output contains the resolved configuration as a JSON object with the effective settings, including defaults and CLI overrides. Its `runtime` field contains a JSON object with derived setup details, such as the proxy URL and whether the benchmark bucket exists.
