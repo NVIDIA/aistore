@@ -227,8 +227,14 @@ func (p *lsoFactory) beginStreams(r *LsoXact) error {
 
 	if err := p.dm.RegRecv(); err != nil {
 		if p.msg.ContinuationToken != "" {
-			err = fmt.Errorf("%s: late continuation [%s,%s], DM: %v", core.T,
-				p.msg.UUID, p.msg.ContinuationToken, err)
+			// previous x-list with this ID still holds the endpoint (quiescing);
+			// if aborted, report the abort (under xreg lock, prior to adding the new one)
+			if xprev, e := xreg.GetXact(p.UUID()); e == nil && xprev != nil && xprev.IsAborted() {
+				err = cmn.NewErrAborted(xprev.Name(), "", xprev.AbortErr())
+			} else {
+				err = fmt.Errorf("%s: late continuation [%s,%s], DM: %v", core.T,
+					p.msg.UUID, p.msg.ContinuationToken, err)
+			}
 		}
 		nlog.Errorln(err)
 		return err

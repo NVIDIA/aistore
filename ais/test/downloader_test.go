@@ -1019,7 +1019,7 @@ func TestDownloadOverrideObjectWeb(t *testing.T) {
 		objName = trand.String(10)
 		link    = "https://raw.githubusercontent.com/NVIDIA/aistore/main/LICENSE"
 
-		expectedSize int64 = 1075
+		expectedSize int64 = 1110 // LICENSE at the link (update when LICENSE changes)
 		newSize      int64 = 10
 	)
 

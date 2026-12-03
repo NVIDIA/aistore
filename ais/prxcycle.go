@@ -297,6 +297,12 @@ func (p *proxy) mcastMaint(msg *apc.ActMsg, nodes meta.Nodes, snames []string, r
 		flags:   flags,
 		msg:     msg,
 		skipReb: !reb,
+
+		// wait for one metasync attempt (broadcast + connection-refused retries)
+		// - nodes reachable within the attempt have the new Smap
+		// - unreachable ones: pending retries, keepalive
+		// (--no-rebalance is advanced usage for a reason)
+		wait: true,
 	}
 	for _, si := range nodes {
 		if si.IsTarget() {

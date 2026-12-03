@@ -916,6 +916,8 @@ func TestLsoRemoteCached(t *testing.T) {
 }
 
 // Runs remote list objects while a target goes into maintenance (every page must return).
+// - relies on the fact that upon return from start-maintenanc all nodes have the new Smap
+// - (therefore, the next page is not sent to the target in maintenance)
 func TestLsoRemoteMembershipChange(t *testing.T) {
 	const maxWait = 30 * time.Second
 	var (
@@ -958,6 +960,16 @@ func TestLsoRemoteMembershipChange(t *testing.T) {
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
 	})
 
+	// assert the contract (see above)
+	for _, nmap := range []meta.NodeMap{m.smap.Pmap, m.smap.Tmap} {
+		for _, si := range nmap {
+			nsmap, err := api.GetNodeClusterMap(baseParams, si.ID())
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, nsmap.InMaintOrDecomm(target.ID()), "%s: %s not in maintenance in %s",
+				si.StringEx(), target.StringEx(), nsmap.StringEx())
+		}
+	}
+
 	for page := 2; ; page++ {
 		errCh := make(chan error, 1)
 		go func() {
@@ -977,6 +989,41 @@ func TestLsoRemoteMembershipChange(t *testing.T) {
 	if err != nil {
 		tassert.Errorf(t, strings.Contains(err.Error(), "membership change"), "expecting membership change, got: %v", err)
 	}
+}
+
+// Aborts remote list objects between pages; continuation within lso.quiescent fails with ErrAborted
+// (previous x-list still holds the transport endpoint; compare w/ TestLsoRemotePageFailure retry)
+func TestLsoRemoteAbortContinuation(t *testing.T) {
+	var (
+		baseParams = tools.BaseAPIParams()
+		m          = ioContext{
+			t:        t,
+			bck:      cliBck,
+			num:      10,
+			fileSize: 128,
+			prefix:   "lso-remote-abort-" + cos.GenTie() + "/",
+		}
+	)
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: m.bck, MinTargets: 2})
+
+	m.initAndSaveState(true /*cleanup*/)
+	m.remotePuts(false /*evict*/)
+
+	msg := &apc.LsoMsg{Prefix: m.prefix, PageSize: 2}
+	msg.AddProps(apc.GetPropsDefaultAIS...)
+	_, err := api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, msg.ContinuationToken != "", "expecting more than one page")
+
+	tlog.Logfln("Abort %s", xact.Cname(apc.ActList, msg.UUID))
+	err = api.AbortXaction(baseParams, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList})
+	tassert.CheckFatal(t, err)
+
+	_, err = api.ListObjectsPage(baseParams, m.bck, msg, api.ListArgs{})
+	tassert.Fatalf(t, err != nil, "expecting page 2 to fail after abort")
+	tlog.Logfln("page 2: %v", err)
+	herr := cmn.AsErrHTTP(err)
+	tassert.Errorf(t, herr != nil && herr.TypeCode == "ErrAborted", "expecting ErrAborted, got: %v", err)
 }
 
 // Runs remote list objects while the designated target is frozen (other targets must stop waiting).
