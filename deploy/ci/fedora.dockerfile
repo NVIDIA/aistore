@@ -73,12 +73,7 @@ RUN curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/sta
   && chmod +x kapp-linux-amd64 \
   && mv kapp-linux-amd64 /usr/local/bin/kapp
 
-# Configure Podman to allow KinD clusters to set up cgroup hierarchies within the CI container
-RUN sed -i \
-  -e 's|^utsns=".*"|utsns="private"|' \
-  -e 's|^cgroupns=".*"|cgroupns="private"|' \
-  -e 's|^cgroups=".*"|cgroups="enabled"|' \
-  /etc/containers/containers.conf
+COPY podman-ci.conf /etc/containers/containers.conf.d/99-ci.conf
 
 # Cache all dependencies from `aistore`
 RUN git clone --depth=1 https://github.com/NVIDIA/aistore.git && \
