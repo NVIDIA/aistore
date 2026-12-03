@@ -53,6 +53,7 @@ const (
 // - create --force and destroy take the w-lock with a bounded wait (see rmNBI)
 // - bucket removal takes no lock and aborts the listings first (see _postBMD)
 type nbiCtx struct {
+	props     cos.StrSet     // requested listing properties
 	lom       *core.LOM      // .sys_inventory/BUCKET-UNAME/INV-NAME
 	ufest     *core.Ufest    // completed and loaded
 	name      string         // inventory name
@@ -321,6 +322,7 @@ func (nbi *nbiCtx) readPayload(fh *os.File) error {
 		nbi.entries = nbi.entries[:0]
 		return nbi.emit(err)
 	}
+	nbi.filterProps()
 
 	// TODO: remove eventually
 	debug.Assert(len(nbi.entries) == int(nbi.hdr.entryCount))
@@ -329,6 +331,44 @@ func (nbi *nbiCtx) readPayload(fh *os.File) error {
 	debug.AssertFunc(func() bool { return nbi.hdr.last == nbi.entries[len(nbi.entries)-1].Name })
 
 	return nil
+}
+
+func (nbi *nbiCtx) filterProps() {
+	var (
+		size     = nbi.props.Contains(apc.GetPropsSize)
+		cksum    = nbi.props.Contains(apc.GetPropsChecksum)
+		atime    = nbi.props.Contains(apc.GetPropsAtime)
+		version  = nbi.props.Contains(apc.GetPropsVersion)
+		location = nbi.props.Contains(apc.GetPropsLocation)
+		custom   = nbi.props.Contains(apc.GetPropsCustom)
+		copies   = nbi.props.Contains(apc.GetPropsCopies)
+	)
+	if size && cksum && atime && version && location && custom && copies {
+		return
+	}
+	for _, en := range nbi.entries {
+		if !size {
+			en.Size = 0
+		}
+		if !cksum {
+			en.Checksum = ""
+		}
+		if !atime {
+			en.Atime = ""
+		}
+		if !version {
+			en.Version = ""
+		}
+		if !location {
+			en.Location = ""
+		}
+		if !custom {
+			en.Custom = ""
+		}
+		if !copies {
+			en.Copies = 0
+		}
+	}
 }
 
 // check if the inventory is still the same as init() loaded
