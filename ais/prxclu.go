@@ -870,11 +870,11 @@ func (p *proxy) setPlacementWeights(w http.ResponseWriter, r *http.Request, msg 
 
 	msg.Value = &value
 	ctx := &smapModifier{
-		pre:   p._placementWeightsRMDPre,
-		post:  _rebPost,
-		final: p._syncFinal,
-		msg:   msg,
-		wait:  true,
+		pre:      p._placementWeightsRMDPre,
+		post:     _rebPost,
+		final:    p._syncFinal,
+		msg:      msg,
+		waitTout: metasyncWaitForever,
 	}
 
 	// preflight (repeated under lock)

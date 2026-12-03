@@ -298,11 +298,10 @@ func (p *proxy) mcastMaint(msg *apc.ActMsg, nodes meta.Nodes, snames []string, r
 		msg:     msg,
 		skipReb: !reb,
 
-		// wait for one metasync attempt (broadcast + connection-refused retries)
-		// - nodes reachable within the attempt have the new Smap
-		// - unreachable ones: pending retries, keepalive
-		// (--no-rebalance is advanced usage for a reason)
-		wait: true,
+		// wait for the new Smap before rmNodesFinal (which aborts xactions on the selected targets) and before responding
+		// - with rebalance: wait for RMD (see _syncFinal)
+		// - otherwise: at most one broadcast round; metasync continues after timeout
+		waitTout: cmn.Rom.MaxKeepalive() + cmn.Rom.CplaneOperation(),
 	}
 	for _, si := range nodes {
 		if si.IsTarget() {
@@ -594,8 +593,19 @@ func (p *proxy) _syncFinal(ctx *smapModifier, clone *smapX) {
 
 	pairs = append(pairs, revsPair{config, actMsgExt})
 	wg := p.metasyncer.sync(pairs...)
-	if ctx.wait || (ctx.rmdCtx != nil && ctx.rmdCtx.wait) {
+	switch {
+	case ctx.waitTout < 0 || (ctx.rmdCtx != nil && ctx.rmdCtx.wait):
 		wg.Wait()
+	case ctx.waitTout > 0:
+		twg := cos.NewTimeoutGroup()
+		twg.Add(1)
+		go func() {
+			wg.Wait()
+			twg.Done()
+		}()
+		if twg.WaitTimeout(ctx.waitTout) {
+			nlog.Warningln(p.String(), actMsgExt.Action, clone.String(), "metasync still pending after", ctx.waitTout)
+		}
 	}
 	p.syncNewICOwners(ctx.smap, clone)
 }

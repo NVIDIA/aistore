@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	ratomic "sync/atomic"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -29,6 +30,8 @@ import (
 )
 
 const clusterMap = "Smap"
+
+const metasyncWaitForever time.Duration = -1
 
 // NOTE: to access Snode, Smap and related structures, external
 //       packages and HTTP clients must import aistore/cluster (and not ais)
@@ -78,8 +81,9 @@ type (
 		post  func(ctx *smapModifier, clone *smapX)
 		final func(ctx *smapModifier, clone *smapX)
 
-		smap   *smapX       // pre-modification smap that the modifier clones (and modifies)
-		rmdCtx *rmdModifier // in particular, rmd prev and cur (below)
+		smap     *smapX        // pre-modification smap that the modifier clones (and modifies)
+		rmdCtx   *rmdModifier  // in particular, rmd prev and cur (below)
+		waitTout time.Duration // metasync wait after enqueueing: <0 unbounded, >0 bounded, 0 none (RMD wait takes precedence)
 
 		msg         *apc.ActMsg  // action modifying smap (apc.Act*)
 		nsi         *meta.Snode  // new node to be added
@@ -95,7 +99,6 @@ type (
 		restarted   bool         // target reports cold restart (powercycle)
 		skipReb     bool         // skip rebalance when target added/removed
 		gfn         bool         // sent start-gfn notification
-		wait        bool         // wait for metasync even without rebalance
 	}
 
 	smapUpdatedCB func(newSmap, oldSmap *smapX, nfl, ofl cos.BitFlags)

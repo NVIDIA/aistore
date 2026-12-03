@@ -916,8 +916,7 @@ func TestLsoRemoteCached(t *testing.T) {
 }
 
 // Runs remote list objects while a target goes into maintenance (every page must return).
-// - relies on the fact that upon return from start-maintenanc all nodes have the new Smap
-// - (therefore, the next page is not sent to the target in maintenance)
+// - check propagation before requesting the next page in a healthy cluster
 func TestLsoRemoteMembershipChange(t *testing.T) {
 	const maxWait = 30 * time.Second
 	var (
@@ -960,7 +959,11 @@ func TestLsoRemoteMembershipChange(t *testing.T) {
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
 	})
 
-	// assert the contract (see above)
+	// maintenance may return before metasync completes
+	_, err = tools.WaitForClusterState(m.proxyURL, "maintenance Smap propagation", m.smap.Version,
+		m.smap.CountActivePs(), m.smap.CountActiveTs()-1)
+	tassert.CheckFatal(t, err)
+
 	for _, nmap := range []meta.NodeMap{m.smap.Pmap, m.smap.Tmap} {
 		for _, si := range nmap {
 			nsmap, err := api.GetNodeClusterMap(baseParams, si.ID())
