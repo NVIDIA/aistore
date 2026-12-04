@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """Escape MDX-unsafe patterns in .md files for Fern.
 
 Fern parses .md files with MDX, so curly braces and bare angle-bracket

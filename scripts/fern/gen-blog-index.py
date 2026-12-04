@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """Generate a blog index page (blog landing) from docs/_posts/.
 
 Creates fern/pages/blog/index.md with all posts listed by date, grouped by year.

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """Generate Fern docs navigation YAML from docs/docs.md.
 
 Parses docs/docs.md sections and links, maps local /docs/ links to Fern page

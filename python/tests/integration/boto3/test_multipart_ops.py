@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 from botocore.exceptions import ClientError

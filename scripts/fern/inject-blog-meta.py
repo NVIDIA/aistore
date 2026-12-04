@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """Strip Jekyll frontmatter from blog posts and inject metadata HTML.
 
 Reads frontmatter (author, date, categories) from source posts in docs/_posts/,

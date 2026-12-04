@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 from aistore.pytorch.map_dataset import AISMapDataset
 from aistore.pytorch.parallel_map_dataset import AISParallelMapDataset
 from aistore.pytorch.multishard_dataset import AISMultiShardStream
