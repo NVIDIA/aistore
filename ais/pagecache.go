@@ -66,7 +66,7 @@ import (
 // 5. housekeeping: review forced GC; optimize
 // 6. stress testing
 // 7. large-cluster bench
-// 8. reuse pagecache for A-flow (!)
+// 8. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
 
 const pgcAutoPage = apc.MaxPageSizeAIS // when lsmsg.PageSize == 0
 
