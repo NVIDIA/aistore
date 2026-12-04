@@ -1557,6 +1557,21 @@ func TestInventoryReplace(t *testing.T) {
 		r.listAll(t, other)
 	})
 
+	t.Run("unnamed-rm-while-listing", func(t *testing.T) {
+		invName := "inv-unnamed-" + cos.GenTie()
+		r.create(t, invName)
+
+		msg := r.lsmsg()
+		lst, err := api.ListObjectsPage(r.bp, r.m.bck, msg, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, lst.ContinuationToken != "", "expecting more than one page")
+
+		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		msg.ContinuationToken = lst.Entries[0].Name
+		_, err = api.ListObjectsPage(r.bp, r.m.bck, msg, api.ListArgs{})
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "expecting 'not found' (removed while listing), got: %v", err)
+	})
+
 	t.Run("list-missing-then-create", func(t *testing.T) {
 		invName := "inv-missing-" + cos.GenTie()
 		_, err := r.list(r.lsmsg(), invName)

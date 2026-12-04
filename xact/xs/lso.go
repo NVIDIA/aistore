@@ -62,7 +62,8 @@ type (
 		maxLat atomic.Int64 // max successful Do() latency, nanos
 	}
 	LsoXact struct {
-		nbi *nbiCtx // native bucket inventory
+		nbi     *nbiCtx // native bucket inventory
+		invName string  // NBI name
 
 		msg       *apc.LsoMsg       // first message
 		msgCh     chan *apc.LsoMsg  // next messages
@@ -198,6 +199,7 @@ func (p *lsoFactory) Start() error {
 			if err := r.nbi.init(invName); err != nil {
 				return err
 			}
+			r.invName = invName
 		}
 	}
 
@@ -248,6 +250,8 @@ func (p *lsoFactory) beginStreams(r *LsoXact) error {
 /////////////
 // LsoXact //
 /////////////
+
+func (r *LsoXact) InvName() string { return r.invName }
 
 func (r *LsoXact) CtlMsg() string {
 	if r.msg == nil {

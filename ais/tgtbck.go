@@ -379,7 +379,7 @@ func (t *target) listObjects(w http.ResponseWriter, r *http.Request, bck *meta.B
 			t.writeErr(w, r, err)
 			return false
 		}
-		if ok := t._resolveInvName(w, r, bck); !ok {
+		if ok := t._resolveInvName(w, r, bck, lsmsg.UUID); !ok {
 			return false
 		}
 	}
@@ -474,8 +474,15 @@ func (t *target) listObjects(w http.ResponseWriter, r *http.Request, bck *meta.B
 
 // resolve NBI (native bucket inventory) name: locate-and-set when not provided,
 // validate when provided
-func (t *target) _resolveInvName(w http.ResponseWriter, r *http.Request, bck *meta.Bck) bool /*ok*/ {
+func (t *target) _resolveInvName(w http.ResponseWriter, r *http.Request, bck *meta.Bck, uuid string) bool /*ok*/ {
 	if invName := r.Header.Get(apc.HdrInvName); invName == "" {
+		// reuse the inventory of the running x-list
+		if xls, ok := xreg.GetActiveXact(uuid).(*xs.LsoXact); ok && xls.IsRunning() {
+			if xls.InvName() != "" && xls.Bck().Equal(bck, true, true) {
+				r.Header.Set(apc.HdrInvName, xls.InvName())
+				return true
+			}
+		}
 		// must exist and be single
 		nbis, err := fs.CollectNBI(bck.Bucket())
 		if err != nil {
