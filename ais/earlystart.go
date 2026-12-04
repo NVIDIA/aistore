@@ -1204,6 +1204,7 @@ func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *
 
 	// not interfering with elections
 	if voteInProgress {
+		before.Smap = before.Smap.clone() // (may be the current Smap - re: UUID/creation)
 		before.Smap.UUID, before.Smap.CreationTime = after.Smap.UUID, after.Smap.CreationTime
 		nlog.Errorln("voting is in progress, continuing with potentially older", before.Smap.StringEx())
 		return before.Smap
@@ -1365,6 +1366,9 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 	primary.reg.mpl.RUnlock()
 
 	if after.Smap.version() == 0 || !cos.IsValidUUID(after.Smap.UUID) {
+		if !cloned {
+			after.Smap = after.Smap.clone() // (may be the current Smap - ditto)
+		}
 		after.Smap.UUID, after.Smap.CreationTime = _newCluUUID()
 		nlog.Infoln(p.String(), "new cluster UUID:", after.Smap.UUID)
 		return after.Smap

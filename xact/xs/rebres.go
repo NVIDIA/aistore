@@ -48,9 +48,9 @@ type (
 		// CtlMsg
 		ctl struct {
 			mu   sync.Mutex
-			sb   cos.SB        // guarded by ctl.mu when refreshed
-			fn   func(*cos.SB) // guarded by ctl.mu; installed by reb.Run
-			last int64         // last-refresh mono nanos
+			sb   cos.SB                   // guarded by ctl.mu when refreshed
+			fn   func(core.Xact, *cos.SB) // guarded by ctl.mu; installed by reb.Run
+			last int64                    // last-refresh mono nanos
 		}
 		NerrECMD atomic.Int64 // failed EC metadata updates (see reb.receiveCT)
 	}
@@ -187,7 +187,7 @@ func (xreb *Rebalance) refreshLocked() {
 	xreb.ctl.sb.Reset(ctlMsgBufSize, false)
 	xreb.writeStatic(&xreb.ctl.sb)
 	if xreb.ctl.fn != nil {
-		xreb.ctl.fn(&xreb.ctl.sb)
+		xreb.ctl.fn(xreb, &xreb.ctl.sb)
 	}
 }
 

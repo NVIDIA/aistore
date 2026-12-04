@@ -388,7 +388,7 @@ func (reb *Reb) run(rargs *rargs) error {
 	return group.Wait()
 }
 
-func (reb *Reb) initRenew(rargs *rargs, extArgs *ExtArgs, ctlMsg func(sb *cos.SB), haveStreams bool) bool {
+func (reb *Reb) initRenew(rargs *rargs, extArgs *ExtArgs, ctlMsg func(core.Xact, *cos.SB), haveStreams bool) bool {
 	xargs := &xreg.RebArgs{
 		Bck:    rargs.bck,
 		Prefix: rargs.prefix,

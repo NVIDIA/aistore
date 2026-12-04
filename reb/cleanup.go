@@ -512,7 +512,7 @@ func (clnArgs *clnArgs) remove(lom *core.LOM, unchanged func(*core.LOM) bool, di
 }
 
 // xreb.CtlMsg() callback (set via xreg.RebArgs; compare with reb/ctlmsg.go)
-func (clnArgs *clnArgs) ctlMsg(sb *cos.SB) {
+func (clnArgs *clnArgs) ctlMsg(xctn core.Xact, sb *cos.SB) {
 	if sb.Len() > 0 {
 		sb.WriteString("; ")
 	}
@@ -523,10 +523,9 @@ func (clnArgs *clnArgs) ctlMsg(sb *cos.SB) {
 	} else {
 		sb.WriteString(":cleanup")
 	}
-	xreb := clnArgs.xreb
-	if xreb.IsAborted() {
+	if xctn.IsAborted() {
 		sb.WriteString(" aborted")
-	} else if xreb.IsDone() {
+	} else if xctn.IsDone() {
 		sb.WriteString(" done")
 	}
 
@@ -575,7 +574,7 @@ func (clnArgs *clnArgs) ctlMsg(sb *cos.SB) {
 	}
 
 	// errors
-	if ecnt := xreb.ErrCnt(); ecnt > 0 {
+	if ecnt := xctn.ErrCnt(); ecnt > 0 {
 		sb.WriteString(" errs:")
 		sb.WriteInt(ecnt)
 	}

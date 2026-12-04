@@ -151,7 +151,7 @@ func tstWalkCleanup(t *testing.T, clnArgs *clnArgs, mi *fs.Mountpath, bck cmn.Bc
 func tstClnStats(clnArgs *clnArgs) string {
 	var sb cos.SB
 	sb.Init(128)
-	clnArgs.ctlMsg(&sb)
+	clnArgs.ctlMsg(clnArgs.xreb, &sb)
 	return sb.String()
 }
 
