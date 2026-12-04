@@ -21,7 +21,9 @@ const (
 	// when things are getting _old_
 	//
 	OldAgeXshort   = time.Minute      // Brief xactions (currently, x-list only - see `xact.Descriptor`)
+	OldAgeXstopped = time.Minute      // Brief xactions stopped by user: refuse renew-by-ID (see xreg)
 	OldAgeXshortV  = 10 * time.Minute // ditto, at V(4, ModXs)
+
 	OldAgeX        = time.Hour        // non-Brief xactions (see `xact.Descriptor`)
 	OldAgeNotif    = 3 * time.Minute  // old notifications
 	OldAgeNotifLso = 10 * time.Second // note: seconds

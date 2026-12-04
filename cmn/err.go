@@ -856,6 +856,8 @@ func (e *ErrAborted) Unwrap() (err error) { return e.err }
 
 func IsErrAborted(err error) bool { return AsErrAborted(err) != nil }
 
+func IsUserAbort(err error) bool { return errors.Is(err, ErrXactUserAbort) }
+
 func AsErrAborted(err error) (errAborted *ErrAborted) {
 	var ok bool
 	if errAborted, ok = err.(*ErrAborted); ok {

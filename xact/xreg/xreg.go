@@ -151,6 +151,8 @@ func newRegistry() (r *registry) {
 //   but history removal requires a nonzero EndTime.
 // - Finished `Brief` entries become eligible after hk.OldAgeXshort (hk.OldAgeXshortV
 //   at V(4, ModXs)) and are removed by hkPruneActive, independently of keepOldThreshold.
+// - Brief entries stopped by user stay for hk.OldAgeXstopped (at least): renew by ID
+//   refuses to restart them (see _renewLocked).
 // - Other finished entries become eligible after hk.OldAgeX; hkDelOld removes
 //   the oldest eligible entries while preserving keepOldThreshold non-brief
 //   entries, including running and stopping ones. This is not a hard cap.
@@ -482,8 +484,12 @@ func (r *registry) hkPruneActive(now int64) time.Duration {
 		if !xctn.IsDone() || !xact.Table[xctn.Kind()].Brief {
 			continue
 		}
+		xage := age
+		if cmn.IsUserAbort(xctn.AbortErr()) {
+			xage = max(age, hk.OldAgeXstopped)
+		}
 		// (zero EndTime: stopping, not yet finished)
-		if et := xctn.EndTime(); !et.IsZero() && tnow.Sub(et) >= age {
+		if et := xctn.EndTime(); !et.IsZero() && tnow.Sub(et) >= xage {
 			toRemove = append(toRemove, entry)
 		} else {
 			pending = true
@@ -596,6 +602,21 @@ func (e *entries) findRunning(flt *Flt) Renewable {
 	for _, entry := range e.active {
 		if flt.Matches(entry.Get()) {
 			return entry
+		}
+	}
+	return nil
+}
+
+// return the newest entry with this ID when stopped by user (nil otherwise)
+func (e *entries) findStopped(uuid string) core.Xact {
+	e.mtx.RLock()
+	defer e.mtx.RUnlock()
+	for i := len(e.all) - 1; i >= 0; i-- {
+		if xctn := e.all[i].Get(); xctn != nil && xctn.ID() == uuid {
+			if cmn.IsUserAbort(xctn.AbortErr()) {
+				return xctn
+			}
+			return nil
 		}
 	}
 	return nil

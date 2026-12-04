@@ -159,6 +159,11 @@ func (r *registry) _renewLocked(entry Renewable, flt *Flt) (rns RenewRes, aborte
 			xprev.Abort(cmn.ErrXactRenewAbort)
 			return RenewRes{}, true
 		}
+	} else if flt.ID != "" {
+		// renew by ID: do not restart what the user stopped
+		if xstopped := r.entries.findStopped(flt.ID); xstopped != nil {
+			return RenewRes{Err: cmn.NewErrAborted(xstopped.Name(), "", cmn.ErrXactUserAbort)}, false
+		}
 	}
 	if err = entry.Start(); err != nil {
 		return RenewRes{Err: err}, false
