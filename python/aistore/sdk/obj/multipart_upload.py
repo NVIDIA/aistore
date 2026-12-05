@@ -41,7 +41,7 @@ class MultipartUpload:
 
     def create(self) -> "MultipartUpload":
         """
-        Create a multipart upload session.
+        Create a multipart upload session with an empty part list.
 
         Returns:
             MultipartUpload: Self for method chaining.
@@ -52,6 +52,7 @@ class MultipartUpload:
             params=self.params,
             json=ActionMsg(action=ACT_MPT_UPLOAD).model_dump(),
         ).text
+        self.parts.clear()
         return self
 
     def add_part(self, part_number: int) -> ObjectWriter:
