@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 
+	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
@@ -18,9 +19,10 @@ import (
 var (
 	gcpu cpu
 
-	cgroupVer    int  // 0 = none/bare-metal, 1 = v1, 2 = v2
-	contForced   bool // <-- feat.ForceContainerCPUMem at startup
-	contDetected bool
+	cgroupVer    int    // 0 = none/bare-metal, 1 = v1, 2 = v2
+	contForced   bool   // <-- feat.ForceContainerCPUMem at startup
+	contDetected bool   // contReason != ""
+	contReason   string // why detected (marker file, /proc/1/cgroup token, private cgroup namespace)
 )
 
 // resolved cgroup-v2 paths (Linux only)
@@ -28,9 +30,12 @@ var (
 // - e.g. plain Docker: "/sys/fs/cgroup/"
 // - K8s:               "/sys/fs/cgroup/kubepods.slice/.../crio-<hash>.scope/"
 var (
+	contCgroupV2Base string // resolved v2 cgroup directory (trailing slash)
+
 	contCPUV2Stat string // contCgroupV2Base + "cpu.stat" (usage_usec, throttled_usec)
 	contCPUV2Max  string // contCgroupV2Base + "cpu.max"
 
+	// empty when memory controller is not enabled (use host memory)
 	contMemV2Max     string // contCgroupV2Base + "memory.max"     (limit in bytes or "max" (no limit))
 	contMemV2Current string // contCgroupV2Base + "memory.current" (current usage (bytes))
 	contMemV2Stat    string // contCgroupV2Base + "memory.stat"
@@ -52,12 +57,15 @@ func Init(forceCont bool) string {
 	debug.Assert(gcpu.num > 0)
 
 	contForced = forceCont
-	if contDetected = detect(); contDetected || forceCont {
+	contReason = detect()
+	contDetected = contReason != ""
+	if contDetected || forceCont {
 		initCgroupV2Paths() // resolve v2 base (noop on v1/bare-metal)
 		if err := gcpu.setNumCgroup(); err != nil {
 			nlog.Warningln(err)
 		}
 	}
+	logAcct()
 
 	// - warn GOMEMLIMIT
 	// - possibly reduce GOMAXPROCS to container's num CPUs
@@ -76,6 +84,31 @@ func Init(forceCont bool) string {
 		runtime.GOMAXPROCS(ncpu)
 	}
 	return _tag()
+}
+
+// log accounting mode and why it was selected
+func logAcct() {
+	var why string
+	switch {
+	case contDetected && contForced:
+		why = "container (" + contReason + ", ForceContainerCPUMem)"
+	case contDetected:
+		why = "container (" + contReason + ")"
+	case contForced:
+		why = "container (ForceContainerCPUMem)"
+	default:
+		nlog.Infoln("resource accounting: host (no container detected)")
+		return
+	}
+	switch cgroupVer {
+	case 2:
+		mem := cos.Ternary(contMemV2Max == "", "host memory (no memory.max)", "memory.max")
+		nlog.Infoln("resource accounting: cgroup v2,", why+", dir", contCgroupV2Base+",", mem)
+	case 1:
+		nlog.Infoln("resource accounting: cgroup v1,", why)
+	default:
+		nlog.Warningln("resource accounting: host,", why, "- no usable cgroup files")
+	}
 }
 
 func _tag() string {

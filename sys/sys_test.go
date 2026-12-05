@@ -6,6 +6,7 @@
 package sys_test
 
 import (
+	"flag"
 	"fmt"
 	"math"
 	"os"
@@ -28,6 +29,7 @@ import (
 //            golang:1.27   go test ./sys -run . -v -count=1 2>&
 
 func TestMain(m *testing.M) {
+	flag.Parse()
 	contTag := sys.Init(false /*forceCont*/)
 	if contTag != "" {
 		fmt.Println("TestMain/sys: running in container [", contTag, "]")
@@ -52,8 +54,8 @@ func TestLoadAvg(t *testing.T) {
 	la, err := sys.LoadAverage()
 	tassert.CheckFatal(t, err)
 	t.Logf("Load average: %.2f, %.2f, %.2f\n", la.One, la.Five, la.Fifteen)
-	tassert.Errorf(t, la.One > 0.0 && la.Five > 0.0 && la.Fifteen > 0.0,
-		"All load average must be positive ones")
+	tassert.Errorf(t, la.One >= 0 && la.Five >= 0 && la.Fifteen >= 0,
+		"load averages must be nonnegative")
 }
 
 func TestMemoryStats(t *testing.T) {

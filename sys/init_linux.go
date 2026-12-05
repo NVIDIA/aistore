@@ -15,21 +15,23 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 )
 
-// best-effort auto-detect running in container
-func detect() bool {
-	if _, err := os.Stat("/.dockerenv"); err == nil {
-		return true
+// best-effort auto-detect running in container; return the reason or empty string
+func detect() string {
+	for _, fname := range [...]string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(fname); err == nil {
+			return fname
+		}
 	}
 
 	var (
 		markers = [...]string{"docker", "containerd", "kubepods", "kube", "lxc", "libpod", "podman"}
-		yes     bool
+		reason  string
 	)
 	err := cos.ReadLines(rootProcess, func(line string) error {
 		line = strings.ToLower(line)
 		for _, s := range markers {
 			if strings.Contains(line, s) {
-				yes = true
+				reason = rootProcess + " (" + s + ")"
 				return io.EOF
 			}
 		}
@@ -38,5 +40,13 @@ func detect() bool {
 	if err != nil && err != io.EOF {
 		nlog.Warningln("failed to detect containerized runtime:", err)
 	}
-	return yes
+	if reason != "" {
+		return reason
+	}
+
+	// no markers: Podman and K8s (containerd, CRI-O) with private cgroup namespace
+	if privateCgroupNS() {
+		return "private cgroup namespace"
+	}
+	return ""
 }

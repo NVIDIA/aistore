@@ -25,9 +25,11 @@ import (
 // When a container starts with limited CPU usage its quota
 // is between 0.01 CPU and the number of CPUs on the host machine.
 // The function rounds up the calculated number.
+// prefer a usable v2 quota, then v1 (hybrid systems).
+// if neither works, keep resolved v2 CPU usage and memory accounting.
 func (t *cpu) setNumCgroup() error {
 	var errV2 error
-	if contCPUV2Max != "" {
+	if contCPUV2Stat != "" {
 		n, err := containerNumCPUV2()
 		if err == nil {
 			cgroupVer = 2
@@ -37,18 +39,23 @@ func (t *cpu) setNumCgroup() error {
 		errV2 = err
 	}
 
-	n1, errV1 := containerNumCPUV1()
-	if errV1 == nil {
+	// cgroup v1 (obsolete; to be removed)
+	n, err := containerNumCPUV1()
+	if err == nil {
 		cgroupVer = 1
-		t.num = n1
+		t.num = n
 		return nil
 	}
-
-	if cos.IsNotExist(errV2) && cos.IsNotExist(errV1) {
-		return fmt.Errorf("%s no cgroup v1/v2 files; using runtime.NumCPU() = %d", errPrefixCPU, t.num)
+	if errV2 != nil {
+		cgroupVer = 2
+		return fmt.Errorf("%s: failed to read cgroup v2 CPU quota (%q): %v; using runtime.NumCPU() = %d",
+			errPrefixCPU, contCPUV2Max, errV2, t.num)
 	}
-	return fmt.Errorf("%s: failed to read container CPU count: v2 (%q): %v; v1 (%q, %q): %v",
-		errPrefixCPU, contCPUV2Max, errV2, contCPULimit, contCPUPeriod, errV1)
+	if cos.IsNotExist(err) {
+		return fmt.Errorf("%s: no cgroup v1/v2 files; using runtime.NumCPU() = %d", errPrefixCPU, t.num)
+	}
+	return fmt.Errorf("%s: failed to read cgroup v1 CPU quota (%q, %q): %v; using runtime.NumCPU() = %d",
+		errPrefixCPU, contCPULimit, contCPUPeriod, err, t.num)
 }
 
 func (*cpu) read() (sample sample, err error) {
@@ -151,7 +158,7 @@ func parseCgroupV2Stat(data []byte) (usageNs, throttledUsec int64) {
 // - parse the aggregate "cpu" line from /proc/stat
 // - require at least 9 fields
 // - sum up (user, nice, system, irq, softirq, and steal) jiffies
-// - explicitly exclude idle and iowait; ignor guest/guest_nice (already included)
+// - explicitly exclude idle and iowait; ignore guest/guest_nice (already included)
 func readProcStatCPUUsage() (int64, error) {
 	data, err := os.ReadFile(hostProcStat)
 	if err != nil {

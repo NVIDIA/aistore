@@ -59,11 +59,13 @@ At startup, the package initializes a process-wide CPU count:
 
 The cgroup version is determined once during package's `Init()` call:
 
-1. Try cgroup v2 (`cpu.max`).
-2. Fall back to cgroup v1 (`cpu.cfs_quota_us / cpu.cfs_period_us`).
-3. If both fail or are missing, keep `runtime.NumCPU()`.
+1. If cgroup v2 paths resolve (`/proc/self/cgroup` => `cpu.stat`), try the CPU quota (`cpu.max`).
+2. If the v2 quota is unavailable or invalid, try cgroup v1 (`cpu.cfs_quota_us / cpu.cfs_period_us`) to preserve hybrid-system accounting.
+3. If neither quota works, keep `runtime.NumCPU()`. Resolved v2 paths still select v2 CPU usage and memory accounting.
 
-Errors from both paths are aggregated and reported to stderr (nlog is not yet available at init time).
+Failures are logged at startup, followed by a `resource accounting:` line that shows the selected mode, the reason, and the resolved v2 directory.
+
+On macOS, memory statistics and load averages require cgo. The `sys` package also builds with `CGO_ENABLED=0`; these readers then return an explicit error instead of statistics.
 
 ### Utilization model
 
@@ -161,7 +163,7 @@ If `MemAvailable` is not present (older kernels), `ActualFree` falls back to `Me
 
 ### Container memory (cgroup v2)
 
-1. `memory.max` - limit in bytes, or `"max"` (no limit → fall back to host)
+1. `memory.max` - limit in bytes, or `"max"` (no limit → fall back to host); when `memory.max` does not exist at startup (memory controller not enabled), use host memory
 2. `memory.current` - current usage including kernel caches
 3. `memory.stat` - `inactive_file` used as reclaimable cache (`BuffCache`)
 
@@ -181,8 +183,11 @@ Swap statistics are always host statistics regardless of cgroup version.
 
 Container detection uses a best-effort heuristic at init time:
 
-1. Check for `/.dockerenv`
+1. Check for `/.dockerenv` (Docker) and `/run/.containerenv` (Podman)
 2. Scan `/proc/1/cgroup` for markers: `docker`, `containerd`, `kubepods`, `kube`, `lxc`, `libpod`, `podman`
+3. Check for private cgroup namespace (cgroup v2 default for Docker, Podman, containerd, CRI-O): `/proc/self/cgroup` is `0::/` and `/sys/fs/cgroup` has `cpu.max` or `memory.max` - the root of the actual hierarchy has neither
+
+Cgroup files or resource limits alone never make a node containerized: bare-metal nodes, including systemd services with resource limits, use host accounting.
 
 If auto-detection fails but the deployment is known to be containerized, set the `ForceContainerCPUMem` feature flag. This forces cgroup-based CPU and memory accounting. Requires restart.
 

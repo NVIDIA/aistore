@@ -6,4 +6,4 @@
 package sys
 
 // best-effort auto-detect running in container
-func detect() bool { return false }
+func detect() string { return "" }

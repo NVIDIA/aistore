@@ -24,17 +24,43 @@ const (
 
 // unified v2 system: /proc/self/cgroup contains a single line: "0::/<relative-path>";
 // hybrid v1+v2:      multiple lines; look for the "0::" entry;
-// pure v1 system:    "0::" line is absent - return false.
-func initCgroupV2Paths() bool {
-	var rel string
-	err := cos.ReadLines(selfCgroup, func(line string) error {
+// pure v1 system:    "0::" line is absent - return empty string.
+func cgroupV2Rel() (rel string, err error) {
+	err = cos.ReadLines(selfCgroup, func(line string) error {
 		if after, ok := strings.CutPrefix(line, "0::"); ok {
 			rel = after
 			return io.EOF // stop
 		}
 		return nil
 	})
-	if err != nil || rel == "" {
+	return rel, err
+}
+
+// private cgroup namespace (v2 default: Docker, Podman, containerd, CRI-O)
+// - the kernel shows the namespace root as "0::/" in /proc/self/cgroup
+// - the root of the actual hierarchy has neither cpu.max nor memory.max
+// - hence "0::/" with either file present means a namespaced, non-root cgroup
+// - bare-metal processes, including systemd services with limits, never match
+func privateCgroupNS() bool {
+	rel, err := cgroupV2Rel()
+	if err != nil || rel != "/" {
+		return false
+	}
+	for _, knob := range [...]string{cgV2CPUMax, cgV2MemMax} {
+		if _, err := os.Stat(contBase + "/" + knob); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func initCgroupV2Paths() bool {
+	rel, err := cgroupV2Rel()
+	if err != nil {
+		nlog.Warningln("cgroup v2:", err)
+		return false
+	}
+	if rel == "" {
 		return false
 	}
 
@@ -50,11 +76,15 @@ func initCgroupV2Paths() bool {
 	}
 
 	// standard v2 knobs in the same cgroup directory
+	contCgroupV2Base = base
 	contCPUV2Stat = base + cgV2CPUStat
 	contCPUV2Max = base + cgV2CPUMax
-	contMemV2Max = base + cgV2MemMax
-	contMemV2Current = base + cgV2MemCur
-	contMemV2Stat = base + cgV2MemStat
 
+	// memory controller may not be enabled for this cgroup - use host memory
+	if _, err := os.Stat(base + cgV2MemMax); !cos.IsNotExist(err) {
+		contMemV2Max = base + cgV2MemMax
+		contMemV2Current = base + cgV2MemCur
+		contMemV2Stat = base + cgV2MemStat
+	}
 	return true
 }

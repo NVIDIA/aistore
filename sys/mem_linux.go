@@ -87,6 +87,7 @@ func readMemHost() (mem MemStat, err error) {
 //   mask container-local memory pressure / OOM risk.
 // - If memory.max == "max", the container has no explicit memory limit and
 //   host memory becomes the effective scope, so we fall back to readMemHost().
+//   Same when memory.max does not exist at init time (memory controller not enabled).
 // - `memory.current` includes reclaimable page cache and kernel buffers;
 //   therefore `Used` may overstate pressure for GC decisions.
 // - `memory.stat` is treated as best-effort. When available, `inactive_file`
@@ -98,6 +99,9 @@ func readMemHost() (mem MemStat, err error) {
 // - `Used` is capped at `Total` to guard against transient overshoot near OOM.
 
 func readMemCgroupV2() (mem MemStat, _ error) {
+	if contMemV2Max == "" {
+		return readMemHost()
+	}
 	// 1. memory limit
 	line, err := cos.ReadOneLine(contMemV2Max)
 	if err != nil {

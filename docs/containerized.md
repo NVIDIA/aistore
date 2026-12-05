@@ -35,9 +35,17 @@ AIS initializes CPU and memory accounting in two stages:
 - a minimal package init that always has a safe default
 - a runtime `sys.Init()` phase that performs container detection, resolves the cgroup version once, applies container-aware CPU count, and adjusts `GOMAXPROCS`
 
-The container-detection step is best-effort. AIS checks for common markers such as `/.dockerenv` and well-known cgroup tokens including `docker`, `containerd`, `kubepods`, `kube`, `lxc`, `libpod`, and `podman`.
+The container-detection step is best-effort. AIS checks, in order:
 
-At startup, AIS logs the effective runtime context.
+- marker files: `/.dockerenv` (Docker) and `/run/.containerenv` (Podman)
+- well-known cgroup tokens in `/proc/1/cgroup`, including `docker`, `containerd`, `kubepods`, `kube`, `lxc`, `libpod`, and `podman`
+- private cgroup namespace - the cgroup v2 default for Docker, Podman, containerd, and CRI-O:
+  - the kernel shows the namespace root as `0::/` in `/proc/self/cgroup`, which hides the tokens above
+  - AIS recognizes `0::/` combined with `cpu.max` or `memory.max` under `/sys/fs/cgroup` - the root of the actual cgroup hierarchy has neither file
+
+Cgroup files or resource limits alone do not make a node containerized: a bare-metal AIS node, including a systemd service with `CPUQuota=` or `MemoryMax=`, uses host accounting.
+
+At startup, AIS logs a `resource accounting:` line before the runtime header. It shows the selected mode, the reason, and (for cgroup v2) the resolved cgroup directory.
 
 ### Example startup log
 
@@ -51,6 +59,14 @@ In this example:
 * `runtime=80` is what the Go runtime sees on the host
 * `CPUs(40, ...)` is the effective CPU count AIS uses after applying cgroup-aware accounting
 * `container:cgroup-v2` means AIS detected a containerized cgroup-v2 environment
+
+The accompanying accounting line may look as follows:
+
+```console
+I 18:55:47.766512 init:106 resource accounting: cgroup v2, container (private cgroup namespace), dir /sys/fs/cgroup/, memory.max
+```
+
+If the v2 CPU quota (`cpu.max`) cannot be read, AIS first tries v1 accounting for compatibility with hybrid systems. If neither quota works, AIS logs a warning and keeps `runtime.NumCPU()` while still using the resolved cgroup v2 CPU usage and memory accounting.
 
 This is expected when a pod or container is allowed to use only a subset of the host's CPU capacity.
 
@@ -227,7 +243,7 @@ This forces cgroup-based CPU and memory accounting and is intended for unusual d
 Use it when:
 
 * AIS is running in a container or pod
-* startup logs do not show "container" in the first 10-12 lines
+* startup logs do not show "container" in the first 10-12 lines (or show `resource accounting: host`)
 * reported CPU or memory clearly matches the host instead of the container
 
 ## How to validate the behavior

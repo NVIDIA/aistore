@@ -118,6 +118,3 @@ func readMemHost() (mem MemStat, err error) {
 	mem.SwapUsed = sstats.Used
 	return mem, nil
 }
-
-func readMemCgroupV2() (MemStat, error) { return MemStat{}, errDarwin }
-func readMemCgroupV1() (MemStat, error) { return MemStat{}, errDarwin }
