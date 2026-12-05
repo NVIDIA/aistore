@@ -6,6 +6,7 @@
 package integration_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -19,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"os"
 	"slices"
@@ -2389,5 +2391,106 @@ func TestS3ListObjectsCrossProxyPages(t *testing.T) {
 	tassert.Fatalf(t, len(seen) == len(expected), "expected %d objects across pages, got %d", len(expected), len(seen))
 	for i := range expected {
 		tassert.Fatalf(t, seen[i] == expected[i], "position %d: expected %q, got %q", i, expected[i], seen[i])
+	}
+}
+
+// S3 clients (Boto3, AWS CLI) expose user metadata in case-sensitive dictionaries:
+// check x-amz-meta-* names on the wire - direct (redirect) and reverse-proxied
+func TestS3MetadataHeaderCasing(t *testing.T) {
+	config := tools.GetClusterConfig(t)
+	if !strings.HasPrefix(proxyURL, "http://") || config.Auth.ClientAuthRequired || config.Auth.RequiresProxyMediation() {
+		t.Skip("raw HTTP header check requires HTTP cluster without authentication")
+	}
+	var (
+		bp = tools.BaseAPIParams(proxyURL)
+		m  = ioContext{
+			t:         t,
+			bck:       cmn.Bck{Name: "s3-meta-" + trand.String(8), Provider: apc.AIS},
+			num:       1,
+			fileSize:  128,
+			fixedSize: true,
+		}
+		metadata = cos.StrKVs{"X-Amz-Meta-Owner": "TeamA", "X-Amz-Meta-Suite": "META-02", "X-Amz-Meta-Project-Name": "Training"}
+	)
+	tools.CreateBucket(t, proxyURL, m.bck, nil, true /*cleanup*/)
+	m.init(false /*cleanup*/)
+	m.puts()
+	objName := m.objNames[0]
+	tassert.CheckFatal(t, api.SetObjectCustomProps(bp, m.bck, objName, metadata, true /*setNew*/))
+
+	check := func(t *testing.T) {
+		for _, method := range []string{http.MethodHead, http.MethodGet} {
+			hdrs := rawS3Headers(t, method, proxyURL+"/s3/"+m.bck.Name+"/"+objName)
+			for k, v := range metadata {
+				tassert.Errorf(t, hdrs[strings.ToLower(k)] == v, "%s: missing lowercase %q: %v", method, k, hdrs)
+			}
+			// all x-amz-meta-* (including ais checksum)
+			for k := range hdrs {
+				if l := len(aiss3.HeaderMetaPrefix); len(k) > l && strings.EqualFold(k[:l], aiss3.HeaderMetaPrefix) {
+					tassert.Errorf(t, k == strings.ToLower(k), "%s: not lowercase: %q", method, k)
+				}
+			}
+		}
+	}
+	t.Run("redirect", func(t *testing.T) {
+		if config.Features.IsSet(feat.S3ReverseProxy) {
+			t.Skip("cluster runs with", feat.S3ReverseProxy.String())
+		}
+		check(t)
+	})
+	t.Run("reverse-proxy", func(t *testing.T) {
+		tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
+		check(t)
+	})
+}
+
+// read raw response header names (net/http and SDKs canonicalize them); follow 307
+func rawS3Headers(t *testing.T, method, endpoint string) map[string]string {
+	t.Helper()
+	for range 5 {
+		status, hdrs := rawS3Req(t, method, endpoint)
+		if strings.Contains(status, " 307 ") {
+			u, err := url.Parse(endpoint)
+			tassert.CheckFatal(t, err)
+			redirect, err := u.Parse(hdrs["Location"])
+			tassert.CheckFatal(t, err)
+			endpoint = redirect.String()
+			continue
+		}
+		tassert.Fatalf(t, strings.Contains(status, " 200 "), "unexpected response %q", status)
+		return hdrs
+	}
+	t.Fatal("too many S3 redirects")
+	return nil
+}
+
+func rawS3Req(t *testing.T, method, endpoint string) (string, map[string]string) {
+	u, err := url.Parse(endpoint)
+	tassert.CheckFatal(t, err)
+	conn, err := net.DialTimeout("tcp", u.Host, 10*time.Second)
+	tassert.CheckFatal(t, err)
+	defer conn.Close()
+	tassert.CheckFatal(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+
+	req, err := http.NewRequest(method, endpoint, http.NoBody)
+	tassert.CheckFatal(t, err)
+	req.Close = true
+	tassert.CheckFatal(t, req.Write(conn))
+
+	var (
+		reader = textproto.NewReader(bufio.NewReader(conn))
+		hdrs   = make(map[string]string)
+	)
+	status, err := reader.ReadLine()
+	tassert.CheckFatal(t, err)
+	for {
+		line, err := reader.ReadLine()
+		tassert.CheckFatal(t, err)
+		if line == "" {
+			return status, hdrs
+		}
+		k, v, ok := strings.Cut(line, ":")
+		tassert.Fatalf(t, ok, "invalid HTTP header %q", line)
+		hdrs[k] = strings.TrimSpace(v)
 	}
 }

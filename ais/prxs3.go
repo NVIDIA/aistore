@@ -979,11 +979,13 @@ func (p *proxy) s3Redirect(w http.ResponseWriter, r *http.Request, si *meta.Snod
 // so the URL rewrite below cannot invalidate the signature
 func (p *proxy) s3ReverseRequest(w http.ResponseWriter, r *http.Request, si *meta.Snode, smap *smapX) {
 	p.setIntraHdrs(r, smap, si != nil)
-	p.reverseRequest(s3ResponseWriter{w}, r, si.ID(), si.URL(cmn.NetIntraData), p.rpErrHandlerS3)
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		w = s3ResponseWriter{w} // user metadata
+	}
+	p.reverseRequest(w, r, si.ID(), si.URL(cmn.NetIntraData), p.rpErrHandlerS3)
 }
 
-// ReverseProxy canonicalizes headers when copying them to the client response.
-// Normalize metadata only after that copy, immediately before writing headers.
+// lowercase x-amz-meta-* after ReverseProxy copies (and canonicalizes) response headers
 type s3ResponseWriter struct{ http.ResponseWriter }
 
 func (w s3ResponseWriter) WriteHeader(status int) {

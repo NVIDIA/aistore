@@ -393,8 +393,9 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 	// - https://docs.aws.amazon.com/AmazonS3/latest/dev/UsingMetadata.html
 	// - https://docs.aws.amazon.com/AmazonS3/latest/API/RESTCommonResponseHeaders.html
 	if cksum := op.Checksum(); cksum != nil && cksum.Ty() != cos.ChecksumNone {
-		hdr.Set(cos.S3MetadataChecksumType, cksum.Ty())
-		hdr.Set(cos.S3MetadataChecksumVal, cksum.Val())
+		// lowercase on the wire (see s3.SetS3Headers)
+		hdr[cos.S3MetadataChecksumType] = []string{cksum.Ty()}
+		hdr[cos.S3MetadataChecksumVal] = []string{cksum.Val()}
 	}
 }
 
