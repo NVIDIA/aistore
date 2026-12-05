@@ -31,6 +31,7 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 ### Fixed
 
 - `MultipartUpload.create()` clears the previous session's parts when starting a new upload.
+- Build `Object.uname` with slash separators for object copies and direct reads.
 - Fixed importing the Python SDK on Windows.
 - `ObjectRange` accepts equal start and end indices for a single object.
 - Streaming ETL direct PUT retries wait before reopening the source stream.

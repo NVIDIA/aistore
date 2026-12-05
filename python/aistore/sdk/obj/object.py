@@ -6,7 +6,7 @@
 from dataclasses import dataclass
 from io import BufferedIOBase
 from typing import Dict, Optional
-import os
+import posixpath
 from urllib.parse import quote
 
 from requests import Response
@@ -117,7 +117,8 @@ class Object:
         Returns:
             str: The unified name in the format bucket_path/object_name
         """
-        return os.path.join(self._bck_details.path, self.name)
+        # Keep leading-slash names unqualified so the server rejects them as copy destinations.
+        return posixpath.join(self._bck_details.path, self.name)
 
     @property
     def props(self) -> ObjectProps:
