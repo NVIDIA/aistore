@@ -5,11 +5,14 @@
 
 # pylint: disable=duplicate-code
 
+import ntpath
 import random
 import unittest
 import io
 import tarfile
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
 import pytest
 import xxhash
 
@@ -724,6 +727,34 @@ class TestObjectOps(ParallelTestBase):
         object_names = [obj.name for obj in all_objects]
         self.assertIn(source_obj.name, object_names)
         self.assertIn(new_name, object_names)
+
+    def test_copy_object_with_drive_like_name(self):
+        """Treat a drive-like prefix as part of the destination object name."""
+        source_obj, content = self._create_object_with_content()
+        dest_bucket = self._create_bucket(prefix="copy-dest-bucket")
+        dest_obj = dest_bucket.object("c:folder/object")
+
+        # Emulate Windows path handling without changing the host filesystem API.
+        with patch(
+            "aistore.sdk.obj.object.os", SimpleNamespace(path=ntpath), create=True
+        ):
+            source_obj.copy(dest_obj)
+
+        self.assertEqual(dest_obj.get_reader().read_all(), content)
+
+    def test_copy_rejects_leading_slash_destination(self):
+        """Reject a leading slash without overwriting the existing object."""
+        bucket = self._create_bucket(prefix="copy-dest-bucket")
+        source = bucket.object("source")
+        source.get_writer().put_content(b"source data")
+        existing = bucket.object("existing")
+        existing.get_writer().put_content(b"original data")
+
+        try:
+            with self.assertRaises(AISError):
+                source.copy(bucket.object("/existing"))
+        finally:
+            self.assertEqual(existing.get_reader().read_all(), b"original data")
 
     def test_copy_multiple_objects_sequence(self):
         """Test copying multiple objects in sequence to verify no conflicts."""
