@@ -10,6 +10,7 @@ from tests.integration import AWS_BUCKET
 from tests.utils import random_string
 
 
+# pylint: disable=too-many-public-methods
 class TestObjectMultipartOps(ParallelTestBase):
     """Integration tests for multipart upload operations."""
 
@@ -489,6 +490,20 @@ class TestObjectMultipartOps(ParallelTestBase):
 
         # Verify the error indicates the upload no longer exists
         self.assertIn("does not exist", context.exception.message)
+
+    def test_multipart_upload_reuse(self):
+        """Verify a new session can reuse a completed or aborted upload handle."""
+        for finish in ("complete", "abort"):
+            with self.subTest(finish=finish):
+                obj = self._create_local_object(suffix=finish)
+                mpu = obj.multipart_upload().create()
+                mpu.add_part(1).put_content(b"first upload")
+                getattr(mpu, finish)()
+
+                mpu.create()
+                mpu.add_part(1).put_content(b"second upload")
+                mpu.complete()
+                self.assertEqual(obj.get_reader().read_all(), b"second upload")
 
     @unittest.skipUnless(AWS_BUCKET, "AWS bucket is not set")
     def test_multipart_upload_aws_minimum_part_size(self):
