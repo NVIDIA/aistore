@@ -204,7 +204,8 @@ func (pts *PresignedReq) DoReader(client *http.Client) (*PresignedResp, error) {
 		return &PresignedResp{StatusCode: http.StatusInternalServerError}, err
 	}
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+	// any 2xx (e.g., abort-multipart returns 204); see also backendErrStatus
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		output, _ := cos.ReadAll(resp.Body)
 		resp.Body.Close()
 		return &PresignedResp{StatusCode: resp.StatusCode}, fmt.Errorf("invalid status: %d, output: %s", resp.StatusCode, string(output))

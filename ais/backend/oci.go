@@ -417,7 +417,7 @@ func ociErrorToAISError(op, bucketName, objectPath, byteRange string, errIn erro
 		nlog.InfoDepth(1, "end "+ociErrPrefix+" ===========================")
 	}
 
-	return statusCode, errOut
+	return backendErrStatus(statusCode), errOut
 }
 
 func ociClientToAISError(op, bucketName, objectPath string, err error) (int, error) {

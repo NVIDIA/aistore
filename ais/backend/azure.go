@@ -174,7 +174,7 @@ func azureErrorToAISError(azureError error, bck *cmn.Bck, objName string) (int, 
 	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
 		return status, cmn.NewErrTooManyRequests(err, status)
 	}
-	return status, err
+	return backendErrStatus(status), err
 }
 
 // azure error is usually a sizeable multi-line text with items including:

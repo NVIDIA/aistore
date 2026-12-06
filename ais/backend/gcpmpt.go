@@ -101,7 +101,7 @@ func (gsbp *gsbp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Reques
 	defer resp.Body.Close()
 
 	if err := checkMptResponse(resp, http.StatusOK); err != nil {
-		return "", resp.StatusCode, fmt.Errorf("gcp: failed to initiate multipart upload: %w", err)
+		return "", backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to initiate multipart upload: %w", err)
 	}
 
 	var result initiateMptUploadResult
@@ -161,7 +161,7 @@ func (gsbp *gsbp) PutMptPart(ctx context.Context, lom *core.LOM, reader cos.Read
 	defer resp.Body.Close()
 
 	if err := checkMptResponse(resp, http.StatusOK); err != nil {
-		return "", resp.StatusCode, fmt.Errorf("gcp: failed to upload part %d: %w", partNum, err)
+		return "", backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to upload part %d: %w", partNum, err)
 	}
 
 	etag := resp.Header.Get("ETag")
@@ -233,7 +233,7 @@ func (gsbp *gsbp) CompleteMpt(ctx context.Context, lom *core.LOM, _ *http.Reques
 	defer resp.Body.Close()
 
 	if err := checkMptResponse(resp, http.StatusOK); err != nil {
-		return "", "", resp.StatusCode, fmt.Errorf("gcp: failed to complete multipart upload: %w", err)
+		return "", "", backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to complete multipart upload: %w", err)
 	}
 
 	var result completeMptUploadResult
@@ -285,7 +285,7 @@ func (gsbp *gsbp) AbortMpt(ctx context.Context, lom *core.LOM, _ *http.Request, 
 	}
 	defer resp.Body.Close()
 	if err := checkMptResponse(resp, http.StatusNoContent); err != nil {
-		return resp.StatusCode, fmt.Errorf("gcp: failed to abort multipart upload: %w", err)
+		return backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to abort multipart upload: %w", err)
 	}
 	return 0, nil
 }

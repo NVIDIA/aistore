@@ -309,3 +309,11 @@ func mptContext(ctx context.Context) context.Context {
 	}
 	return ctx
 }
+
+// map non-error positive backend status below 400 (redirects, etc.) => to 400
+func backendErrStatus(status int) int {
+	if status > 0 && status < http.StatusBadRequest {
+		return http.StatusBadRequest
+	}
+	return status
+}

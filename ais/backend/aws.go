@@ -1068,7 +1068,7 @@ func awsErrorToAISError(awsError error, bck *cmn.Bck, objName string, details ..
 			e := fmt.Errorf("%s[%s: %s]", aiss3.ErrPrefix, code, bck.Cname(objName))
 			return status, cmn.NewErrTooManyRequests(e, status)
 		default:
-			return status, _awsErr(awsError, code, detail)
+			return backendErrStatus(status), _awsErr(awsError, code, detail)
 		}
 	}
 }
@@ -1108,5 +1108,5 @@ func _awsPresignedStatus(resp *aiss3.PresignedResp) int {
 	if resp == nil {
 		return 0
 	}
-	return resp.StatusCode
+	return backendErrStatus(resp.StatusCode)
 }

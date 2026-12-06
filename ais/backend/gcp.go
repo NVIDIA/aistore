@@ -806,7 +806,7 @@ func gcpErrorToAISError(gcpError error, bck *cmn.Bck) (int, error) {
 	case apiErr.Code == http.StatusTooManyRequests || apiErr.Code == http.StatusServiceUnavailable:
 		return apiErr.Code, cmn.NewErrTooManyRequests(err, apiErr.Code)
 	default:
-		return apiErr.Code, err
+		return backendErrStatus(apiErr.Code), err
 	}
 }
 

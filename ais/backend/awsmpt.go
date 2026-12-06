@@ -35,7 +35,7 @@ func (*s3bp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Request) (i
 		}
 		resp, err := pts.Do(core.T.DataClient())
 		if err != nil {
-			return "", resp.StatusCode, err
+			return "", _awsPresignedStatus(resp), err
 		}
 		if resp != nil {
 			result, err := aiss3.DecodeXML[aiss3.InitiateMptUploadResult](resp.Body)
