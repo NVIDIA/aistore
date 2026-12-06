@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"sync"
 
@@ -101,9 +100,10 @@ func (reb *Reb) jogEC(mi *fs.Mountpath, bck *cmn.Bck, wg *sync.WaitGroup, rargs 
 // The CT is on a local drive and not loaded into SGL. Just read and send.
 func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, xreb *xs.Rebalance, dm *bundle.DM, workFQN ...string) error {
 	var (
-		lom    *core.LOM
-		fqn    = ct.FQN()
 		action = uint32(ecActRebCT)
+		roc    cos.ReadOpenCloser
+		attrs  cmn.ObjAttrs
+		err    error
 	)
 	if err := xreb.AbortErr(); err != nil {
 		nlog.Warningln(xreb.Name(), "walk-ec aborted", err)
@@ -111,45 +111,21 @@ func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, x
 	}
 
 	if len(workFQN) != 0 {
-		fqn = workFQN[0]
 		action = ecActMoveCT
-	}
-	// TODO: unify acquiring a reader for LOM and CT
-	if ct.ContentType() == fs.ObjCT {
-		lom = core.AllocLOM(ct.ObjectName())
-		if err := lom.InitBck(ct.Bck()); err != nil {
-			core.FreeLOM(lom)
-			return err
-		}
-		lom.Lock(false)
-		if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
-			lom.Unlock(false)
-			core.FreeLOM(lom)
-			return err
-		}
+		// displaced workfiles are private and immutable
+		roc, err = cos.NewFileHandle(workFQN[0])
+		attrs = ctAttrs(md)
 	} else {
-		lom = nil // sending slice; TODO: rlock
+		roc, attrs, err = ec.OpenCT(ct, md)
 	}
-
-	// open
-	var (
-		errReader error
-		roc       cos.ReadOpenCloser
-	)
-	if lom != nil {
-		defer core.FreeLOM(lom)
-		roc, errReader = lom.NewDeferROC(true /*loaded*/) // + unlock
-	} else {
-		roc, errReader = cos.NewFileHandle(fqn)
-	}
-	if errReader != nil {
-		return errReader
+	if err != nil {
+		return err
 	}
 
 	// transmit
 	ntfn := stageNtfn{daemonID: core.T.SID(), stage: rebStageTraverse, rebID: reb.rebID(), md: md, action: action}
 	o := transport.AllocSend()
-	o.Hdr = transport.ObjHdr{ObjName: ct.ObjectName(), ObjAttrs: ctAttrs(md, lom)}
+	o.Hdr = transport.ObjHdr{ObjName: ct.ObjectName(), ObjAttrs: attrs}
 	o.Hdr.Bck.Copy(ct.Bck().Bucket())
 
 	o.Hdr.Opaque = ntfn.NewPack(rebMsgEC)
@@ -162,19 +138,10 @@ func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, x
 	return nil
 }
 
-// object attributes of a CT being sent:
-// - replica: the LOM's
-// - slice: its size and its own checksum (recorded in the slice's metafile at encode or restore);
-// the receiver validates the payload against the latter (see ec.WriteSliceAndMeta)
-func ctAttrs(md *ec.Metadata, lom *core.LOM) (oah cmn.ObjAttrs) {
-	oah.Size = md.Size
-	if lom != nil {
-		oah.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
-	}
-	if md.SliceID != 0 {
-		oah.Size = ec.SliceSize(md.Size, md.Data)
-		oah.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
-	}
+// displaced slices retain their own metadata; published CTs use ec.OpenCT
+func ctAttrs(md *ec.Metadata) (oah cmn.ObjAttrs) {
+	oah.Size = ec.SliceSize(md.Size, md.Data)
+	oah.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
 	return oah
 }
 
@@ -182,7 +149,10 @@ func ctAttrs(md *ec.Metadata, lom *core.LOM) (oah cmn.ObjAttrs) {
 //  1. Full object/replica is received
 //  2. A CT is received and this target is not the default target (it
 //     means that the CTs came from default target after EC had been rebuilt)
-func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader, xreb *xs.Rebalance) (err error) {
+//
+// best-effort: never wait on the object lock (cmn.ErrBusy)
+func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader, xreb *xs.Rebalance,
+	displace *ec.Metadata, workFQN string) (err error) {
 	bck := meta.CloneBck(&hdr.Bck)
 	if ern := bck.Init(core.T.Bowner()); ern != nil {
 		return ern
@@ -190,14 +160,20 @@ func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader,
 
 	md := ntfn.md.NewPack()
 	if ntfn.md.SliceID != 0 {
-		args := &ec.WriteArgs{Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb}
+		args := &ec.WriteArgs{
+			Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb,
+			Displace: displace, DisplaceFQN: workFQN, NoWait: true,
+		}
 		err = ec.WriteSliceAndMeta(hdr, args)
 	} else {
 		var lom *core.LOM
 		lom, err = ec.AllocLomFromHdr(hdr)
 		if err == nil {
 			defer core.FreeLOM(lom)
-			args := &ec.WriteArgs{Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb}
+			args := &ec.WriteArgs{
+				Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb,
+				Displace: displace, DisplaceFQN: workFQN, NoWait: true,
+			}
 			err = ec.WriteReplicaAndMeta(lom, args)
 		}
 	}
@@ -248,6 +224,12 @@ func detectLocalCT(req *stageNtfn, ct *core.CT) (*ec.Metadata, error) {
 	if _, ok := req.md.Daemons[core.T.SID()]; !ok {
 		return nil, nil
 	}
+	// publication can expose a provisional metafile until the data step completes
+	// (best-effort: never wait on the object lock)
+	if !ct.TryLock(false) {
+		return nil, cmn.NewErrBusy("object", ct.Cname())
+	}
+	defer ct.Unlock(false)
 	mdCT, err := core.NewCTFromBO(ct.Bck(), ct.ObjectName(), fs.ECMetaCT)
 	if err != nil {
 		return nil, err
@@ -259,63 +241,18 @@ func detectLocalCT(req *stageNtfn, ct *core.CT) (*ec.Metadata, error) {
 	return locMD, err
 }
 
-// When a target receives a slice and the target has a slice with different ID:
-// - move slice to a workfile directory
-// - return Snode that must receive the local slice, and workfile path
-// - the caller saves received CT to local drives, and then sends workfile
-func (reb *Reb) renameLocalCT(req *stageNtfn, ct *core.CT, md *ec.Metadata) (
-	workFQN string, moveTo *meta.Snode, err error) {
+// When a target receives a CT and has a slice with a different ID (same generation):
+// - choose the target to receive the local slice (network calls; no object lock)
+// - the commit then moves the local slice to a workfile (see ec.WriteArgs.Displace)
+// - and the caller sends that workfile
+func (reb *Reb) conflictTarget(req *stageNtfn, ct *core.CT, md *ec.Metadata) (*meta.Snode, error) {
 	if md == nil || req.action == ecActMoveCT {
-		return
+		return nil, nil
 	}
 	if md.SliceID == 0 || md.SliceID == req.md.SliceID || req.md.Generation != md.Generation {
-		return
+		return nil, nil
 	}
-	// choose the destination first (network calls; no object lock)
-	if moveTo, err = reb.findEmptyTarget(md, ct, req.daemonID); err != nil {
-		return
-	}
-	if workFQN, err = displaceLocalCT(ct, md); err != nil || workFQN == "" {
-		moveTo = nil // (changed since detected: nothing to move)
-	}
-	return
-}
-
-// under wlock: move the local slice to a workfile only if it is still the one examined
-// (atomic rename does not guarantee that the slice remained unchanged after detection)
-func displaceLocalCT(ct *core.CT, md *ec.Metadata) (string, error) {
-	ct.Lock(true)
-	defer ct.Unlock(true)
-	if !isLocalCT(ct, md) {
-		return "", nil
-	}
-	fqn := ct.GenFQN(fs.WorkCT, "reb-slice-conflict")
-	// (same mountpath)
-	if err := os.Rename(ct.FQN(), fqn); err != nil {
-		return "", err
-	}
-	return fqn, nil
-}
-
-// under wlock: move the displaced slice back if nothing replaced it; otherwise remove it
-func restoreLocalCT(ct *core.CT, md *ec.Metadata, workFQN string) {
-	ct.Lock(true)
-	defer ct.Unlock(true)
-	if _, err := os.Stat(ct.FQN()); cos.IsNotExist(err) && isLocalCT(ct, md) {
-		if errMv := os.Rename(workFQN, ct.FQN()); errMv != nil {
-			nlog.Errorln("failed to restore displaced slice", ct.FQN(), "[", errMv, "]")
-		}
-		return
-	}
-	if errRm := cos.RemoveFile(workFQN); errRm != nil {
-		nlog.Errorln("failed to remove displaced slice", workFQN, "[", errRm, "]")
-	}
-}
-
-// local metafile still has md's (generation, slice ID)
-func isLocalCT(ct *core.CT, md *ec.Metadata) bool {
-	cur, err := ec.LoadMetadata(ct.GenFQN(fs.ECMetaCT))
-	return err == nil && cur.Generation == md.Generation && cur.SliceID == md.SliceID
+	return reb.findEmptyTarget(md, ct, req.daemonID)
 }
 
 func (reb *Reb) walkEC(fqn string, de fs.DirEntry) error {
@@ -382,5 +319,13 @@ func (reb *Reb) walkEC(fqn string, de fs.DirEntry) error {
 	if err != nil {
 		return nil
 	}
-	return reb.sendFromDisk(ct, md, hrwTarget, xreb, dm)
+	err = reb.sendFromDisk(ct, md, hrwTarget, xreb, dm)
+	if err != nil && (cos.IsNotExist(err) || errors.Is(err, ec.ErrorCTChanged)) {
+		// changed or removed since loaded: skip it without halting the walk
+		if cmn.Rom.V(4, cos.ModReb) {
+			nlog.Infoln(xreb.Name(), "skip", ct.Cname(), err)
+		}
+		return nil
+	}
+	return err
 }

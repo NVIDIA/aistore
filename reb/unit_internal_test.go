@@ -415,7 +415,7 @@ func tstRargs(t *testing.T) *rargs {
 // slice sent by rebalance carries its own checksum (from its metafile)
 func TestCTAttrsSliceCksum(t *testing.T) {
 	md := &ec.Metadata{Size: 10, Data: 2, Parity: 1, SliceID: 2, CksumType: cos.ChecksumCesXxh, CksumValue: "0123456789abcdef"}
-	oah := ctAttrs(md, nil)
+	oah := ctAttrs(md)
 	if oah.Size != 5 {
 		t.Errorf("slice size %d, expected 5", oah.Size)
 	}
@@ -424,61 +424,40 @@ func TestCTAttrsSliceCksum(t *testing.T) {
 	}
 }
 
-// slice conflict: displace and restore the local slice only if it is still the one examined
-func TestDisplaceLocalCT(t *testing.T) {
+// detection never waits: busy while publication (or rollback) is in progress
+func TestDetectLocalCTPublication(t *testing.T) {
 	_, bck := tstInitMpath(t)
-	ct, err := core.NewCTFromBO(meta.CloneBck(&bck), "displace", fs.ECSliceCT)
+	ct, err := core.NewCTFromBO(meta.CloneBck(&bck), "provisional", fs.ECSliceCT)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctMeta := ct.Clone(fs.ECMetaCT)
-	for _, fqn := range []string{ct.FQN(), ctMeta.FQN()} {
-		if err := cos.CreateDir(filepath.Dir(fqn)); err != nil {
-			t.Fatal(err)
-		}
+	old := &ec.Metadata{MDVersion: ec.MDVersionLast, Generation: 7, Size: 3, Data: 1, Parity: 1, SliceID: 1}
+	if err := cos.CreateDir(filepath.Dir(ctMeta.FQN())); err != nil {
+		t.Fatal(err)
 	}
-	setMeta := func(gen int64) {
-		md := &ec.Metadata{MDVersion: ec.MDVersionLast, Generation: gen, Size: 3, Data: 1, Parity: 1, SliceID: 1}
-		if err := ctMeta.Write(bytes.NewReader(md.NewPack()), -1, ""); err != nil {
-			t.Fatal(err)
-		}
+	provisional := *old
+	provisional.Generation = 8
+	if err := ctMeta.Write(bytes.NewReader(provisional.NewPack()), -1, ""); err != nil {
+		t.Fatal(err)
 	}
-	setSlice := func() {
-		if err := os.WriteFile(ct.FQN(), []byte("abc"), cos.PermRWR); err != nil {
-			t.Fatal(err)
-		}
-	}
-	exists := func(fqn string) bool { _, err := os.Stat(fqn); return err == nil }
-	examined := &ec.Metadata{Generation: 7, SliceID: 1}
+	incoming := *old
+	incoming.Daemons = cos.MapStrUint16{core.T.SID(): 1}
+	req := &stageNtfn{md: &incoming, action: ecActRebCT}
 
-	// unchanged: displaced, then restored
-	setSlice()
-	setMeta(7)
-	workFQN, err := displaceLocalCT(ct, examined)
-	if err != nil || workFQN == "" || exists(ct.FQN()) {
-		t.Fatalf("expected displaced slice: work %q, err %v", workFQN, err)
+	ct.Lock(true)
+	md, err := detectLocalCT(req, ct)
+	if !cmn.IsErrBusy(err) {
+		ct.Unlock(true)
+		t.Fatalf("read provisional metadata: %+v, err=%v", md, err)
 	}
-	restoreLocalCT(ct, examined, workFQN)
-	if !exists(ct.FQN()) || exists(workFQN) {
-		t.Fatal("expected restored slice")
+	if err := ctMeta.Write(bytes.NewReader(old.NewPack()), -1, ""); err != nil {
+		ct.Unlock(true)
+		t.Fatal(err)
 	}
-
-	// a newer generation committed after detection: do not move it
-	setMeta(8)
-	workFQN, err = displaceLocalCT(ct, examined)
-	if err != nil || workFQN != "" || !exists(ct.FQN()) {
-		t.Fatalf("moved a slice of another generation: work %q, err %v", workFQN, err)
-	}
-
-	// changed while displaced: do not restore the stale slice under the newer metadata
-	setMeta(7)
-	workFQN, err = displaceLocalCT(ct, examined)
-	if err != nil || workFQN == "" {
-		t.Fatalf("expected displaced slice: work %q, err %v", workFQN, err)
-	}
-	setMeta(8)
-	restoreLocalCT(ct, examined, workFQN)
-	if exists(ct.FQN()) || exists(workFQN) {
-		t.Fatal("restored a slice under newer metadata (or kept the workfile)")
+	ct.Unlock(true)
+	md, err = detectLocalCT(req, ct)
+	if err != nil || md.Generation != 7 {
+		t.Fatalf("read rolled-back generation: %+v, err=%v", md, err)
 	}
 }

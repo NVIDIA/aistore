@@ -6,9 +6,12 @@
 package ec
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -22,20 +25,28 @@ import (
 const MDVersionLast = 1 // current version of metadata
 
 // Metadata - EC information stored in metafiles for every encoded object
-type Metadata struct {
-	Size        int64            `json:"obj_size"`      // obj size (after EC'ing sum size of slices differs from the original)
-	Generation  int64            `json:"generation"`    // Timestamp when the object was EC'ed
-	ObjCksum    string           `json:"obj_cksum"`     // checksum of the original object
-	ObjVersion  string           `json:"obj_version"`   // object version
-	CksumType   string           `json:"cksum_type"`    // slice checksum type
-	CksumValue  string           `json:"slice_cksum"`   // slice checksum of the slice if EC is used
-	FullReplica string           `json:"replica_node"`  // daemon ID where full(main) replica is
-	Daemons     cos.MapStrUint16 `json:"nodes"`         // Locations of all slices: DaemonID <-> SliceID
-	Data        int              `json:"data_slices"`   // the number of data slices
-	Parity      int              `json:"parity_slices"` // the number of parity slices
-	SliceID     int              `json:"slice_id"`      // 0 for full replica, 1 to N for slices
-	MDVersion   uint32           `json:"md_version"`    // Metadata format version
-	IsCopy      bool             `json:"is_copy"`       // object is replicated(true) or encoded(false)
+type (
+	Metadata struct {
+		Size        int64            `json:"obj_size"`      // obj size (after EC'ing sum size of slices differs from the original)
+		Generation  int64            `json:"generation"`    // Timestamp when the object was EC'ed
+		ObjCksum    string           `json:"obj_cksum"`     // checksum of the original object
+		ObjVersion  string           `json:"obj_version"`   // object version
+		CksumType   string           `json:"cksum_type"`    // slice checksum type
+		CksumValue  string           `json:"slice_cksum"`   // slice checksum of the slice if EC is used
+		FullReplica string           `json:"replica_node"`  // daemon ID where full(main) replica is
+		Daemons     cos.MapStrUint16 `json:"nodes"`         // Locations of all slices: DaemonID <-> SliceID
+		Data        int              `json:"data_slices"`   // the number of data slices
+		Parity      int              `json:"parity_slices"` // the number of parity slices
+		SliceID     int              `json:"slice_id"`      // 0 for full replica, 1 to N for slices
+		MDVersion   uint32           `json:"md_version"`    // Metadata format version
+		IsCopy      bool             `json:"is_copy"`       // object is replicated(true) or encoded(false)
+	}
+)
+
+// target-wide high-water mark; retained only for this process lifetime
+type generationClock struct {
+	mu   sync.Mutex
+	last int64
 }
 
 // interface guard
@@ -245,4 +256,36 @@ func (md *Metadata) matchesLOM(lom *core.LOM) bool {
 		return false
 	}
 	return md.ObjCksum == "" || lom.EqCksum(cos.NewCksum(md.CksumType, md.ObjCksum))
+}
+
+/////////////////////
+// generationClock //
+/////////////////////
+
+// diagnostics only: nanoseconds since 2025-01-01 UTC
+func displayGen(gen int64) int64 {
+	const epoch = 1_735_689_600_000_000_000
+	return gen - epoch
+}
+
+func (c *generationClock) next(floor, now int64) int64 {
+	c.mu.Lock()
+	c.last = max(now, floor+1, c.last+1)
+	gen := c.last
+	c.mu.Unlock()
+	return gen
+}
+
+// called under the source rlock; I/O errors cannot silently reset the floor
+func nextGeneration(ctMeta *core.CT) (int64, error) {
+	var floor int64
+	old, err := LoadMetadata(ctMeta.FQN())
+	switch {
+	case err == nil:
+		floor = old.Generation
+	case cos.IsNotExist(err), errors.Is(err, errDamagedMetafile):
+	default:
+		return 0, err
+	}
+	return g.gen.next(floor, time.Now().UnixNano()), nil
 }

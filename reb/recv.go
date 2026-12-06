@@ -349,7 +349,9 @@ func receiveMD(req *stageNtfn, hdr *transport.ObjHdr) error {
 	if err != nil {
 		return err
 	}
-	ctMeta.Lock(true)
+	if !ctMeta.TryLock(true) {
+		return cmn.NewErrBusy("object", ctMeta.Cname()) // best-effort: never wait on the object lock
+	}
 	defer ctMeta.Unlock(true)
 	md, err := ec.LoadMetadata(ctMeta.FQN())
 	if err != nil {
@@ -391,6 +393,10 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 	}
 	md, err := detectLocalCT(req, ct)
 	if err != nil {
+		if cmn.IsErrBusy(err) {
+			nlog.Warningln(xreb.Name(), "skip", ct.Cname()+":", err)
+			return nil
+		}
 		nlog.Errorf("%s: %v", ct.FQN(), err)
 		return err
 	}
@@ -403,7 +409,7 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 		return nil
 	}
 	// check for slice conflict
-	workFQN, moveTo, err := reb.renameLocalCT(req, ct, md)
+	moveTo, err := reb.conflictTarget(req, ct, md)
 	if err != nil {
 		return err
 	}
@@ -411,18 +417,24 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 		req.md.FullReplica = core.T.SID()
 	}
 	req.md.Daemons[core.T.SID()] = uint16(req.md.SliceID)
+	var (
+		workFQN  string
+		displace *ec.Metadata
+	)
 	if moveTo != nil {
 		req.md.Daemons[moveTo.ID()] = uint16(md.SliceID)
+		workFQN, displace = ct.GenFQN(fs.WorkCT, "reb-slice-conflict"), md
 	}
-	// save received CT to local drives
-	err = reb.saveCTToDisk(req, hdr, reader, xreb)
+	// save received CT to local drives (and displace the local slice under the same wlock)
+	err = reb.saveCTToDisk(req, hdr, reader, xreb, displace, workFQN)
 	if err != nil {
-		// the staged receive owns its cleanup; never remove a concurrently committed CT
-		if moveTo != nil {
-			restoreLocalCT(ct, md, workFQN)
-		}
-		if errors.Is(err, ec.ErrorNewerGeneration) {
+		switch {
+		case errors.Is(err, ec.ErrorNewerGeneration):
 			return nil // local CT is newer: keep it and do not publish this placement
+		case cmn.IsErrBusy(err), errors.Is(err, ec.ErrorCTChanged):
+			// best-effort: nothing published; the sender retains its CT
+			nlog.Warningln(xreb.Name(), "skip", ct.Cname()+":", err)
+			return nil
 		}
 		return err
 	}

@@ -144,8 +144,8 @@ func newReplicaResponse(attrs *cmn.ObjAttrs, bck *meta.Bck, objName string, expe
 		return nil, err
 	}
 	md, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
-	if err == nil && (md.Generation != expected.Generation || !md.matchesLOM(lom)) {
-		err = fmt.Errorf("%s: replica changed EC generation", lom.Cname())
+	if err == nil && (md.Generation != expected.Generation || !md.matchesLOM(lom) || !expected.matchesLOM(lom)) {
+		err = fmt.Errorf("%s: %w", lom.Cname(), ErrorCTChanged)
 	}
 	if err != nil {
 		cos.Close(reader)
@@ -164,6 +164,30 @@ func newReplicaResponse(attrs *cmn.ObjAttrs, bck *meta.Bck, objName string, expe
 		lom.Unlock(false)
 		core.FreeLOM(lom)
 	}), nil
+}
+
+// OpenCT binds a published CT to its metadata snapshot and retains its rlock through transmission.
+func OpenCT(ct *core.CT, expected *Metadata) (cos.ReadOpenCloser, cmn.ObjAttrs, error) {
+	var attrs cmn.ObjAttrs
+	if ct.ContentType() == fs.ObjCT {
+		reader, err := newReplicaResponse(&attrs, ct.Bck(), ct.ObjectName(), expected)
+		return reader, attrs, err
+	}
+	ct.Lock(false)
+	md, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+	if err != nil {
+		ct.Unlock(false)
+		return nil, attrs, err
+	}
+	if md.Generation != expected.Generation || md.SliceID != expected.SliceID ||
+		md.Size != expected.Size || md.Data != expected.Data || md.Parity != expected.Parity ||
+		md.IsCopy != expected.IsCopy || md.ObjVersion != expected.ObjVersion || md.ObjCksum != expected.ObjCksum ||
+		md.CksumType != expected.CksumType || md.CksumValue != expected.CksumValue {
+		ct.Unlock(false)
+		return nil, attrs, fmt.Errorf("%s: %w", ct.Cname(), ErrorCTChanged)
+	}
+	reader, err := newSliceResponse(md, &attrs, ct)
+	return reader, attrs, err
 }
 
 // Sends the replica/meta/slice data: either to copy replicas/slices after

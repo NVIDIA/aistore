@@ -234,16 +234,34 @@ func (c *putJogger) commitPending() {
 		c.commits = c.commits[1:]
 		c.commitMu.Unlock()
 
-		pending.ct.Lock(true)
-		var err error
-		if c.isStopping() {
-			err = errJoggerStopped
-		} else {
-			err = pending.commit()
+		err := errJoggerStopped
+		if c.lockCommit(pending) {
+			if !c.isStopping() {
+				err = pending.commit()
+			}
+			pending.ct.Unlock(true)
 		}
-		pending.ct.Unlock(true)
 		pending.finish(err)
 		c.parent.DecPending()
+	}
+}
+
+// cancellation must not wait for a transmission to release its rlock
+func (c *putJogger) lockCommit(pending *writeCtx) bool {
+	if pending.ct.TryLock(true) {
+		return true
+	}
+	ticker := time.NewTicker(cos.PollSleepShort)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopCh.Listen():
+			return false
+		case <-ticker.C:
+			if pending.ct.TryLock(true) {
+				return true
+			}
+		}
 	}
 }
 
@@ -300,6 +318,11 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
 		return err
 	}
+	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
+	generation, err := nextGeneration(ctMeta)
+	if err != nil {
+		return err
+	}
 	ecConf := lom.Bprops().EC
 	req.IsCopy = IsECCopy(lom.Lsize(), &ecConf)
 	reqTargets := ecConf.ParitySlices + 1
@@ -311,9 +334,8 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 	if err != nil {
 		return err
 	}
-	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
 	md := &Metadata{
-		MDVersion: MDVersionLast, Generation: nextGeneration(ctMeta), Size: lom.Lsize(),
+		MDVersion: MDVersionLast, Generation: generation, Size: lom.Lsize(),
 		Data: ecConf.DataSlices, Parity: ecConf.ParitySlices, IsCopy: req.IsCopy,
 		FullReplica: core.T.SID(), ObjVersion: lom.Version(), Daemons: make(cos.MapStrUint16, reqTargets),
 	}
@@ -358,15 +380,6 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 		return err
 	}
 	return nil
-}
-
-// strictly greater than the local (authoritative) previous generation, whatever the clock
-func nextGeneration(ctMeta *core.CT) int64 {
-	gen := time.Now().UnixNano()
-	if old, err := LoadMetadata(ctMeta.FQN()); err == nil && old.Generation >= gen {
-		gen = old.Generation + 1 // wall clock moved backward
-	}
-	return gen
 }
 
 func (*putJogger) newCtx(lom *core.LOM, md *Metadata) (ctx *encodeCtx, err error) {
@@ -436,10 +449,14 @@ func (c *putJogger) invalidate(lom *core.LOM) {
 	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
 	md, err := LoadMetadata(ctMeta.FQN())
 	if err == nil {
-		if errL := lom.Load(false /*cache it*/, true /*locked*/); errL == nil && md.matchesLOM(lom) {
+		// equal lengths alone cannot identify an unversioned, unchecked object
+		if errL := lom.Load(false /*cache it*/, true /*locked*/); errL == nil &&
+			(md.ObjVersion != "" || md.ObjCksum != "") && md.matchesLOM(lom) {
 			lom.Unlock(true)
 			return
 		}
+		// retain the floor even when failure preceded generation allocation
+		g.gen.next(md.Generation, time.Now().UnixNano())
 		err = cos.RemoveFile(ctMeta.FQN())
 	}
 	lom.Unlock(true)

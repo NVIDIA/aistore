@@ -129,7 +129,7 @@ func (r *XactGet) dispatchResp(iReq intraReq, hdr *transport.ObjHdr, bck *meta.B
 		if iReq.meta != nil {
 			if writer.sliceID != 0 && (writer.sliceID != iReq.meta.SliceID || writer.generation != iReq.meta.Generation) {
 				writer.rxErr = fmt.Errorf("%s: expected slice %d generation %d, received slice %d generation %d",
-					hdr.Cname(), writer.sliceID, writer.generation, iReq.meta.SliceID, iReq.meta.Generation)
+					hdr.Cname(), writer.sliceID, displayGen(writer.generation), iReq.meta.SliceID, displayGen(iReq.meta.Generation))
 				r.AddErr(writer.rxErr, 0)
 				writer.twg.Done()
 				return // caller drains the response; do not read it into the requested slice

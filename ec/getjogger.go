@@ -494,7 +494,7 @@ func (ctx *restoreCtx) checkSlice(sl *slice, sliceID int, sliceSize int64) (err 
 	case sl.rxErr != nil:
 		err = fmt.Errorf("failed to receive: %w", sl.rxErr)
 	case sl.generation != 0 && sl.generation != ctx.meta.Generation:
-		err = fmt.Errorf("generation %d, expected %d", sl.generation, ctx.meta.Generation)
+		err = fmt.Errorf("generation %d, expected %d", displayGen(sl.generation), displayGen(ctx.meta.Generation))
 	case sl.n != sliceSize:
 		err = fmt.Errorf("invalid size %d, expected %d", sl.n, sliceSize)
 	case sl.version != "" && ctx.meta.ObjVersion != "" && sl.version != ctx.meta.ObjVersion:
@@ -947,8 +947,8 @@ func (c *getJogger) requestMeta(ctx *restoreCtx) error {
 	// Cleanup: delete all metadatas with "obsolete" information
 	for k, v := range ctx.nodes {
 		if v.Generation != ctx.meta.Generation {
-			nlog.Warningf("Target %s[slice id %d] old generation: %v == %v",
-				k, v.SliceID, v.Generation, ctx.meta.Generation)
+			nlog.Warningf("Target %s[slice id %d] old generation: %d != %d",
+				k, v.SliceID, displayGen(v.Generation), displayGen(ctx.meta.Generation))
 			delete(ctx.nodes, k)
 		}
 	}
