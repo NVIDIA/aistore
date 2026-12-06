@@ -139,28 +139,27 @@ func (*XactRespond) removeObjAndMeta(bck *meta.Bck, objName string) error {
 
 func (r *XactRespond) trySendCT(iReq intraReq, hdr *transport.ObjHdr, bck *meta.Bck) error {
 	var (
-		fqn, metaFQN string
-		md           *Metadata
-		objName      = hdr.ObjName
+		ct      *core.CT
+		md      *Metadata
+		objName = hdr.ObjName
 	)
 	if cmn.Rom.V(4, cos.ModEC) {
 		nlog.Infof("Received request for slice %d of %s", iReq.meta.SliceID, objName)
 	}
 	if iReq.isSlice {
-		ct, err := core.NewCTFromBO(bck, objName, fs.ECSliceCT)
-		if err != nil {
+		var err error
+		if ct, err = core.NewCTFromBO(bck, objName, fs.ECSliceCT); err != nil {
 			return err
 		}
+		// rlock: metadata and slice, through transmission (see newSliceResponse)
 		ct.Lock(false)
-		defer ct.Unlock(false)
-		fqn = ct.FQN()
-		metaFQN = ct.GenFQN(fs.ECMetaCT)
-		if md, err = LoadMetadata(metaFQN); err != nil {
+		if md, err = LoadMetadata(ct.GenFQN(fs.ECMetaCT)); err != nil {
+			ct.Unlock(false)
 			return err
 		}
 	}
 
-	return r.dataResponse(respPut, hdr, fqn, bck, objName, md)
+	return r.dataResponse(respPut, hdr, ct, bck, objName, md)
 }
 
 // DispatchReq is responsible for handling request from other targets

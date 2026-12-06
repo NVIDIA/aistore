@@ -167,6 +167,7 @@ type (
 		workFQN string             // FQN for temporary slice/replica
 		cksum   *cos.Cksum         // checksum of the slice
 		version string             // version of the remote object
+		rxErr   error              // failed to receive (e.g., truncated by the sender)
 	}
 
 	// a source for data response: the data to send to the caller

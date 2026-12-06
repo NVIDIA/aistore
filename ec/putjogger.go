@@ -232,19 +232,15 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 	}
 
 	var (
-		ctMeta                = core.NewCTFromLOM(lom, fs.ECMetaCT)
-		generation            = mono.NanoTime()
-		cksumType, cksumValue = lom.Checksum().Get()
+		ctMeta     = core.NewCTFromLOM(lom, fs.ECMetaCT)
+		generation = mono.NanoTime()
 	)
 	md := &Metadata{
 		MDVersion:   MDVersionLast,
 		Generation:  generation,
-		Size:        lom.Lsize(),
 		Data:        ecConf.DataSlices,
 		Parity:      ecConf.ParitySlices,
 		IsCopy:      req.IsCopy,
-		ObjCksum:    cksumValue,
-		CksumType:   cksumType,
 		FullReplica: core.T.SID(),
 		Daemons:     make(cos.MapStrUint16, reqTargets),
 	}
@@ -258,6 +254,9 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 		lom.Unlock(false)
 		return err
 	}
+	// size and checksum: loaded under lock (newCtx), same as the slices
+	md.Size = lom.Lsize()
+	md.CksumType, md.ObjCksum = lom.Checksum().Get()
 	ctx.targets = targets[1:]
 	md.Daemons[targets[0].ID()] = 0 // main or full replica always on the first target
 	for i, tgt := range ctx.targets {

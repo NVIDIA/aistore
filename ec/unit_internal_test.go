@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -21,6 +23,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
+	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/transport"
 
@@ -92,6 +95,62 @@ func TestECStreamAfterBucketDeletion(t *testing.T) {
 			tassert.Errorf(t, payload == tc.payload, "received %q, want %q", payload, tc.payload)
 		})
 	}
+}
+
+//
+// getjogger ----------------------------------------------------------------
+//
+
+// restore: discard (treat as missing) a downloaded slice that would silently corrupt reconstruction
+func TestRestoreCheckSlice(t *testing.T) {
+	const size = 1000
+	ctx := &restoreCtx{
+		lom:      &core.LOM{ObjName: "obj"},
+		meta:     &Metadata{ObjVersion: "2"},
+		idToNode: map[int]string{1: "tgt1"},
+	}
+	for _, tc := range []struct {
+		name string
+		sl   *slice
+		ok   bool
+	}{
+		{"valid", &slice{n: size, version: "2"}, true},
+		{"unversioned", &slice{n: size}, true},
+		{"short", &slice{n: size - 1, version: "2"}, false},
+		{"overrun", &slice{n: size + 1, version: "2"}, false},
+		{"other version", &slice{n: size, version: "1"}, false},
+		{"receive error", &slice{n: size, version: "2", rxErr: io.ErrUnexpectedEOF}, false},
+	} {
+		err := ctx.checkSlice(tc.sl, 1, size)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%t", tc.name, err, tc.ok)
+		}
+		if err != nil && !strings.Contains(err.Error(), "slice 1 from "+meta.Tname("tgt1")) {
+			t.Errorf("%s: missing slice/target in %q", tc.name, err)
+		}
+	}
+	if err := ctx.checkSlice(&slice{n: size, rxErr: io.ErrUnexpectedEOF}, 1, size); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("expected wrapped io.ErrUnexpectedEOF, got %v", err)
+	}
+	ctx.meta.ObjVersion = ""
+	if err := ctx.checkSlice(&slice{n: size, version: "1"}, 1, size); err != nil {
+		t.Errorf("unversioned metadata: %v", err)
+	}
+}
+
+// receive: record the error (e.g., object truncated by the sender) for the waiting restore
+func TestWriterReceiveError(t *testing.T) {
+	prev := g.pmm
+	g.pmm = memsys.PageMM()
+	t.Cleanup(func() { g.pmm = prev })
+
+	sl := &slice{writer: &bytes.Buffer{}, twg: cos.NewTimeoutGroup()}
+	sl.twg.Add(1)
+	reader := io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	err := _writerReceive(sl, true, cmn.ObjAttrs{}, reader)
+	tassert.Fatalf(t, errors.Is(err, io.ErrUnexpectedEOF), "expected io.ErrUnexpectedEOF, got %v", err)
+	tassert.Errorf(t, errors.Is(sl.rxErr, io.ErrUnexpectedEOF), "receive error not recorded: %v", sl.rxErr)
+	tassert.Errorf(t, !sl.twg.WaitTimeout(time.Second), "waiter not released")
 }
 
 //

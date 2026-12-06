@@ -493,6 +493,21 @@ func closeReaders(objs []io.ReadCloser) {
 	}
 }
 
+// check downloaded slice before using it to reconstruct
+func (ctx *restoreCtx) checkSlice(sl *slice, sliceID int, sliceSize int64) (err error) {
+	switch {
+	case sl.rxErr != nil:
+		err = fmt.Errorf("failed to receive: %w", sl.rxErr)
+	case sl.n != sliceSize:
+		err = fmt.Errorf("invalid size %d, expected %d", sl.n, sliceSize)
+	case sl.version != "" && ctx.meta.ObjVersion != "" && sl.version != ctx.meta.ObjVersion:
+		err = fmt.Errorf("version %q, expected %q", sl.version, ctx.meta.ObjVersion)
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s slice %d from %s: %w", ctx.lom.Cname(), sliceID, meta.Tname(ctx.idToNode[sliceID]), err)
+}
+
 // Reconstruct the main object from slices. Returns the list of reconstructed slices.
 func (c *getJogger) restoreMainObj(ctx *restoreCtx) ([]*slice, error) {
 	var (
@@ -511,6 +526,14 @@ func (c *getJogger) restoreMainObj(ctx *restoreCtx) ([]*slice, error) {
 		if sl != nil && sl.writer != nil {
 			if cmn.Rom.V(4, cos.ModEC) {
 				nlog.Infof("Got slice %d size %d (want %d) of %s", i+1, sl.n, sliceSize, ctx.lom)
+			}
+			// treat as missing: failed to receive, wrong size, or another version (generation);
+			// otherwise, reconstruction would silently produce garbage
+			if sl.n != 0 {
+				if errV := ctx.checkSlice(sl, i+1, sliceSize); errV != nil {
+					nlog.Warningln(core.T, "discarding:", errV)
+					sl.n = 0
+				}
 			}
 			if sl.n == 0 {
 				freeObject(sl.obj)
@@ -721,6 +744,7 @@ func (c *getJogger) uploadRestoredSlices(ctx *restoreCtx, slices []*slice) error
 		sl        *slice
 		remoteErr error
 		counter   = atomic.NewInt32(0)
+		cname     = ctx.lom.Cname() // (ctx may be freed before send completions)
 	)
 	// First, count the number of slices and initialize the counter to avoid
 	// races when network is faster than FS and transport callback comes before
@@ -767,7 +791,7 @@ func (c *getJogger) uploadRestoredSlices(ctx *restoreCtx, slices []*slice) error
 		cb := func(daemonID string, s *slice, rdr cos.ReadOpenCloser) transport.SentCB {
 			return func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
 				if err != nil {
-					nlog.Errorf("%s failed to send %s to %v: %v", core.T, ctx.lom, daemonID, err)
+					nlog.Errorf("%s failed to send %s to %v: %v", core.T, cname, daemonID, err)
 				}
 				s.free()
 				rdr.Close()
