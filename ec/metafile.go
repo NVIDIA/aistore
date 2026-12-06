@@ -239,3 +239,11 @@ func (md *Metadata) PackedSize() int {
 		cos.PackedStrLen(md.CksumType) + cos.PackedStrLen(md.CksumValue) +
 		cos.PackedStrLen(md.FullReplica) + daemonListSz + cos.SizeofI64 /*md cksum*/
 }
+
+// compare the metadata snapshot with the bytes protected by the object rlock
+func (md *Metadata) matchesLOM(lom *core.LOM) bool {
+	if lom.Lsize() != md.Size || (md.ObjVersion != "" && lom.Version() != md.ObjVersion) {
+		return false
+	}
+	return md.ObjCksum == "" || lom.EqCksum(cos.NewCksum(md.CksumType, md.ObjCksum))
+}

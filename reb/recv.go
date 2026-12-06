@@ -350,6 +350,8 @@ func receiveMD(req *stageNtfn, hdr *transport.ObjHdr) error {
 	if err != nil {
 		return err
 	}
+	ctMeta.Lock(true)
+	defer ctMeta.Unlock(true)
 	md, err := ec.LoadMetadata(ctMeta.FQN())
 	if err != nil {
 		if cos.IsNotExist(err) {
@@ -416,13 +418,15 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 	// save received CT to local drives
 	err = reb.saveCTToDisk(req, hdr, reader, xreb)
 	if err != nil {
-		if errRm := cos.RemoveFile(ct.FQN()); errRm != nil {
-			nlog.Errorln(err, "nested err: failed to remove", ct.FQN(), "[", errRm, "]")
-		}
+		// the staged receive owns its cleanup; never remove a concurrently committed CT
 		if moveTo != nil {
-			if errMv := os.Rename(workFQN, ct.FQN()); errMv != nil {
-				nlog.Errorln(err, "nested err: failed to rename slice", ct.FQN(), "[", errMv, "]")
+			ct.Lock(true)
+			if _, statErr := os.Stat(ct.FQN()); cos.IsNotExist(statErr) {
+				if errMv := os.Rename(workFQN, ct.FQN()); errMv != nil {
+					nlog.Errorln(err, "nested err: failed to rename slice", ct.FQN(), "[", errMv, "]")
+				}
 			}
+			ct.Unlock(true)
 		}
 		return err
 	}

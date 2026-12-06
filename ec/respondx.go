@@ -106,7 +106,7 @@ func (r *XactRespond) Run(gowg *sync.WaitGroup) {
 
 // Utility function to cleanup both object/slice and its meta on the local node
 // Used when processing object deletion request
-func (*XactRespond) removeObjAndMeta(bck *meta.Bck, objName string) error {
+func (*XactRespond) removeObjAndMeta(bck *meta.Bck, objName string, expected *Metadata, bid uint64) error {
 	if cmn.Rom.V(4, cos.ModEC) {
 		nlog.Infof("Delete request for %s", bck.Cname(objName))
 	}
@@ -117,6 +117,21 @@ func (*XactRespond) removeObjAndMeta(bck *meta.Bck, objName string) error {
 	}
 	ct.Lock(true)
 	defer ct.Unlock(true)
+	if bid != 0 && bid != ct.Bck().Props.BID {
+		return cmn.NewErrObjDefunct(ct.Cname(), bid, ct.Bck().Props.BID)
+	}
+	if expected != nil {
+		md, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+		if cos.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if md.Generation > expected.Generation {
+			return nil
+		}
+	}
 
 	// to be consistent with PUT, object's files are deleted in a reversed
 	// order: first Metafile is removed, then Replica/Slice
@@ -139,28 +154,38 @@ func (*XactRespond) removeObjAndMeta(bck *meta.Bck, objName string) error {
 
 func (r *XactRespond) trySendCT(iReq intraReq, hdr *transport.ObjHdr, bck *meta.Bck) error {
 	var (
-		fqn, metaFQN string
-		md           *Metadata
-		objName      = hdr.ObjName
+		ct      *core.CT
+		md      *Metadata
+		objName = hdr.ObjName
 	)
+	if iReq.meta == nil {
+		return fmt.Errorf("EC request for %s has no metadata", objName)
+	}
 	if cmn.Rom.V(4, cos.ModEC) {
 		nlog.Infof("Received request for slice %d of %s", iReq.meta.SliceID, objName)
 	}
 	if iReq.isSlice {
-		ct, err := core.NewCTFromBO(bck, objName, fs.ECSliceCT)
-		if err != nil {
+		var err error
+		if ct, err = core.NewCTFromBO(bck, objName, fs.ECSliceCT); err != nil {
 			return err
 		}
+		// rlock: metadata and slice, through transmission (see newSliceResponse)
 		ct.Lock(false)
-		defer ct.Unlock(false)
-		fqn = ct.FQN()
-		metaFQN = ct.GenFQN(fs.ECMetaCT)
-		if md, err = LoadMetadata(metaFQN); err != nil {
-			return err
+		if md, err = LoadMetadata(ct.GenFQN(fs.ECMetaCT)); err != nil {
+			ct.Unlock(false)
+			missing := newIntraReq(respPut, nil, bck)
+			missing.exists = false
+			return r.sendResponse(respPut, hdr, bck, objName, nil, cmn.ObjAttrs{}, missing)
 		}
 	}
+	if ct != nil && (md.Generation != iReq.meta.Generation || md.SliceID == 0) {
+		ct.Unlock(false)
+		missing := newIntraReq(respPut, nil, bck)
+		missing.exists = false
+		return r.sendResponse(respPut, hdr, bck, objName, nil, cmn.ObjAttrs{}, missing)
+	}
 
-	return r.dataResponse(respPut, hdr, fqn, bck, objName, md)
+	return r.dataResponse(respPut, hdr, ct, bck, objName, md, iReq.meta)
 }
 
 // DispatchReq is responsible for handling request from other targets
@@ -168,7 +193,7 @@ func (r *XactRespond) dispatchReq(iReq intraReq, hdr *transport.ObjHdr, bck *met
 	switch hdr.Opcode {
 	case reqDel:
 		// object cleanup request: delete replicas, slices and metafiles
-		if err := r.removeObjAndMeta(bck, hdr.ObjName); err != nil {
+		if err := r.removeObjAndMeta(bck, hdr.ObjName, iReq.meta, iReq.bid); err != nil {
 			err = cmn.NewErrFailedTo(core.T, "delete", bck.Cname(hdr.ObjName), err)
 			r.AddErr(err, 0)
 		}
@@ -204,30 +229,35 @@ func (r *XactRespond) dispatchResp(iReq intraReq, hdr *transport.ObjHdr, object 
 				iReq.meta.SliceID, hdr.Cname(), md.ObjVersion, md.CksumValue)
 		}
 
-		mdbytes := md.NewPack()
+		// the callback owns completion accounting, including a deferred commit
+		size, cname := hdr.ObjAttrs.Size, hdr.Cname()
+		r.IncPending()
+		args := &WriteArgs{
+			Reader: object, MD: md.NewPack(), BID: iReq.bid, Generation: md.Generation, Xact: r,
+			onCommit: func(err error) {
+				defer r.DecPending()
+				if err != nil {
+					r.AddErr(fmt.Errorf("save %s: %w", cname, err), 0)
+					return
+				}
+				r.ObjsAdd(1, size)
+			},
+		}
 		if iReq.isSlice {
-			args := &WriteArgs{Reader: object, MD: mdbytes, BID: iReq.bid, Generation: md.Generation, Xact: r}
-			err = WriteSliceAndMeta(hdr, args)
+			args.Cksum = hdr.ObjAttrs.Cksum
+			_ = WriteSliceAndMeta(hdr, args)
 		} else {
 			var lom *core.LOM
 			lom, err = AllocLomFromHdr(hdr)
-			if err == nil {
-				args := &WriteArgs{
-					Reader:     object,
-					MD:         mdbytes,
-					Cksum:      hdr.ObjAttrs.Cksum,
-					BID:        iReq.bid,
-					Generation: md.Generation,
-					Xact:       r,
-				}
-				err = WriteReplicaAndMeta(lom, args)
+			if err != nil {
+				args.onCommit(err)
+				return
 			}
+			args.Cksum = hdr.ObjAttrs.Cksum
+			_ = WriteReplicaAndMeta(lom, args)
+			core.FreeLOM(lom)
 		}
-		if err != nil {
-			r.AddErr(err, 0)
-			return
-		}
-		r.ObjsAdd(1, hdr.ObjAttrs.Size)
+
 	default:
 		debug.Assert(false, "opcode", hdr.Opcode)
 		nlog.Errorf("Invalid request type: %d", hdr.Opcode)

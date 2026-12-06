@@ -180,13 +180,14 @@ func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader,
 
 	md := ntfn.md.NewPack()
 	if ntfn.md.SliceID != 0 {
-		args := &ec.WriteArgs{Reader: data, MD: md, Xact: xreb}
+		args := &ec.WriteArgs{Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb}
 		err = ec.WriteSliceAndMeta(hdr, args)
 	} else {
 		var lom *core.LOM
 		lom, err = ec.AllocLomFromHdr(hdr)
 		if err == nil {
-			args := &ec.WriteArgs{Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Xact: xreb}
+			defer core.FreeLOM(lom)
+			args := &ec.WriteArgs{Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb}
 			err = ec.WriteReplicaAndMeta(lom, args)
 		}
 	}

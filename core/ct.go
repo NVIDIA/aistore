@@ -67,6 +67,11 @@ func (ct *CT) UnamePtr() *string {
 
 func (ct *CT) getLomLocker() *nlc { return &g.locker[lcacheIdx(ct.digest)] } // see also: lom.CacheIdx()
 
+func (ct *CT) TryLock(exclusive bool) bool {
+	nlc := ct.getLomLocker()
+	return nlc.TryLock(*ct.UnamePtr(), exclusive)
+}
+
 func (ct *CT) Lock(exclusive bool) {
 	nlc := ct.getLomLocker()
 	uname := ct.UnamePtr()
@@ -127,9 +132,10 @@ func NewCTFromLOM(lom *LOM, ctType string, extras ...string) (ct *CT) {
 	ct = &CT{
 		objName:     lom.ObjName,
 		contentType: ctType,
-		bck:         lom.Bck(),
+		bck:         meta.CloneBck(lom.Bucket()), // independent of the pooled LOM
 		mi:          lom.mi,
 		digest:      lom.digest,
+		uname:       lom.UnamePtr(), // preserve the logical identity of shortened names
 	}
 	ct.fqn = ct.GenFQN("", extras...)
 	return ct
@@ -150,6 +156,7 @@ func (ct *CT) Clone(ctType string) (clone *CT) {
 		bck:         ct.bck,
 		mi:          ct.mi,
 		digest:      ct.digest,
+		uname:       ct.uname,
 	}
 	clone.fqn = clone.GenFQN("")
 	return clone
@@ -195,20 +202,18 @@ func (ct *CT) init(extras ...string) error {
 // end: CT constructors (flavors) -----------------------------------------------------
 //
 
-// Save CT to local drives. If workFQN is set, it saves in two steps: first,
-// save to workFQN; second, rename workFQN to ct.fqn. If unset, it writes
-// directly to ct.fqn
+// save CT to local drives via workFQN, then rename to ct.fqn
+// - generate workFQN if not provided: never write in place (EC metafiles, in particular, are read without locking)
 func (ct *CT) Write(reader io.Reader, size int64, workFQN string) (err error) {
 	bdir := ct.mi.MakePathBck(ct.Bucket())
 	if err = cos.Stat(bdir); err != nil {
 		return &errBdir{cname: ct.Cname(), err: err}
 	}
-	buf, slab := g.pmm.Alloc()
 	if workFQN == "" {
-		_, err = cos.SaveReader(ct.fqn, reader, buf, cos.ChecksumNone, size)
-	} else {
-		_, err = ct.saveAndRename(workFQN, reader, buf, cos.ChecksumNone, size)
+		workFQN = ct.GenFQN(fs.WorkCT, ct.contentType)
 	}
+	buf, slab := g.pmm.Alloc()
+	_, err = ct.saveAndRename(workFQN, reader, buf, cos.ChecksumNone, size)
 	slab.Free(buf)
 	return err
 }

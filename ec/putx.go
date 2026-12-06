@@ -104,10 +104,11 @@ func newPutXact(bck *cmn.Bck, mgr *Manager) *XactPut {
 
 func (r *XactPut) newPutJogger(mi *fs.Mountpath) *putJogger {
 	j := &putJogger{
-		parent: r,
-		mi:     mi,
-		putCh:  make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
-		xactCh: make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
+		parent:   r,
+		mi:       mi,
+		putCh:    make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
+		xactCh:   make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
+		commitCh: make(chan struct{}, 1),
 	}
 	j.adv.Init(
 		load.FlMem|load.FlCla|load.FlDsk,

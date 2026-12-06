@@ -8,7 +8,6 @@ package ec
 import (
 	"fmt"
 	"io"
-	"os"
 	"sync"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -18,6 +17,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/transport"
 	"github.com/NVIDIA/aistore/xact"
 )
@@ -104,66 +104,100 @@ func (r *xactECBase) init(config *cmn.Config, bck *cmn.Bck, mgr *Manager) {
 	r.mgr = mgr
 }
 
-func newSliceResponse(md *Metadata, attrs *cmn.ObjAttrs, fqn string) (reader cos.ReadOpenCloser, err error) {
+// is called under slice rlock; unlocks on failure, otherwise when transport closes the reader
+func newSliceResponse(md *Metadata, attrs *cmn.ObjAttrs, ct *core.CT) (cos.ReadOpenCloser, error) {
 	attrs.SetVersion(md.ObjVersion)
 	attrs.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
 
-	stat, err := os.Stat(fqn)
+	fh, err := cos.NewFileHandle(ct.FQN())
 	if err != nil {
+		ct.Unlock(false)
 		return nil, err
 	}
-	attrs.Size = stat.Size()
-	reader, err = cos.NewFileHandle(fqn)
+	finfo, err := fh.Stat()
 	if err != nil {
-		nlog.Warningln("failed to read file stats:", err)
+		cos.Close(fh)
+		ct.Unlock(false)
 		return nil, err
 	}
-	return reader, nil
+	if finfo.Size() != SliceSize(md.Size, md.Data) {
+		cos.Close(fh)
+		ct.Unlock(false)
+		return nil, fmt.Errorf("%s: invalid slice size %d", ct.Cname(), finfo.Size())
+	}
+	attrs.Size = finfo.Size()
+	return newSendROC(fh, func() { ct.Unlock(false) }), nil
 }
 
 // replica/full object request
-func newReplicaResponse(attrs *cmn.ObjAttrs, bck *meta.Bck, objName string) (cos.ReadOpenCloser, error) {
-	lom := &core.LOM{ObjName: objName}
+func newReplicaResponse(attrs *cmn.ObjAttrs, bck *meta.Bck, objName string, expected *Metadata) (cos.ReadOpenCloser, error) {
+	lom := core.AllocLOM(objName)
 	if err := lom.InitBck(bck); err != nil {
+		core.FreeLOM(lom)
 		return nil, err
 	}
 	lom.Lock(false)
-	reader, err := lom.NewDeferROC(false /*loaded*/)
+	reader, err := lom.NewHandle(false /*loaded*/)
 	if err != nil {
+		lom.Unlock(false)
+		core.FreeLOM(lom)
+		return nil, err
+	}
+	md, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
+	if err == nil && (md.Generation != expected.Generation || !md.matchesLOM(lom)) {
+		err = fmt.Errorf("%s: replica changed EC generation", lom.Cname())
+	}
+	if err != nil {
+		cos.Close(reader)
+		lom.Unlock(false)
+		core.FreeLOM(lom)
 		return nil, err
 	}
 	if lom.Lsize() == 0 {
+		cos.Close(reader)
+		lom.Unlock(false)
+		core.FreeLOM(lom)
 		return nil, nil
 	}
-	attrs.Size = lom.Lsize()
-	attrs.CopyVersion(lom.ObjAttrs())
-	attrs.Atime = lom.AtimeUnix()
-	attrs.Cksum = lom.Checksum()
-	return reader, nil
+	attrs.CopyFrom(lom.ObjAttrs(), false /*skip checksum*/)
+	return newSendROC(reader, func() {
+		lom.Unlock(false)
+		core.FreeLOM(lom)
+	}), nil
 }
 
 // Sends the replica/meta/slice data: either to copy replicas/slices after
 // encoding or to send requested "object" to a client. In the latter case
 // if the local object does not exist, it sends an empty body and sets
 // exists=false in response header
-func (r *xactECBase) dataResponse(act intraReqType, hdr *transport.ObjHdr, fqn string, bck *meta.Bck, objName string,
-	md *Metadata) (err error) {
+// - ct: rlocked slice (or nil); dataResponse takes over the lock
+func (r *xactECBase) dataResponse(act intraReqType, hdr *transport.ObjHdr, ct *core.CT, bck *meta.Bck, objName string,
+	md, expected *Metadata) (err error) {
 	var (
 		reader   cos.ReadOpenCloser
 		objAttrs cmn.ObjAttrs
 	)
-	ireq := newIntraReq(act, nil, bck)
+	ireq := newIntraReq(act, expected, bck)
 	if md != nil && md.SliceID != 0 {
 		// slice request
-		reader, err = newSliceResponse(md, &objAttrs, fqn)
+		ireq.meta = md
+		reader, err = newSliceResponse(md, &objAttrs, ct)
 		ireq.exists = err == nil
 	} else {
 		// replica/full object request
-		reader, err = newReplicaResponse(&objAttrs, bck, objName)
+		if ct != nil {
+			ct.Unlock(false)
+		}
+		reader, err = newReplicaResponse(&objAttrs, bck, objName, expected)
 		ireq.exists = err == nil
 	}
 	debug.Assert((objAttrs.Size == 0 && reader == nil) || (objAttrs.Size != 0 && reader != nil))
 
+	return r.sendResponse(act, hdr, bck, objName, reader, objAttrs, ireq)
+}
+
+func (r *xactECBase) sendResponse(act intraReqType, hdr *transport.ObjHdr, bck *meta.Bck, objName string,
+	reader cos.ReadOpenCloser, objAttrs cmn.ObjAttrs, ireq *intraReq) error {
 	rHdr := transport.ObjHdr{ObjName: objName, ObjAttrs: objAttrs, Opcode: act}
 	rHdr.Bck.Copy(bck.Bucket())
 	rHdr.Opaque = ireq.NewPack(g.smm)
@@ -254,6 +288,9 @@ func (r *xactECBase) readRemote(lom *core.LOM, daemonID, uname string, request [
 		return 0, err
 	}
 	r.unregWriter(uname)
+	if sw.rxErr != nil {
+		return 0, fmt.Errorf("read-remote(%s): %w", uname, sw.rxErr)
+	}
 
 	if cmn.Rom.V(4, cos.ModEC) {
 		nlog.Infof("Received object %s from %s", lom, daemonID)
@@ -262,7 +299,6 @@ func (r *xactECBase) readRemote(lom *core.LOM, daemonID, uname string, request [
 		lom.SetVersion(sw.version)
 	}
 	lom.SetCksum(sw.cksum)
-	lom.Uncache()
 	return sw.n, nil
 }
 
@@ -360,12 +396,14 @@ func (r *xactECBase) writeRemote(daemonIDs []string, lom *core.LOM, src *dataSou
 // * reader - response body
 func _writerReceive(writer *slice, exists bool, objAttrs cmn.ObjAttrs, reader io.Reader) (err error) {
 	if !exists {
+		writer.rxErr = ErrorNotFound
 		writer.twg.Done()
 		return ErrorNotFound
 	}
 
 	buf, slab := g.pmm.Alloc()
 	writer.n, err = io.CopyBuffer(writer.writer, reader, buf)
+	writer.rxErr = err
 	writer.cksum = objAttrs.Cksum
 	if v := objAttrs.Version(); writer.version == "" && v != "" {
 		writer.version = v
@@ -377,3 +415,49 @@ func _writerReceive(writer *slice, exists bool, objAttrs cmn.ObjAttrs, reader io
 }
 
 func (r *xactECBase) ECStats() *Stats { return r.stats.stats() }
+
+/////////////
+// sendROC //
+/////////////
+
+type (
+	// reopened readers share the rlock until the last destination completes
+	sendROC struct {
+		cos.ReadOpenCloser
+		owner *sendOwner
+	}
+	sendOwner struct {
+		refs atomic.Int32
+		done func()
+	}
+)
+
+func newSendROC(reader cos.ReadOpenCloser, done func()) *sendROC {
+	owner := &sendOwner{done: done}
+	owner.refs.Store(1)
+	return &sendROC{reader, owner}
+}
+
+func (r *sendROC) Open() (cos.ReadOpenCloser, error) {
+	reader, err := r.ReadOpenCloser.Open()
+	if err != nil {
+		if reader != nil {
+			cos.Close(reader)
+		}
+		return nil, err
+	}
+	r.owner.refs.Inc()
+	return &sendROC{reader, r.owner}, nil
+}
+
+func (r *sendROC) ReadAt(p []byte, off int64) (int, error) {
+	return r.ReadOpenCloser.(io.ReaderAt).ReadAt(p, off)
+}
+
+func (r *sendROC) Close() error {
+	err := r.ReadOpenCloser.Close()
+	if r.owner.refs.Dec() == 0 {
+		r.owner.done()
+	}
+	return err
+}

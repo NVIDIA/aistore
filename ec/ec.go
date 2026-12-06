@@ -23,6 +23,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -147,26 +148,31 @@ type (
 	}
 
 	WriteArgs struct {
-		MD         []byte     // CT's metafile content
-		Reader     io.Reader  // CT content
-		BID        uint64     // bucket ID
-		Cksum      *cos.Cksum // object checksum
-		Generation int64      // EC Generation
-		Xact       core.Xact  // xaction that drives it
+		MD         []byte      // CT's metafile content
+		Reader     io.Reader   // CT content
+		BID        uint64      // bucket ID
+		Cksum      *cos.Cksum  // object checksum
+		Generation int64       // EC Generation
+		Xact       core.Xact   // xaction that drives it
+		onCommit   func(error) // receive callback; permits deferred commit
+		workFQN    string      // already received private file (disk restore)
 	}
 
 	// keeps temporarily a slice of object data until it is sent to remote node
 	slice struct {
-		obj     cos.ReadOpenCloser // the whole object or its replica
-		reader  cos.ReadOpenCloser // used in encoding - a slice of `obj`
-		writer  io.Writer          // for parity slices and downloading slices from other targets when restoring
-		twg     *cos.TimeoutGroup  // for synchronous download (when restoring from slices)
-		lom     *core.LOM          // for xattrs
-		n       int64              // number of byte sent/received
-		refCnt  atomic.Int32       // number of references
-		workFQN string             // FQN for temporary slice/replica
-		cksum   *cos.Cksum         // checksum of the slice
-		version string             // version of the remote object
+		obj        cos.ReadOpenCloser // the whole object or its replica
+		reader     cos.ReadOpenCloser // used in encoding - a slice of `obj`
+		writer     io.Writer          // for parity slices and downloading slices from other targets when restoring
+		twg        *cos.TimeoutGroup  // for synchronous download (when restoring from slices)
+		lom        *core.LOM          // for xattrs
+		n          int64              // number of byte sent/received
+		refCnt     atomic.Int32       // number of references
+		workFQN    string             // FQN for temporary slice/replica
+		cksum      *cos.Cksum         // checksum of the slice
+		version    string             // version of the remote object
+		rxErr      error              // failed to receive (e.g., truncated by the sender)
+		generation int64              // generation carried by a restore response
+		sliceID    int                // requested slice (zero for a replica)
 	}
 
 	// a source for data response: the data to send to the caller
@@ -373,6 +379,10 @@ func freeObject(r any) {
 			// few slices share the same handle, on error all release everything
 			_ = handle.Close()
 		}
+	case *sendROC:
+		if handle != nil {
+			cos.Close(handle)
+		}
 	case *os.File:
 		if handle != nil {
 			cos.Close(handle)
@@ -423,120 +433,270 @@ func RequestECMeta(bck *cmn.Bck, objName string, si *meta.Snode, client *http.Cl
 	return MetaFromReader(resp.Body, resp.ContentLength)
 }
 
-// Saves the main replica to local drives
-func writeObject(lom *core.LOM, reader io.Reader, size int64, xctn core.Xact) error {
-	if size > 0 {
-		reader = io.LimitReader(reader, size)
-	}
-	readCloser := io.NopCloser(reader)
-	params := core.AllocPutParams()
-	{
-		params.WorkTag = "ec"
-		params.Reader = readCloser
-		params.SkipEC = true
-		params.Atime = time.Now()
-		params.Size = size
-		params.Xact = xctn
-		params.OWT = cmn.OwtRebalance
-	}
-	err := core.T.PutObject(lom, params)
-	core.FreePutParams(params)
-	return err
-}
-
-func validateBckBID(bck *cmn.Bck, bid uint64) error {
-	if bid == 0 {
-		return nil
-	}
-	newBck := meta.CloneBck(bck)
-	err := newBck.Init(core.T.Bowner())
-	if err == nil && newBck.Props.BID != bid {
-		err = fmt.Errorf("bucket ID mismatch: local %d, sender %d", newBck.Props.BID, bid)
-	}
-	return err
-}
-
-// WriteSliceAndMeta saves slice and its metafile
+// WriteSliceAndMeta receives into private files, then commits slice and metadata under one wlock.
 func WriteSliceAndMeta(hdr *transport.ObjHdr, args *WriteArgs) error {
 	ct, err := core.NewCTFromBO(meta.CloneBck(&hdr.Bck), hdr.ObjName, fs.ECSliceCT)
 	if err != nil {
+		if args.onCommit != nil {
+			args.onCommit(err)
+		}
 		return err
 	}
-	ct.Lock(true)
-	ctMeta := ct.Clone(fs.ECMetaCT)
-	defer func() {
-		ct.Unlock(true)
-		if err == nil {
-			return
-		}
-		if rmErr := cos.RemoveFile(ct.FQN()); rmErr != nil {
-			nlog.Errorf("nested error: save replica -> remove replica: %v", rmErr)
-		}
-		if rmErr := cos.RemoveFile(ctMeta.FQN()); rmErr != nil {
-			nlog.Errorf("nested error: save replica -> remove metafile: %v", rmErr)
-		}
-	}()
-	if args.Generation != 0 {
-		if oldMeta, oldErr := LoadMetadata(ctMeta.FQN()); oldErr == nil && oldMeta.Generation > args.Generation {
-			return nil
-		}
-	}
-	tmpFQN := ct.GenFQN(fs.WorkCT, "w-slice-meta")
-	if err := ct.Write(args.Reader, hdr.ObjAttrs.Size, tmpFQN); err != nil {
+	c := newWriteCtx(ct, nil, args)
+	if err := c.stage(args, hdr.ObjAttrs.Size); err != nil {
+		c.finish(err)
 		return err
 	}
-	if err := ctMeta.Write(bytes.NewReader(args.MD), -1, "" /*work fqn*/); err != nil {
+	return c.submit()
+}
+
+// WriteReplicaAndMeta receives into private files, then commits replica and metadata under one wlock.
+func WriteReplicaAndMeta(lom *core.LOM, args *WriteArgs) error {
+	c := newWriteCtx(core.NewCTFromLOM(lom, fs.ObjCT), lom, args)
+	if err := c.stage(args, lom.Lsize(true)); err != nil {
+		c.finish(err)
 		return err
 	}
-	if _, exists := core.T.Bowner().Get().Get(ctMeta.Bck()); !exists {
-		err = fmt.Errorf("slice-and-meta: %s metafile saved while bucket %s was being destroyed",
-			ctMeta.ObjectName(), ctMeta.Bucket())
+	return c.submit()
+}
+
+//////////////
+// writeCtx //
+//////////////
+
+// private files belong to this context until committed or discarded
+type writeCtx struct {
+	ct, meta       *core.CT
+	lom            *core.LOM // nil for a slice
+	attrs          cmn.ObjAttrs
+	before         os.FileInfo
+	work, metaWork string
+	generation     int64
+	bck            *meta.Bck // bucket incarnation at receive time
+	bid            uint64    // sender's bucket ID (zero when unknown)
+	xctn           core.Xact
+	onCommit       func(error)
+	cloned         bool
+}
+
+func newWriteCtx(ct *core.CT, lom *core.LOM, args *WriteArgs) *writeCtx {
+	c := &writeCtx{
+		ct: ct, meta: ct.Clone(fs.ECMetaCT), lom: lom,
+		generation: args.Generation, bid: args.BID, xctn: args.Xact, onCommit: args.onCommit,
+	}
+	c.bck = ct.Bck() // (NewCTFromLOM clones the LOM's bucket, props included)
+	c.work = ct.GenFQN(fs.WorkCT, "ec-recv")
+	c.metaWork = ct.GenFQN(fs.WorkCT, "ec-meta")
+	return c
+}
+
+// receive and validate before taking the object wlock
+func (c *writeCtx) stage(args *WriteArgs, size int64) error {
+	cksumType := cos.ChecksumNone
+	if c.lom != nil {
+		c.attrs.CopyFrom(c.lom.ObjAttrs(), false /*skip checksum*/)
+		cksumType = c.lom.CksumType()
+		c.before, _ = replicaFileInfo(c.lom)
+	}
+	if !cos.NoneC(args.Cksum) {
+		cksumType = args.Cksum.Ty()
+	}
+	buf, slab := g.pmm.Alloc()
+	defer slab.Free(buf)
+	var (
+		cksum *cos.CksumHash
+		err   error
+	)
+	if args.workFQN == "" {
+		cksum, err = cos.SaveReader(c.work, args.Reader, buf, cksumType, size)
+	} else {
+		// disk restore already received this private file; validate without copying it again
+		c.work = args.workFQN
+		var n int64
+		n, cksum, err = cos.CopyAndChecksum(io.Discard, args.Reader, nil, cksumType)
+		if err == nil && n != size {
+			err = fmt.Errorf("ec-commit: size %d, expected %d", n, size)
+		}
+	}
+	if err != nil {
 		return err
 	}
-	err = validateBckBID(&hdr.Bck, args.BID)
+	if !cos.NoneC(args.Cksum) && !args.Cksum.Equal(&cksum.Cksum) {
+		return cos.NewErrDataCksum(args.Cksum, &cksum.Cksum, c.ct.Cname())
+	}
+	if c.lom != nil {
+		c.attrs.Size = size
+		c.attrs.Cksum = cos.NoneCksum
+		if cksum != nil {
+			c.attrs.Cksum = &cksum.Cksum
+		}
+		if c.attrs.Atime == 0 {
+			c.attrs.Atime = time.Now().UnixNano()
+		}
+		if c.lom.IsFeatureSet(feat.FsyncPUT) {
+			fh, err := os.OpenFile(c.work, os.O_WRONLY, 0)
+			if err != nil {
+				return err
+			}
+			err = fh.Sync()
+			cos.Close(fh)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	_, err = cos.SaveReader(c.metaWork, bytes.NewReader(args.MD), buf, cos.ChecksumNone, int64(len(args.MD)))
 	return err
 }
 
-// WriteReplicaAndMeta saves replica and its metafile
-func WriteReplicaAndMeta(lom *core.LOM, args *WriteArgs) error {
-	lom.Lock(false)
-	if args.Generation != 0 {
-		ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
-		if oldMeta, oldErr := LoadMetadata(ctMeta.FQN()); oldErr == nil && oldMeta.Generation > args.Generation {
-			lom.Unlock(false)
-			return nil
+func (c *writeCtx) submit() error {
+	if !c.ct.TryLock(true) {
+		if c.onCommit != nil {
+			// receive callbacks must not wait behind a transmission rlock
+			r := ECM.RestoreBckPutXact(c.ct.Bck())
+			j := r.putJoggers[c.ct.Mountpath().Path]
+			if j == nil {
+				err := fmt.Errorf("ec-commit: lost mountpath %s", c.ct.Mountpath().Path)
+				c.finish(err)
+				return err
+			}
+			if c.lom != nil {
+				c.lom = c.lom.Clone()
+				c.cloned = true
+			}
+			return j.queueCommit(c)
 		}
+		// restore and rebalance callers require the commit result
+		c.ct.Lock(true)
 	}
-	lom.Unlock(false)
+	err := c.commit()
+	c.ct.Unlock(true)
+	c.finish(err)
+	return err
+}
 
-	// replica
-	if err := writeObject(lom, args.Reader, lom.Lsize(true), args.Xact); err != nil {
+// called under the object wlock; no readers or network calls here
+func (c *writeCtx) commit() error {
+	if c.xctn != nil && c.xctn.IsAborted() {
+		return c.xctn.AbortErr()
+	}
+	if err := c.checkBck(); err != nil {
 		return err
 	}
-	if !cos.NoneC(args.Cksum) && !lom.EqCksum(args.Cksum) {
-		return cos.NewErrDataCksum(args.Cksum, lom.Checksum(), lom.Cname())
+	if c.generation != 0 {
+		md, err := LoadMetadata(c.meta.FQN())
+		if err == nil && md.Generation > c.generation {
+			return nil
+		}
+		if err != nil && !cos.IsNotExist(err) {
+			return err
+		}
 	}
+	if c.lom != nil {
+		after, err := replicaFileInfo(c.lom)
+		if err != nil && !cos.IsNotExist(err) {
+			return err
+		}
+		if !sameFileState(c.before, after) {
+			return fmt.Errorf("ec-commit: %s changed while receiving", c.ct.Cname())
+		}
+		if err := c.lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+			if !cos.IsNotExist(err) {
+				return err
+			}
+			c.lom.Reset()
+		}
+		origFntl, hadFntl := c.lom.GetCustomKey(cmn.OrigFntl)
+		c.lom.SetCustomMD(nil)
+		c.lom.CopyAttrs(&c.attrs, false /*skip checksum*/)
+		if hadFntl {
+			c.lom.SetCustomKey(cmn.OrigFntl, origFntl)
+		}
+		if err := c.lom.RenameFinalize(c.work); err != nil {
+			return err
+		}
+		if c.lom.HasCopies() {
+			if err := c.lom.DelAllCopies(); err != nil {
+				nlog.Warningln("ec-commit:", err)
+			}
+		}
+		if err := c.lom.PersistMain(false /*isChunked*/); err != nil {
+			c.removeCommitted()
+			return err
+		}
+	} else if err := cos.Rename(c.work, c.ct.FQN()); err != nil {
+		return err
+	}
+	if err := cos.Rename(c.metaWork, c.meta.FQN()); err != nil {
+		c.removeCommitted()
+		return err
+	}
+	// bucket destruction does not take the object lock
+	if err := c.checkBck(); err != nil {
+		c.removeCommitted()
+		return err
+	}
+	return nil
+}
 
-	// meta
-	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
-	ctMeta.Lock(true)
-	err := ctMeta.Write(bytes.NewReader(args.MD), -1, "" /*work fqn*/)
-	if err == nil {
-		err = validateBckBID(ctMeta.Bucket(), args.BID)
+// same bucket: the sender's (when known) and the current one in the BMD
+func (c *writeCtx) checkBck() error {
+	if c.bid != 0 && c.bid != c.bck.Props.BID {
+		return cmn.NewErrObjDefunct(c.ct.Cname(), c.bid, c.bck.Props.BID)
 	}
-	ctMeta.Unlock(true)
-	if err == nil {
-		return nil
+	cur := meta.CloneBck(c.bck.Bucket())
+	if err := cur.InitNoBackend(core.T.Bowner()); err != nil {
+		return err
 	}
+	if !cur.Equal(c.bck, true /*same BID*/, false /*same backend*/) {
+		return cmn.NewErrObjDefunct(c.ct.Cname(), c.bck.Props.BID, cur.Props.BID)
+	}
+	return nil
+}
 
-	// cleanup
-	if rmErr := lom.RemoveMain(); rmErr != nil {
-		nlog.Errorln("nested error: save replica -> remove replica:", rmErr)
+func sameFileState(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
 	}
-	if rmErr := cos.RemoveFile(ctMeta.FQN()); rmErr != nil {
-		nlog.Errorln("nested error: save replica -> remove metafile:", rmErr)
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func replicaFileInfo(lom *core.LOM) (os.FileInfo, error) {
+	fqn := lom.FQN
+	if fs.IsFntl(lom.ObjName) {
+		fqn = lom.Mountpath().MakePathFQN(lom.Bucket(), fs.ObjCT, fs.ShortenFntl(fqn))
 	}
-	return err
+	return os.Stat(fqn)
+}
+
+// only remove published files while still holding the wlock
+func (c *writeCtx) removeCommitted() {
+	if c.lom != nil {
+		c.lom.UncacheDel()
+	}
+	dataFQN := c.ct.FQN()
+	if c.lom != nil {
+		dataFQN = c.lom.FQN
+	}
+	for _, fqn := range []string{dataFQN, c.meta.FQN()} {
+		if err := cos.RemoveFile(fqn); err != nil {
+			nlog.Errorln("ec-commit cleanup:", err)
+		}
+	}
+}
+
+func (c *writeCtx) finish(err error) {
+	for _, fqn := range []string{c.work, c.metaWork} {
+		if e := cos.RemoveFile(fqn); e != nil {
+			nlog.Errorln("ec-commit cleanup:", e)
+		}
+	}
+	if c.cloned {
+		core.FreeLOM(c.lom)
+	}
+	if c.onCommit != nil {
+		c.onCommit(err)
+	}
 }
 
 // lom <= transport.ObjHdr

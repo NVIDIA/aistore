@@ -23,7 +23,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/jsp"
-	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
@@ -69,7 +68,15 @@ type ecOptions struct {
 	sema         *cos.DynSemaphore
 	silent       bool
 	rnd          *rand.Rand
+	randMu       sync.Mutex
 	smap         *meta.Smap
+}
+
+func (o *ecOptions) randIntN(n int) int {
+	o.randMu.Lock()
+	v := o.rnd.IntN(n)
+	o.randMu.Unlock()
+	return v
 }
 
 // Initializes the EC options, validates the number of targets.
@@ -263,7 +270,7 @@ func randObjectSize(n, every int, o *ecOptions) (
 	// number of metafiles: parity+slices
 	// number of slices: slices+parity
 	totalCnt = 2 + (o.sliceTotal())*2
-	objSize = int64(ecMinBigSize + o.rnd.IntN(ecBigDelta))
+	objSize = int64(ecMinBigSize + o.randIntN(ecBigDelta))
 	sliceSize = ec.SliceSize(objSize, o.dataCnt)
 	if (n+1)%every == 0 || o.objSizeLimit == cmn.ObjSizeToAlwaysReplicate {
 		// Small object case
@@ -271,7 +278,7 @@ func randObjectSize(n, every int, o *ecOptions) (
 		// number of metafiles: parity
 		// number of slices: parity
 		totalCnt = 2 + o.parityCnt*2
-		objSize = int64(ecMinSmallSize + o.rnd.IntN(ecSmallDelta))
+		objSize = int64(ecMinSmallSize + o.randIntN(ecSmallDelta))
 		sliceSize = objSize
 	}
 	doEC = objSize >= o.objSizeLimit
@@ -620,7 +627,7 @@ func createECReplicas(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objN
 	defer o.sema.Release()
 
 	totalCnt := 2 + o.parityCnt*2
-	objSize := int64(ecMinSmallSize + o.rnd.IntN(ecSmallDelta))
+	objSize := int64(ecMinSmallSize + o.randIntN(ecSmallDelta))
 	sliceSize := objSize
 
 	objPath := ecTestDir + objName
@@ -677,7 +684,7 @@ func createDamageRestoreECFile(t *testing.T, baseParams api.BaseParams, bck cmn.
 
 	delSlice := false // delete only main object
 	deletedFiles := 1
-	if o.dataCnt+o.parityCnt > 2 && o.rnd.IntN(100) < sliceDelPct {
+	if o.dataCnt+o.parityCnt > 2 && o.randIntN(100) < sliceDelPct {
 		// delete a random slice, too
 		delSlice = true
 		deletedFiles = 2
@@ -2039,7 +2046,7 @@ func TestECEmergencyMountpath(t *testing.T) {
 	}
 
 	// 2. Disable a random mountpath
-	mpathID := o.rnd.IntN(len(mpathList.Available))
+	mpathID := o.randIntN(len(mpathList.Available))
 	removeMpath := mpathList.Available[mpathID]
 	tlog.Logfln("Disabling a mountpath %s at target: %s", removeMpath, removeTarget.ID())
 	err = api.DisableMountpath(baseParams, removeTarget, removeMpath, false /*dont-resil*/)
@@ -2698,7 +2705,7 @@ func TestECGenerations(t *testing.T) {
 	}
 	o.init(t, proxyURL)
 	initMountpaths(t, proxyURL)
-	lastWrite := make([]int64, o.objCount)
+	lastGeneration := make([]int64, o.objCount)
 
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
@@ -2723,22 +2730,27 @@ func TestECGenerations(t *testing.T) {
 						objName := fmt.Sprintf(o.pattern, i)
 						createDamageRestoreECFile(t, baseParams, bck, objName, i, o)
 						if gen == generations-2 {
-							lastWrite[i] = mono.NanoTime()
+							// compare server generations; client and server may use different clocks
+							props, err := api.HeadObjectV2(baseParams, bck, ecTestDir+objName,
+								apc.GetPropsEC, api.HeadArgs{FltPresence: apc.FltPresent})
+							tassert.CheckError(t, err)
+							if err == nil {
+								lastGeneration[i] = props.EC.Generation
+							}
 						}
 					}(i, gen)
 				}
 				wg.Wait()
 			}
 
-			currentTime := mono.NanoTime()
 			for i := range o.objCount {
 				objName := ecTestDir + fmt.Sprintf(o.pattern, i)
 				hargs := api.HeadArgs{FltPresence: apc.FltPresent}
 				props, err := api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsEC, hargs)
 				tassert.CheckError(t, err)
-				if err == nil && props.EC.Generation > lastWrite[i] && props.EC.Generation < currentTime {
-					t.Errorf("Object %s, generation %d expected between %d and %d",
-						objName, props.EC.Generation, lastWrite[i], currentTime)
+				if err == nil && props.EC.Generation <= lastGeneration[i] {
+					t.Errorf("Object %s, generation %d expected after %d",
+						objName, props.EC.Generation, lastGeneration[i])
 				}
 			}
 		})
