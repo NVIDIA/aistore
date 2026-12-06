@@ -149,14 +149,8 @@ func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, x
 	// transmit
 	ntfn := stageNtfn{daemonID: core.T.SID(), stage: rebStageTraverse, rebID: reb.rebID(), md: md, action: action}
 	o := transport.AllocSend()
-	o.Hdr = transport.ObjHdr{ObjName: ct.ObjectName(), ObjAttrs: cmn.ObjAttrs{Size: md.Size}}
+	o.Hdr = transport.ObjHdr{ObjName: ct.ObjectName(), ObjAttrs: ctAttrs(md, lom)}
 	o.Hdr.Bck.Copy(ct.Bck().Bucket())
-	if lom != nil {
-		o.Hdr.ObjAttrs.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
-	}
-	if md.SliceID != 0 {
-		o.Hdr.ObjAttrs.Size = ec.SliceSize(md.Size, md.Data)
-	}
 
 	o.Hdr.Opaque = ntfn.NewPack(rebMsgEC)
 	size := o.Hdr.ObjAttrs.Size
@@ -166,6 +160,22 @@ func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, x
 
 	xreb.OutObjsAdd(1, size)
 	return nil
+}
+
+// object attributes of a CT being sent:
+// - replica: the LOM's
+// - slice: its size and its own checksum (recorded in the slice's metafile at encode or restore);
+// the receiver validates the payload against the latter (see ec.WriteSliceAndMeta)
+func ctAttrs(md *ec.Metadata, lom *core.LOM) (oah cmn.ObjAttrs) {
+	oah.Size = md.Size
+	if lom != nil {
+		oah.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
+	}
+	if md.SliceID != 0 {
+		oah.Size = ec.SliceSize(md.Size, md.Data)
+		oah.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
+	}
+	return oah
 }
 
 // Saves received CT to a local drive if needed:
@@ -195,21 +205,6 @@ func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader,
 	return err
 }
 
-// Used when slice conflict is detected: target receives a new slice when it already
-// has one of the same generation but with a different ID
-func (*Reb) renameAsWorkFile(ct *core.CT) (string, error) {
-	fqn := ct.GenFQN(fs.WorkCT, "reb-slice-conflict")
-	// Using os.Rename is safe as both CT and Workfile on the same mountpath
-	if err := os.Rename(ct.FQN(), fqn); err != nil {
-		return "", err
-	}
-	return fqn, nil
-}
-
-// Find a target that has either an obsolete slice or no slice of the object.
-// Used to resolve the conflict: this target is the "main" one (has a full
-// replica) but it also stores a slice of the object. So, the existing slice
-// goes to any other _free_ target.
 func (reb *Reb) findEmptyTarget(md *ec.Metadata, ct *core.CT, sender string) (*meta.Snode, error) {
 	var (
 		sliceCnt     = md.Data + md.Parity + 2
@@ -276,15 +271,51 @@ func (reb *Reb) renameLocalCT(req *stageNtfn, ct *core.CT, md *ec.Metadata) (
 	if md.SliceID == 0 || md.SliceID == req.md.SliceID || req.md.Generation != md.Generation {
 		return
 	}
-	if workFQN, err = reb.renameAsWorkFile(ct); err != nil {
+	// choose the destination first (network calls; no object lock)
+	if moveTo, err = reb.findEmptyTarget(md, ct, req.daemonID); err != nil {
 		return
 	}
-	if moveTo, err = reb.findEmptyTarget(md, ct, req.daemonID); err != nil {
-		if errMv := os.Rename(workFQN, ct.FQN()); errMv != nil {
-			nlog.Errorf("Error restoring slice: %v", errMv)
-		}
+	if workFQN, err = displaceLocalCT(ct, md); err != nil || workFQN == "" {
+		moveTo = nil // (changed since detected: nothing to move)
 	}
 	return
+}
+
+// under wlock: move the local slice to a workfile only if it is still the one examined
+// (atomic rename does not guarantee that the slice remained unchanged after detection)
+func displaceLocalCT(ct *core.CT, md *ec.Metadata) (string, error) {
+	ct.Lock(true)
+	defer ct.Unlock(true)
+	if !isLocalCT(ct, md) {
+		return "", nil
+	}
+	fqn := ct.GenFQN(fs.WorkCT, "reb-slice-conflict")
+	// (same mountpath)
+	if err := os.Rename(ct.FQN(), fqn); err != nil {
+		return "", err
+	}
+	return fqn, nil
+}
+
+// under wlock: move the displaced slice back if nothing replaced it; otherwise remove it
+func restoreLocalCT(ct *core.CT, md *ec.Metadata, workFQN string) {
+	ct.Lock(true)
+	defer ct.Unlock(true)
+	if _, err := os.Stat(ct.FQN()); cos.IsNotExist(err) && isLocalCT(ct, md) {
+		if errMv := os.Rename(workFQN, ct.FQN()); errMv != nil {
+			nlog.Errorln("failed to restore displaced slice", ct.FQN(), "[", errMv, "]")
+		}
+		return
+	}
+	if errRm := cos.RemoveFile(workFQN); errRm != nil {
+		nlog.Errorln("failed to remove displaced slice", workFQN, "[", errRm, "]")
+	}
+}
+
+// local metafile still has md's (generation, slice ID)
+func isLocalCT(ct *core.CT, md *ec.Metadata) bool {
+	cur, err := ec.LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+	return err == nil && cur.Generation == md.Generation && cur.SliceID == md.SliceID
 }
 
 func (reb *Reb) walkEC(fqn string, de fs.DirEntry) error {

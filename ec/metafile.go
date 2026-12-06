@@ -57,8 +57,7 @@ func LoadMetadata(fqn string) (*Metadata, error) {
 	md := &Metadata{}
 	unpacker := cos.NewUnpacker(b)
 	if err := unpacker.ReadAny(md); err != nil {
-		err := fmt.Errorf("damaged metafile %q: %v", fqn, err)
-		return nil, err
+		return nil, fmt.Errorf("%w %q: %v", errDamagedMetafile, fqn, err)
 	}
 
 	return md, nil

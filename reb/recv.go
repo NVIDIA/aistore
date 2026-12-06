@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -420,13 +419,10 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 	if err != nil {
 		// the staged receive owns its cleanup; never remove a concurrently committed CT
 		if moveTo != nil {
-			ct.Lock(true)
-			if _, statErr := os.Stat(ct.FQN()); cos.IsNotExist(statErr) {
-				if errMv := os.Rename(workFQN, ct.FQN()); errMv != nil {
-					nlog.Errorln(err, "nested err: failed to rename slice", ct.FQN(), "[", errMv, "]")
-				}
-			}
-			ct.Unlock(true)
+			restoreLocalCT(ct, md, workFQN)
+		}
+		if errors.Is(err, ec.ErrorNewerGeneration) {
+			return nil // local CT is newer: keep it and do not publish this placement
 		}
 		return err
 	}

@@ -524,6 +524,8 @@ func (mgr *Manager) Recover(lom *core.LOM) error {
 	}
 
 	req := allocateReq(ActRestore, lom.LIF())
+	// restore must not replace a destination that changes after this point
+	req.baseline, _ = replicaFileInfo(lom)
 	errCh := make(chan error) // unbuffered
 	req.ErrCh = errCh
 	xctn := mgr.RestoreBckGetXact(lom.Bck())

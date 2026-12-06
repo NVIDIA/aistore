@@ -6,6 +6,7 @@
 package ec
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -236,6 +237,9 @@ func (r *XactRespond) dispatchResp(iReq intraReq, hdr *transport.ObjHdr, object 
 			Reader: object, MD: md.NewPack(), BID: iReq.bid, Generation: md.Generation, Xact: r,
 			onCommit: func(err error) {
 				defer r.DecPending()
+				if errors.Is(err, ErrorNewerGeneration) {
+					return
+				}
 				if err != nil {
 					r.AddErr(fmt.Errorf("save %s: %w", cname, err), 0)
 					return

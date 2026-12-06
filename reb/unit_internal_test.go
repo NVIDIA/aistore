@@ -6,6 +6,7 @@
 package reb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
+	"github.com/NVIDIA/aistore/ec"
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/transport"
 	"github.com/NVIDIA/aistore/xact/xreg"
@@ -407,5 +409,76 @@ func tstRargs(t *testing.T) *rargs {
 		config: cmn.GCO.Get(),
 		xreb:   xreb,
 		logHdr: "test",
+	}
+}
+
+// slice sent by rebalance carries its own checksum (from its metafile)
+func TestCTAttrsSliceCksum(t *testing.T) {
+	md := &ec.Metadata{Size: 10, Data: 2, Parity: 1, SliceID: 2, CksumType: cos.ChecksumCesXxh, CksumValue: "0123456789abcdef"}
+	oah := ctAttrs(md, nil)
+	if oah.Size != 5 {
+		t.Errorf("slice size %d, expected 5", oah.Size)
+	}
+	if !oah.Cksum.Equal(cos.NewCksum(md.CksumType, md.CksumValue)) {
+		t.Errorf("slice checksum %v, expected %s", oah.Cksum, md.CksumValue)
+	}
+}
+
+// slice conflict: displace and restore the local slice only if it is still the one examined
+func TestDisplaceLocalCT(t *testing.T) {
+	_, bck := tstInitMpath(t)
+	ct, err := core.NewCTFromBO(meta.CloneBck(&bck), "displace", fs.ECSliceCT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctMeta := ct.Clone(fs.ECMetaCT)
+	for _, fqn := range []string{ct.FQN(), ctMeta.FQN()} {
+		if err := cos.CreateDir(filepath.Dir(fqn)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setMeta := func(gen int64) {
+		md := &ec.Metadata{MDVersion: ec.MDVersionLast, Generation: gen, Size: 3, Data: 1, Parity: 1, SliceID: 1}
+		if err := ctMeta.Write(bytes.NewReader(md.NewPack()), -1, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSlice := func() {
+		if err := os.WriteFile(ct.FQN(), []byte("abc"), cos.PermRWR); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(fqn string) bool { _, err := os.Stat(fqn); return err == nil }
+	examined := &ec.Metadata{Generation: 7, SliceID: 1}
+
+	// unchanged: displaced, then restored
+	setSlice()
+	setMeta(7)
+	workFQN, err := displaceLocalCT(ct, examined)
+	if err != nil || workFQN == "" || exists(ct.FQN()) {
+		t.Fatalf("expected displaced slice: work %q, err %v", workFQN, err)
+	}
+	restoreLocalCT(ct, examined, workFQN)
+	if !exists(ct.FQN()) || exists(workFQN) {
+		t.Fatal("expected restored slice")
+	}
+
+	// a newer generation committed after detection: do not move it
+	setMeta(8)
+	workFQN, err = displaceLocalCT(ct, examined)
+	if err != nil || workFQN != "" || !exists(ct.FQN()) {
+		t.Fatalf("moved a slice of another generation: work %q, err %v", workFQN, err)
+	}
+
+	// changed while displaced: do not restore the stale slice under the newer metadata
+	setMeta(7)
+	workFQN, err = displaceLocalCT(ct, examined)
+	if err != nil || workFQN == "" {
+		t.Fatalf("expected displaced slice: work %q, err %v", workFQN, err)
+	}
+	setMeta(8)
+	restoreLocalCT(ct, examined, workFQN)
+	if exists(ct.FQN()) || exists(workFQN) {
+		t.Fatal("restored a slice under newer metadata (or kept the workfile)")
 	}
 }

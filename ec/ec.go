@@ -141,6 +141,8 @@ type (
 		tm      time.Time // to measure different steps
 		IsCopy  bool      // replicate or use erasure coding
 		rebuild bool      // true - internal request to re-encode, e.g., from ec-encode xaction
+
+		baseline os.FileInfo // restore: destination when requested (nil: absent)
 	}
 
 	RequestsControlMsg struct {
@@ -154,6 +156,8 @@ type (
 		Cksum      *cos.Cksum  // object checksum
 		Generation int64       // EC Generation
 		Xact       core.Xact   // xaction that drives it
+		baseline   os.FileInfo // restore: destination when requested (nil: absent)
+		restoring  bool        // use baseline instead of the destination at staging
 		onCommit   func(error) // receive callback; permits deferred commit
 		workFQN    string      // already received private file (disk restore)
 	}
@@ -205,6 +209,11 @@ var (
 	ErrorECDisabled = errors.New("EC is disabled for bucket")
 	ErrorNoMetafile = errors.New("no metafile")
 	ErrorNotFound   = errors.New("not found")
+
+	// skipped receive or restore: the local CT is newer (nonfatal; nothing published)
+	ErrorNewerGeneration = errors.New("newer EC generation exists")
+
+	errDamagedMetafile = errors.New("damaged metafile") // decode failure (vs I/O)
 )
 
 func Init(setIntraHdrs core.SetIntraHdrs) {
@@ -496,7 +505,11 @@ func (c *writeCtx) stage(args *WriteArgs, size int64) error {
 	if c.lom != nil {
 		c.attrs.CopyFrom(c.lom.ObjAttrs(), false /*skip checksum*/)
 		cksumType = c.lom.CksumType()
-		c.before, _ = replicaFileInfo(c.lom)
+		if args.restoring {
+			c.before = args.baseline // not after the download (see Manager.Recover)
+		} else {
+			c.before, _ = replicaFileInfo(c.lom)
+		}
 	}
 	if !cos.NoneC(args.Cksum) {
 		cksumType = args.Cksum.Ty()
@@ -585,10 +598,16 @@ func (c *writeCtx) commit() error {
 	}
 	if c.generation != 0 {
 		md, err := LoadMetadata(c.meta.FQN())
-		if err == nil && md.Generation > c.generation {
-			return nil
-		}
-		if err != nil && !cos.IsNotExist(err) {
+		switch {
+		case err == nil:
+			if md.Generation > c.generation {
+				return ErrorNewerGeneration
+			}
+		case cos.IsNotExist(err):
+		case errors.Is(err, errDamagedMetafile):
+			// validated replacement repairs it
+			nlog.Warningln("ec-commit:", err)
+		default:
 			return err
 		}
 	}
@@ -612,23 +631,29 @@ func (c *writeCtx) commit() error {
 		if hadFntl {
 			c.lom.SetCustomKey(cmn.OrigFntl, origFntl)
 		}
-		if err := c.lom.RenameFinalize(c.work); err != nil {
-			return err
-		}
-		if c.lom.HasCopies() {
-			if err := c.lom.DelAllCopies(); err != nil {
-				nlog.Warningln("ec-commit:", err)
-			}
-		}
-		if err := c.lom.PersistMain(false /*isChunked*/); err != nil {
-			c.removeCommitted()
-			return err
-		}
-	} else if err := cos.Rename(c.work, c.ct.FQN()); err != nil {
+	}
+	return c.publish()
+}
+
+// keep the current pair until the replacement is complete (no extra copy of the data):
+// - publish the metafile first, keeping the previous one in memory
+// - then replace the data (atomic rename: the destination never goes missing)
+// - if the data step fails before replacing, restore the previous metafile
+// - (a replica can still fail after replacing, in PersistMain - as a regular PUT would)
+func (c *writeCtx) publish() error {
+	prev, err := os.ReadFile(c.meta.FQN())
+	if err != nil && !cos.IsNotExist(err) {
 		return err
 	}
 	if err := cos.Rename(c.metaWork, c.meta.FQN()); err != nil {
-		c.removeCommitted()
+		return err
+	}
+	if replaced, err := c.publishData(); err != nil {
+		if replaced {
+			c.removeCommitted()
+		} else {
+			c.restoreMeta(prev)
+		}
 		return err
 	}
 	// bucket destruction does not take the object lock
@@ -637,6 +662,41 @@ func (c *writeCtx) commit() error {
 		return err
 	}
 	return nil
+}
+
+// return true once the destination holds the new data
+func (c *writeCtx) publishData() (replaced bool, _ error) {
+	if c.lom == nil {
+		if err := cos.Rename(c.work, c.ct.FQN()); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err := c.lom.RenameFinalize(c.work); err != nil {
+		return false, err
+	}
+	if c.lom.HasCopies() {
+		if err := c.lom.DelAllCopies(); err != nil {
+			nlog.Warningln("ec-commit:", err)
+		}
+	}
+	return true, c.lom.PersistMain(false /*isChunked*/)
+}
+
+// put the previous metafile back (or remove the new one when there was none)
+func (c *writeCtx) restoreMeta(prev []byte) {
+	if c.lom != nil {
+		c.lom.UncacheDel()
+	}
+	var err error
+	if prev == nil {
+		err = cos.RemoveFile(c.meta.FQN())
+	} else {
+		err = c.meta.Write(bytes.NewReader(prev), int64(len(prev)), "")
+	}
+	if err != nil {
+		nlog.Errorln("ec-commit rollback:", err)
+	}
 }
 
 // same bucket: the sender's (when known) and the current one in the BMD
