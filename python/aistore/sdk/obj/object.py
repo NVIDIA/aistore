@@ -6,7 +6,6 @@
 from dataclasses import dataclass
 from io import BufferedIOBase
 from typing import Dict, Optional
-import os
 from urllib.parse import quote
 
 from requests import Response
@@ -117,7 +116,7 @@ class Object:
         Returns:
             str: The unified name in the format bucket_path/object_name
         """
-        return os.path.join(self._bck_details.path, self.name)
+        return f"{self._bck_details.path.rstrip('/')}/{self.name}"
 
     @property
     def props(self) -> ObjectProps:
