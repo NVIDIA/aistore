@@ -120,6 +120,10 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 		if err := p.checkAccess(w, r, nil, ace); err != nil {
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Query().Get(apc.QparamWhat) == apc.WhatSmapVote {
+			p.writeErr(w, r, errReqNet(p, reqNetCtrl, reqNetPub), http.StatusForbidden)
+			return
+		}
 	}
 
 	// 4. when destination is in maintenance or worse

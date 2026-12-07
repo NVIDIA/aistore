@@ -873,6 +873,42 @@ func _setAuth(auth *cmn.AuthConf) {
 	cmn.Rom.Set(&config.ClusterConfig)
 }
 
+// smapvote is intra-control only (carries the full cluster config)
+func TestSmapVoteSecret(t *testing.T) {
+	const secret = "smapvote-test-secret"
+
+	co := mockTarget.owner.config
+	t.Cleanup(func() { mockTarget.owner.config = co })
+
+	tco := &configOwner{globalFpath: filepath.Join(t.TempDir(), "config")}
+	clone := &globalConfig{ClusterConfig: cmn.GCO.Get().ClusterConfig}
+	clone.Auth.Signature = &cmn.AuthSignatureConf{Method: "HS256", Key: cmn.Censored(secret)}
+	clone.Version = 1
+	tassert.CheckFatal(t, tco.persist(clone, nil))
+	mockTarget.owner.config = tco
+
+	for _, net := range []reqNet{reqNetPub, reqNetData, reqNetCtrl} {
+		t.Run(reqNetName(net), func(t *testing.T) {
+			q := url.Values{apc.QparamWhat: []string{apc.WhatSmapVote}}
+			req := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
+			req = req.WithContext(context.WithValue(req.Context(), keyReqNet, net))
+			w := httptest.NewRecorder()
+			mockTarget.htrun.httpdaeget(w, req, q, mockTarget)
+			if net != reqNetCtrl {
+				tassert.Fatalf(t, w.Code == http.StatusForbidden, "expected status 403, got %d: %s", w.Code, w.Body.String())
+				tassert.Fatalf(t, !strings.Contains(w.Body.String(), secret), "secret in the response: %s", w.Body.String())
+				return
+			}
+			tassert.Fatalf(t, w.Code == http.StatusOK, "expected status 200, got %d: %s", w.Code, w.Body.String())
+			cm := &cluMeta{}
+			tassert.CheckFatal(t, jsoniter.Unmarshal(w.Body.Bytes(), cm))
+			tassert.Fatalf(t, cm.Config != nil && cm.Config.Auth.Signature != nil, "missing auth signature in %s", w.Body.String())
+			got := string(cm.Config.Auth.Signature.Key)
+			tassert.Fatalf(t, got == secret, "expected key %q, got %q", secret, got)
+		})
+	}
+}
+
 func _daePub(method, what string) *httptest.ResponseRecorder {
 	u := apc.URLPathDae.S
 	if what != "" {

@@ -1486,6 +1486,11 @@ func (h *htrun) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Val
 	case apc.WhatBMD:
 		body = h.owner.bmd.get()
 	case apc.WhatSmapVote:
+		// intra-control only (primary startup, force-join): carries the full cluster config
+		if net := _reqNet(r); net != reqNetCtrl {
+			h.writeErr(w, r, errReqNet(h, reqNetCtrl, net), http.StatusForbidden)
+			return
+		}
 		var err error
 		body, err = h.cluMeta(cmetaFillOpt{htext: htext, skipPrimeTime: true})
 		if err != nil {
@@ -2834,7 +2839,7 @@ func (h *htrun) checkIntra(r *http.Request, smap *smapX, onlyPrimary bool, nets 
 	}
 	net := _reqNet(r)
 	if !_netEq(net, expNet) {
-		err := fmt.Errorf("%s: expected %s request (got %s)", h, reqNetName(expNet), reqNetName(net))
+		err := errReqNet(h, expNet, net)
 		debug.AssertNoErr(err)
 		return http.StatusForbidden, err
 	}

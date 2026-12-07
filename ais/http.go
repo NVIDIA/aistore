@@ -180,6 +180,10 @@ func reqIsPub(r *http.Request) bool       { return _reqNet(r) == reqNetPub }
 func reqIsIntraCtrl(r *http.Request) bool { return _reqNet(r) == reqNetCtrl }
 func reqIsIntraData(r *http.Request) bool { return _reqNet(r) == reqNetData }
 
+func errReqNet(node fmt.Stringer, exp, got reqNet) error {
+	return fmt.Errorf("%s: expected %s request (got %s)", node, reqNetName(exp), reqNetName(got))
+}
+
 func reqNetName(net reqNet) string {
 	switch net {
 	case reqNetPub:

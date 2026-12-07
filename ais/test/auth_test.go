@@ -497,6 +497,49 @@ func daeGetWhat(bp api.BaseParams, what string) error {
 	return reqParams.DoRequest()
 }
 
+// smapvote is intra-control only (carries the full cluster config, including auth.signature.key)
+func TestAuthSmapVoteSecret(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
+
+	var (
+		aisBP  = tools.BaseAPIParams()
+		authBP = authNBP()
+	)
+	smap, err := api.GetClusterMap(aisBP)
+	tassert.CheckFatal(t, err)
+	registerCluster(t, authBP, authn.CluACL{ID: smap.UUID, URLs: []string{aisBP.URL}})
+	bp := loginWithACLs(t, authBP, aisBP, smap.UUID, nil, apc.AceShowCluster)
+
+	tsi, err := smap.GetRandTarget()
+	tassert.CheckFatal(t, err)
+	for _, test := range []struct {
+		name, path string
+		hdr        http.Header
+	}{
+		{"daemon", apc.URLPathDae.S, nil},
+		{"cluster", apc.URLPathClu.S, nil},
+		{"reverse", apc.URLPathReverseDae.S, http.Header{apc.HdrNodeID: []string{tsi.ID()}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			expectStatus(t, smapVoteGet(bp, test.path, test.hdr, &struct{}{}), http.StatusForbidden)
+		})
+	}
+}
+
+func smapVoteGet(bp api.BaseParams, path string, hdr http.Header, out any) error {
+	bp.Method = http.MethodGet
+	reqParams := api.AllocRp()
+	defer api.FreeRp(reqParams)
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = path
+		reqParams.Query = url.Values{apc.QparamWhat: []string{apc.WhatSmapVote}}
+		reqParams.Header = hdr
+	}
+	_, err := reqParams.DoReqAny(out)
+	return err
+}
+
 func TestAuthNoTokenTcode(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
 

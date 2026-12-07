@@ -95,7 +95,7 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	}))
 	defer rogue.Close()
 
-	original := getForceJoinCluMeta(t, victim.PubNet.URL)
+	original := getForceJoinCluMeta(t, victim.ControlNet.URL) // (smapvote: intra-control only)
 	attack := &forceJoinCluMeta{}
 	err := jsoniter.Unmarshal(cos.MustMarshal(original), attack)
 	tassert.CheckFatal(t, err)
