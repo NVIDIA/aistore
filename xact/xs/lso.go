@@ -353,7 +353,7 @@ loop:
 			if r.IsAborted() {
 				// Do() waits on respCh
 				if resp.Err == nil {
-					resp = &LsoRsp{Status: http.StatusInternalServerError, Err: r.AbortErr()}
+					resp = &LsoRsp{Status: http.StatusInternalServerError, Err: cmn.NewErrAborted(r.Name(), "", r.AbortErr())}
 				}
 				r.respCh <- resp
 				break loop
