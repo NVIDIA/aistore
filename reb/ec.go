@@ -138,7 +138,7 @@ func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, x
 	return nil
 }
 
-// displaced slices retain their own metadata; published CTs use ec.OpenCT
+// displaced slices retain their own metadata; finalized CTs use ec.OpenCT
 func ctAttrs(md *ec.Metadata) (oah cmn.ObjAttrs) {
 	oah.Size = ec.SliceSize(md.Size, md.Data)
 	oah.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
@@ -151,8 +151,9 @@ func ctAttrs(md *ec.Metadata) (oah cmn.ObjAttrs) {
 //     means that the CTs came from default target after EC had been rebuilt)
 //
 // best-effort: never wait on the object lock (cmn.ErrBusy)
+// - local: Displace, DisplaceFQN, Examined, and Recheck (the rest is filled in here)
 func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader, xreb *xs.Rebalance,
-	displace *ec.Metadata, workFQN string) (err error) {
+	local *ec.WriteArgs) (err error) {
 	bck := meta.CloneBck(&hdr.Bck)
 	if ern := bck.Init(core.T.Bowner()); ern != nil {
 		return ern
@@ -160,20 +161,18 @@ func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader,
 
 	md := ntfn.md.NewPack()
 	if ntfn.md.SliceID != 0 {
-		args := &ec.WriteArgs{
-			Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb,
-			Displace: displace, DisplaceFQN: workFQN, NoWait: true,
-		}
+		args := local
+		args.Reader, args.MD, args.Cksum, args.Generation, args.Xact = data, md, hdr.ObjAttrs.Cksum, ntfn.md.Generation, xreb
+		args.NoWait = true
 		err = ec.WriteSliceAndMeta(hdr, args)
 	} else {
 		var lom *core.LOM
 		lom, err = ec.AllocLomFromHdr(hdr)
 		if err == nil {
 			defer core.FreeLOM(lom)
-			args := &ec.WriteArgs{
-				Reader: data, MD: md, Cksum: hdr.ObjAttrs.Cksum, Generation: ntfn.md.Generation, Xact: xreb,
-				Displace: displace, DisplaceFQN: workFQN, NoWait: true,
-			}
+			args := local
+			args.Reader, args.MD, args.Cksum, args.Generation, args.Xact = data, md, hdr.ObjAttrs.Cksum, ntfn.md.Generation, xreb
+			args.NoWait = true
 			err = ec.WriteReplicaAndMeta(lom, args)
 		}
 	}
@@ -216,29 +215,35 @@ func (reb *Reb) findEmptyTarget(md *ec.Metadata, ct *core.CT, sender string) (*m
 }
 
 // Check if this target has a metadata for the received CT
-func detectLocalCT(req *stageNtfn, ct *core.CT) (*ec.Metadata, error) {
+// - examined: the local metafile was read (nil md: none)
+// - damaged metafile: examined, with ec.IsErrDamagedMetafile(err) (the commit repairs it)
+func detectLocalCT(req *stageNtfn, ct *core.CT) (md *ec.Metadata, examined bool, err error) {
 	if req.action == ecActMoveCT {
 		// internal CT move after slice conflict - save always
-		return nil, nil
+		return nil, false, nil
 	}
-	if _, ok := req.md.Daemons[core.T.SID()]; !ok {
-		return nil, nil
-	}
-	// publication can expose a provisional metafile until the data step completes
+	// the sender's placement can omit a CT finalized locally since it was selected
+	// finalizing can expose a provisional metafile until the data step completes
 	// (best-effort: never wait on the object lock)
 	if !ct.TryLock(false) {
-		return nil, cmn.NewErrBusy("object", ct.Cname())
+		return nil, false, cmn.NewErrBusy("object", ct.Cname())
 	}
 	defer ct.Unlock(false)
 	mdCT, err := core.NewCTFromBO(ct.Bck(), ct.ObjectName(), fs.ECMetaCT)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	locMD, err := ec.LoadMetadata(mdCT.FQN())
-	if err != nil && cos.IsNotExist(err) {
-		err = nil
+	md, err = ec.LoadMetadata(mdCT.FQN())
+	switch {
+	case err == nil:
+	case cos.IsNotExist(err):
+		md = nil
+	case ec.IsErrDamagedMetafile(err):
+		return nil, true, err
+	default:
+		return nil, false, err
 	}
-	return locMD, err
+	return md, true, nil
 }
 
 // When a target receives a CT and has a slice with a different ID (same generation):

@@ -5,6 +5,11 @@
  */
 package reb
 
+// TODO:
+// - ecActMoveCT, busy destination: defer the commit (as regular EC receives do) rather than skip
+// - ecActMoveCT: confirm finalization (T2T control) before the new main releases the displaced slice;
+//   then remove its workfile, and recover from a failed send (see receiveCT)
+
 import (
 	"bytes"
 	"context"
@@ -391,8 +396,9 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 	if err != nil {
 		return err
 	}
-	md, err := detectLocalCT(req, ct)
-	if err != nil {
+	md, examined, err := detectLocalCT(req, ct)
+	damaged := ec.IsErrDamagedMetafile(err)
+	if err != nil && !damaged {
 		if cmn.IsErrBusy(err) {
 			nlog.Warningln(xreb.Name(), "skip", ct.Cname()+":", err)
 			return nil
@@ -417,22 +423,21 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 		req.md.FullReplica = core.T.SID()
 	}
 	req.md.Daemons[core.T.SID()] = uint16(req.md.SliceID)
-	var (
-		workFQN  string
-		displace *ec.Metadata
-	)
+	// under the commit wlock: skip if the local CT changed since examined
+	local := &ec.WriteArgs{Examined: md, Damaged: damaged, Recheck: examined}
 	if moveTo != nil {
 		req.md.Daemons[moveTo.ID()] = uint16(md.SliceID)
-		workFQN, displace = ct.GenFQN(fs.WorkCT, "reb-slice-conflict"), md
+		local.DisplaceFQN, local.Displace = ct.GenFQN(fs.WorkCT, "reb-slice-conflict"), md
 	}
 	// save received CT to local drives (and displace the local slice under the same wlock)
-	err = reb.saveCTToDisk(req, hdr, reader, xreb, displace, workFQN)
+	err = reb.saveCTToDisk(req, hdr, reader, xreb, local)
 	if err != nil {
 		switch {
 		case errors.Is(err, ec.ErrorNewerGeneration):
-			return nil // local CT is newer: keep it and do not publish this placement
+			return nil // local CT is newer: keep it and do not finalize this placement
 		case cmn.IsErrBusy(err), errors.Is(err, ec.ErrorCTChanged):
-			// best-effort: nothing published; the sender retains its CT
+			// best-effort: nothing finalized; the sender retains its CT
+			// (ecActMoveCT: the displaced slice is dropped - loss of redundancy; see TODO above)
 			nlog.Warningln(xreb.Name(), "skip", ct.Cname()+":", err)
 			return nil
 		}
@@ -457,7 +462,7 @@ func (reb *Reb) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.Reade
 	if moveTo != nil {
 		req.md.SliceID = md.SliceID
 		req.md.CksumType, req.md.CksumValue = md.CksumType, md.CksumValue
-		if errMv := reb.sendFromDisk(ct, req.md, moveTo, xreb, dm, workFQN); errMv != nil {
+		if errMv := reb.sendFromDisk(ct, req.md, moveTo, xreb, dm, local.DisplaceFQN); errMv != nil {
 			// cannot broadcast updated MD - displaced slice is already assigned to the `moveTo` node
 			e := fmt.Errorf("failed to move slice to %s: %v", moveTo.StringEx(), errMv)
 			xreb.AddErr(e, 0, cos.ModReb)

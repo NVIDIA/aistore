@@ -424,8 +424,8 @@ func TestCTAttrsSliceCksum(t *testing.T) {
 	}
 }
 
-// detection never waits: busy while publication (or rollback) is in progress
-func TestDetectLocalCTPublication(t *testing.T) {
+// detection never waits: busy while finalizing (or rolling back)
+func TestDetectLocalCTFinalize(t *testing.T) {
 	_, bck := tstInitMpath(t)
 	ct, err := core.NewCTFromBO(meta.CloneBck(&bck), "provisional", fs.ECSliceCT)
 	if err != nil {
@@ -446,7 +446,7 @@ func TestDetectLocalCTPublication(t *testing.T) {
 	req := &stageNtfn{md: &incoming, action: ecActRebCT}
 
 	ct.Lock(true)
-	md, err := detectLocalCT(req, ct)
+	md, _, err := detectLocalCT(req, ct)
 	if !cmn.IsErrBusy(err) {
 		ct.Unlock(true)
 		t.Fatalf("read provisional metadata: %+v, err=%v", md, err)
@@ -456,8 +456,51 @@ func TestDetectLocalCTPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	ct.Unlock(true)
-	md, err = detectLocalCT(req, ct)
+	md, _, err = detectLocalCT(req, ct)
 	if err != nil || md.Generation != 7 {
 		t.Fatalf("read rolled-back generation: %+v, err=%v", md, err)
+	}
+}
+
+// placement from the sender cannot prove that this target has no local CT
+func TestDetectLocalCTUnlisted(t *testing.T) {
+	_, bck := tstInitMpath(t)
+	for _, err := range fs.CreateBucket(&bck, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ct, err := core.NewCTFromBO(meta.CloneBck(&bck), "unlisted", fs.ECSliceCT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming := &ec.Metadata{MDVersion: ec.MDVersionLast, Generation: 7, Size: 3, Data: 1, Parity: 1, SliceID: 1}
+	req := &stageNtfn{md: incoming, action: ecActRebCT} // no local target in Daemons
+	md, examined, err := detectLocalCT(req, ct)
+	if err != nil || !examined || md != nil {
+		t.Fatalf("absence not examined: md=%+v, examined=%t, err=%v", md, examined, err)
+	}
+	local := *incoming
+	local.SliceID = 2
+	if err := ct.Clone(fs.ECMetaCT).Write(bytes.NewReader(local.NewPack()), -1, ""); err != nil {
+		t.Fatal(err)
+	}
+	md, examined, err = detectLocalCT(req, ct)
+	if err != nil || !examined || md == nil || md.SliceID != 2 {
+		t.Fatalf("local slice not examined: md=%+v, examined=%t, err=%v", md, examined, err)
+	}
+	ct.Lock(true)
+	_, examined, err = detectLocalCT(req, ct)
+	ct.Unlock(true)
+	if !cmn.IsErrBusy(err) || examined {
+		t.Fatalf("read provisional metadata: examined=%t, err=%v", examined, err)
+	}
+	// damaged: examined (the commit repairs it), distinct from absence
+	if err := os.WriteFile(ct.Clone(fs.ECMetaCT).FQN(), []byte("damaged"), cos.PermRWR); err != nil {
+		t.Fatal(err)
+	}
+	md, examined, err = detectLocalCT(req, ct)
+	if !ec.IsErrDamagedMetafile(err) || !examined || md != nil {
+		t.Fatalf("damaged metafile: md=%+v, examined=%t, err=%v", md, examined, err)
 	}
 }

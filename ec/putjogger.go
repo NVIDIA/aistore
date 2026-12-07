@@ -9,6 +9,10 @@ package ec
 // - failed encode: slices of the new generation may remain on peers (no cleanup without commit acks);
 //   the previous generation is invalidated (see invalidate)
 // - deferred commits: bounded by count (burst), not by staged bytes
+// - back pressure: slow down senders when deferred commits back up (occupancy, ErrBusy expirations);
+//   receive callbacks never block (shared streams), so the signal must be explicit (see xact/t2tctrl.go)
+// - count dropped CTs (deferred commit expired or rejected) per bucket as degraded redundancy,
+//   to indicate when to run ec-encode with recover
 
 import (
 	"bytes"
@@ -16,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +29,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/load"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -58,10 +64,12 @@ type (
 		xactCh chan *request // low priority operation (ec-encode)
 		stopCh cos.StopCh    // jogger management channel: to stop it
 
-		commitMu sync.Mutex
-		commits  []*writeCtx
-		commitCh chan struct{}
-		stopping bool
+		commitMu    sync.Mutex
+		commits     []*writeCtx
+		commitN     int // queued and taken; keep the slot through retries and completion
+		commitCh    chan struct{}
+		commitTimer *time.Timer // re-signal commitCh when all queued commits are busy
+		stopping    bool
 
 		ntotal int64
 		adv    load.Advice // throttle
@@ -117,6 +125,9 @@ func (c *putJogger) run(wg *sync.WaitGroup) {
 }
 
 func (c *putJogger) freeResources() {
+	if c.commitTimer != nil {
+		c.commitTimer.Stop()
+	}
 	c.slab.Free(c.buffer)
 	c.buffer = nil
 	c.slab = nil
@@ -188,6 +199,7 @@ func (c *putJogger) stop() {
 	c.stopping = true
 	commits := c.commits
 	c.commits = nil
+	c.commitN -= len(commits)
 	c.commitMu.Unlock()
 	c.stopCh.Close()
 	for _, pending := range commits {
@@ -198,6 +210,7 @@ func (c *putJogger) stop() {
 
 // never block the receive callback on either the object lock or a full work queue
 func (c *putJogger) queueCommit(pending *writeCtx) error {
+	deadline := mono.NanoTime() + int64(deferredCommitWait())
 	c.commitMu.Lock()
 	if c.stopping {
 		c.commitMu.Unlock()
@@ -205,63 +218,104 @@ func (c *putJogger) queueCommit(pending *writeCtx) error {
 		return errJoggerStopped
 	}
 	// same bound as putCh and xactCh; over it, remove staged files and fail the receive
-	if n := len(c.commits); n >= cap(c.putCh) {
+	if n := c.commitN; n >= cap(c.putCh) {
 		c.commitMu.Unlock()
 		err := fmt.Errorf("ec commit jogger: too many deferred commits (%d)", n)
 		pending.finish(err)
 		return err
 	}
+	pending.deadline = deadline
+	c.commitN++
 	c.parent.IncPending()
 	c.commits = append(c.commits, pending)
 	c.commitMu.Unlock()
+	c.signalCommit()
+	return nil
+}
+
+func deferredCommitWait() time.Duration {
+	return cos.ClampDuration(cmn.GCO.Get().Timeout.SendFile.D(), deferredCommitMin, deferredCommitMax)
+}
+
+func (c *putJogger) signalCommit() {
 	select {
 	case c.commitCh <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
-// take one entry at a time: stop() cancels those still queued;
-// the one taken is re-checked after acquiring the object lock
+// return to the run loop after one entry so putCh and xactCh can be served;
+// never wait on the object lock:
+// - take the first entry due for a (re)try
+// - busy: requeue at the tail and retry until its deadline; then fail (cmn.ErrBusy)
+// - deadline bounds busy-lock retries (queue occupancy), not CT validity: commit() revalidates
+// - none due: re-signal by timer
+// - stop() cancels those still queued
 func (c *putJogger) commitPending() {
-	for {
-		c.commitMu.Lock()
-		if c.stopping || len(c.commits) == 0 {
+	now := mono.NanoTime()
+	c.commitMu.Lock()
+	if c.stopping || len(c.commits) == 0 {
+		c.commitMu.Unlock()
+		return
+	}
+	i := slices.IndexFunc(c.commits, func(w *writeCtx) bool { return w.retryAt <= now })
+	if i < 0 {
+		next := c.commits[0].retryAt
+		for _, w := range c.commits[1:] {
+			next = min(next, w.retryAt)
+		}
+		c.commitMu.Unlock()
+		c.armCommitTimer(time.Duration(next - now))
+		return
+	}
+	pending := c.commits[i]
+	c.commits = slices.Delete(c.commits, i, i+1)
+	c.commitMu.Unlock()
+
+	if !pending.ct.TryLock(true) {
+		if now < pending.deadline {
+			pending.retryAt = now + int64(cos.PollSleepShort)
+			c.commitMu.Lock()
+			if !c.stopping {
+				c.commits = append(c.commits, pending)
+				c.commitMu.Unlock()
+				c.signalCommit()
+				return
+			}
 			c.commitMu.Unlock()
+			c.finishCommit(pending, errJoggerStopped)
 			return
 		}
-		pending := c.commits[0]
-		c.commits = c.commits[1:]
-		c.commitMu.Unlock()
+		c.finishCommit(pending, cmn.NewErrBusy("object", pending.ct.Cname()))
+		return
+	}
+	err := errJoggerStopped
+	if !c.isStopping() {
+		err = pending.commit()
+	}
+	pending.ct.Unlock(true)
+	c.finishCommit(pending, err)
+}
 
-		err := errJoggerStopped
-		if c.lockCommit(pending) {
-			if !c.isStopping() {
-				err = pending.commit()
-			}
-			pending.ct.Unlock(true)
-		}
-		pending.finish(err)
-		c.parent.DecPending()
+func (c *putJogger) finishCommit(pending *writeCtx, err error) {
+	pending.finish(err)
+	c.parent.DecPending()
+	c.commitMu.Lock()
+	c.commitN--
+	debug.Assert(c.commitN >= 0)
+	more := len(c.commits) > 0
+	c.commitMu.Unlock()
+	if more {
+		c.signalCommit()
 	}
 }
 
-// cancellation must not wait for a transmission to release its rlock
-func (c *putJogger) lockCommit(pending *writeCtx) bool {
-	if pending.ct.TryLock(true) {
-		return true
-	}
-	ticker := time.NewTicker(cos.PollSleepShort)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-c.stopCh.Listen():
-			return false
-		case <-ticker.C:
-			if pending.ct.TryLock(true) {
-				return true
-			}
-		}
+// (run-loop goroutine only)
+func (c *putJogger) armCommitTimer(d time.Duration) {
+	if c.commitTimer == nil {
+		c.commitTimer = time.AfterFunc(d, c.signalCommit)
+	} else {
+		c.commitTimer.Reset(d)
 	}
 }
 
@@ -276,10 +330,12 @@ func (c *putJogger) ec(req *request, lom *core.LOM) (err error) {
 	switch req.Action {
 	case ActSplit:
 		err = c.encode(req, lom)
-		if err != nil && !cos.IsNotExist(err) && !errors.Is(err, ErrorNewerGeneration) {
+		// deleted while queued or superseded: skipped (see _do), not failed
+		failed := err != nil && !cos.IsNotExist(err) && !errors.Is(err, ErrorNewerGeneration)
+		if failed {
 			c.invalidate(lom)
 		}
-		c.parent.stats.updateEncodeTime(time.Since(req.tm), err != nil)
+		c.parent.stats.updateEncodeTime(time.Since(req.tm), failed)
 	case ActDelete:
 		err = c.cleanup(lom)
 		c.parent.stats.updateDeleteTime(time.Since(req.tm), err != nil)
@@ -364,16 +420,20 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 		return err
 	}
 
-	// write metafile while still rlocked (do not wait for transmission):
-	// other metafile writers require wlock; readers see tmp+rename
+	return finalizeMeta(lom, ctMeta, md)
+}
+
+// write metafile while still rlocked (do not wait for transmission):
+// other metafile writers require wlock; readers see tmp+rename
+func finalizeMeta(lom *core.LOM, ctMeta *core.CT, md *Metadata) error {
 	if old, err := LoadMetadata(ctMeta.FQN()); err == nil && old.Generation > md.Generation {
 		return ErrorNewerGeneration // superseded during the operation
 	}
 	if err := ctMeta.Write(bytes.NewReader(md.NewPack()), -1, ""); err != nil {
 		return err
 	}
-	// bucket destruction does not take the object lock: reload to check (bucket, BID)
-	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+	// bucket destruction does not take the object lock: recheck (bucket, BID) in the current BMD
+	if err := recheckBck(lom.Bck(), lom.Cname()); err != nil {
 		if rmErr := cos.RemoveFile(ctMeta.FQN()); rmErr != nil {
 			nlog.Errorln("ec-encode cleanup:", rmErr)
 		}
@@ -449,10 +509,18 @@ func (c *putJogger) invalidate(lom *core.LOM) {
 	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
 	md, err := LoadMetadata(ctMeta.FQN())
 	if err == nil {
-		// equal lengths alone cannot identify an unversioned, unchecked object
-		if errL := lom.Load(false /*cache it*/, true /*locked*/); errL == nil &&
-			(md.ObjVersion != "" || md.ObjCksum != "") && md.matchesLOM(lom) {
+		errL := lom.Load(false /*cache it*/, true /*locked*/)
+		switch {
+		case errL == nil:
+			// equal lengths alone cannot identify an unversioned, unchecked object
+			if (md.ObjVersion != "" || md.ObjCksum != "") && md.matchesLOM(lom) {
+				lom.Unlock(true)
+				return
+			}
+		case !cos.IsNotExist(errL):
+			// cannot read the object's identity (e.g., EIO): keep the generation
 			lom.Unlock(true)
+			nlog.Warningln("ec-encode invalidate: keep", lom.Cname()+":", errL)
 			return
 		}
 		// retain the floor even when failure preceded generation allocation

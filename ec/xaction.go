@@ -130,12 +130,8 @@ func newSliceResponse(md *Metadata, attrs *cmn.ObjAttrs, ct *core.CT) (cos.ReadO
 }
 
 // replica/full object request
-func newReplicaResponse(attrs *cmn.ObjAttrs, bck *meta.Bck, objName string, expected *Metadata) (cos.ReadOpenCloser, error) {
-	lom := core.AllocLOM(objName)
-	if err := lom.InitBck(bck); err != nil {
-		core.FreeLOM(lom)
-		return nil, err
-	}
+// - lom: initialized; owned (and freed) by the response
+func newReplicaResponse(attrs *cmn.ObjAttrs, lom *core.LOM, expected *Metadata) (cos.ReadOpenCloser, error) {
 	lom.Lock(false)
 	reader, err := lom.NewHandle(false /*loaded*/)
 	if err != nil {
@@ -166,11 +162,14 @@ func newReplicaResponse(attrs *cmn.ObjAttrs, bck *meta.Bck, objName string, expe
 	}), nil
 }
 
-// OpenCT binds a published CT to its metadata snapshot and retains its rlock through transmission.
+// OpenCT binds a finalized CT to its metadata snapshot and retains its rlock through transmission.
 func OpenCT(ct *core.CT, expected *Metadata) (cos.ReadOpenCloser, cmn.ObjAttrs, error) {
 	var attrs cmn.ObjAttrs
 	if ct.ContentType() == fs.ObjCT {
-		reader, err := newReplicaResponse(&attrs, ct.Bck(), ct.ObjectName(), expected)
+		// the selected file (not necessarily at its HRW mountpath)
+		lom := core.AllocLOM(ct.ObjectName())
+		lom.InitCT(ct)
+		reader, err := newReplicaResponse(&attrs, lom, expected)
 		return reader, attrs, err
 	}
 	ct.Lock(false)
@@ -212,7 +211,12 @@ func (r *xactECBase) dataResponse(act intraReqType, hdr *transport.ObjHdr, ct *c
 		if ct != nil {
 			ct.Unlock(false)
 		}
-		reader, err = newReplicaResponse(&objAttrs, bck, objName, expected)
+		lom := core.AllocLOM(objName)
+		if err = lom.InitBck(bck); err != nil {
+			core.FreeLOM(lom)
+		} else {
+			reader, err = newReplicaResponse(&objAttrs, lom, expected)
+		}
 		ireq.exists = err == nil
 	}
 	debug.Assert((objAttrs.Size == 0 && reader == nil) || (objAttrs.Size != 0 && reader != nil))

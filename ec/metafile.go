@@ -276,6 +276,9 @@ func (c *generationClock) next(floor, now int64) int64 {
 	return gen
 }
 
+// decode failure (vs I/O error)
+func IsErrDamagedMetafile(err error) bool { return errors.Is(err, errDamagedMetafile) }
+
 // called under the source rlock; I/O errors cannot silently reset the floor
 func nextGeneration(ctMeta *core.CT) (int64, error) {
 	var floor int64

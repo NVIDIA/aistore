@@ -24,6 +24,7 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
@@ -133,7 +134,7 @@ func TestECCommit(t *testing.T) {
 			tassert.Fatalf(t, errors.Is(err, ErrorNewerGeneration), "expected skipped stale commit, got %v", err)
 			check("new", 3)
 
-			// a failed receive must leave the published pair untouched
+			// a failed receive must leave the finalized pair untouched
 			args = &WriteArgs{MD: md.NewPack(), Generation: 4, Reader: iotest.ErrReader(io.ErrUnexpectedEOF)}
 			failed := newWriteCtx(ct, nil, args)
 			err = failed.stage(args, 3)
@@ -154,13 +155,11 @@ func TestECCommit(t *testing.T) {
 				t.Fatal("committed while the source was rlocked")
 			default:
 			}
-			done := make(chan struct{})
-			go func() { j.commitPending(); close(done) }()
-			waitQueued(t, j, 0) // the worker took the entry: next, the object wlock
+			stop, done := driveCommits(j)
 			select {
 			case <-result:
 				t.Fatal("worker committed while the source was rlocked")
-			case <-time.After(50 * time.Millisecond):
+			case <-time.After(3 * cos.PollSleepShort): // a few retries
 			}
 			ct.Unlock(false)
 			select {
@@ -169,6 +168,7 @@ func TestECCommit(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("deferred commit did not finish")
 			}
+			close(stop)
 			<-done
 			tassert.Errorf(t, parent.Pending() == 0, "pending=%d", parent.Pending())
 			check("end", 4)
@@ -213,7 +213,7 @@ func TestECSliceCksumMismatch(t *testing.T) {
 	ct, errN := core.NewCTFromBO(bck, hdr.ObjName, fs.ECSliceCT)
 	tassert.CheckFatal(t, errN)
 	_, err = os.Stat(ct.FQN())
-	tassert.Errorf(t, cos.IsNotExist(err), "mismatching slice published: %v", err)
+	tassert.Errorf(t, cos.IsNotExist(err), "mismatching slice finalized: %v", err)
 }
 
 // generation: advance past the local metafile even when the wall clock moved backward
@@ -293,7 +293,227 @@ func waitQueued(t *testing.T, j *putJogger, n int) {
 	t.Fatalf("deferred commits: expected %d queued", n)
 }
 
-// stop: cancel deferred commits not yet started, including one waiting for the object lock
+// commitPending: one entry per run-loop iteration; re-signal when more remain
+func TestECDeferredCommitOnePerPass(t *testing.T) {
+	bck := initECFiles(t)
+	ct, err := core.NewCTFromBO(bck, "deferred-pass", fs.ECSliceCT)
+	tassert.CheckFatal(t, err)
+	result := make(chan error, 2)
+	stage := func(gen int64, data string) *writeCtx {
+		md := &Metadata{MDVersion: MDVersionLast, Generation: gen, Size: 3, Data: 1, Parity: 1, SliceID: 1}
+		args := &WriteArgs{MD: md.NewPack(), Generation: gen, Reader: strings.NewReader(data)}
+		c := newWriteCtx(ct, nil, args)
+		tassert.CheckFatal(t, c.stage(args, 3))
+		c.onCommit = func(err error) { result <- err }
+		return c
+	}
+	parent := &XactPut{}
+	j := &putJogger{parent: parent, mi: ct.Mountpath(), putCh: make(chan *request, 2), commitCh: make(chan struct{}, 1)}
+	j.stopCh.Init()
+	tassert.CheckFatal(t, j.queueCommit(stage(1, "one")))
+	tassert.CheckFatal(t, j.queueCommit(stage(2, "two")))
+	<-j.commitCh // taken by the run loop
+
+	j.commitPending()
+	tassert.CheckFatal(t, recvResult(t, result, "first commit callback"))
+	waitQueued(t, j, 1)
+	select {
+	case <-j.commitCh:
+	default:
+		t.Fatal("expected re-signal with one entry remaining")
+	}
+	j.commitPending()
+	tassert.CheckFatal(t, recvResult(t, result, "second commit callback"))
+	waitQueued(t, j, 0)
+	select {
+	case <-j.commitCh:
+		t.Fatal("unexpected re-signal with nothing queued")
+	default:
+	}
+	tassert.Errorf(t, parent.Pending() == 0, "pending=%d", parent.Pending())
+}
+
+type ecCommitBowner struct {
+	meta.Bowner
+	entered, resume chan struct{}
+	once            sync.Once
+}
+
+func (o *ecCommitBowner) Get() *meta.BMD {
+	o.once.Do(func() { close(o.entered); <-o.resume })
+	return o.Bowner.Get()
+}
+
+// taking an entry does not free its admission slot before completion
+func TestECDeferredCommitAdmission(t *testing.T) {
+	bck := initECFiles(t)
+	result := make(chan error, 2)
+	stage := func(name string) *writeCtx {
+		ct, err := core.NewCTFromBO(bck, name, fs.ECSliceCT)
+		tassert.CheckFatal(t, err)
+		md := &Metadata{MDVersion: MDVersionLast, Generation: 1, Size: 3, Data: 1, Parity: 1, SliceID: 1}
+		args := &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("one")}
+		pending := newWriteCtx(ct, nil, args)
+		tassert.CheckFatal(t, pending.stage(args, 3))
+		pending.onCommit = func(err error) { result <- err }
+		return pending
+	}
+	first, second := stage("admitted"), stage("rejected")
+	parent := &XactPut{}
+	j := &putJogger{parent: parent, mi: first.ct.Mountpath(), putCh: make(chan *request, 1), commitCh: make(chan struct{}, 1)}
+	j.stopCh.Init()
+	tassert.CheckFatal(t, j.queueCommit(first))
+
+	owner := &ecCommitBowner{Bowner: core.T.Bowner(), entered: make(chan struct{}), resume: make(chan struct{})}
+	core.T.(*mock.TargetMock).BO = owner
+	done := make(chan struct{})
+	go func() { defer close(done); j.commitPending() }()
+	// always release the worker before initECFiles restores the target
+	defer func() { close(owner.resume); <-done; j.stop() }()
+	select {
+	case <-owner.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not take the commit")
+	}
+	tassert.Errorf(t, j.queueCommit(second) != nil, "freed the admission slot while committing")
+	_, err := os.Stat(second.work)
+	tassert.Errorf(t, cos.IsNotExist(err), "rejected work survived: %v", err)
+}
+
+// commit: skip when the local CT is no longer the one the caller examined
+func TestECCommitRecheck(t *testing.T) {
+	bck := initECFiles(t)
+	ct, err := core.NewCTFromBO(bck, "recheck", fs.ECSliceCT)
+	tassert.CheckFatal(t, err)
+	write := func(sliceID int, data string, examined *Metadata, recheck bool) error {
+		md := &Metadata{MDVersion: MDVersionLast, Generation: 7, Size: 3, Data: 1, Parity: 1, SliceID: sliceID}
+		args := &WriteArgs{MD: md.NewPack(), Generation: 7, Reader: strings.NewReader(data), Examined: examined, Recheck: recheck}
+		c := newWriteCtx(ct, nil, args)
+		tassert.CheckFatal(t, c.stage(args, 3))
+		return c.submit()
+	}
+	check := func(data string, sliceID int) {
+		t.Helper()
+		b, err := os.ReadFile(ct.FQN())
+		tassert.CheckFatal(t, err)
+		stored, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, string(b) == data && stored.SliceID == sliceID, "got (%q, slice %d), want (%q, slice %d)",
+			b, stored.SliceID, data, sliceID)
+	}
+	examined := func(sliceID int) *Metadata { return &Metadata{Generation: 7, SliceID: sliceID} }
+
+	// examined: none; finalized since
+	tassert.CheckFatal(t, write(2, "two", nil, false))
+	err = write(1, "one", nil, true)
+	tassert.Errorf(t, errors.Is(err, ErrorCTChanged), "overwrote a slice finalized after detection: %v", err)
+	check("two", 2)
+
+	// examined: slice 1; replaced by slice 2 since
+	err = write(1, "one", examined(1), true)
+	tassert.Errorf(t, errors.Is(err, ErrorCTChanged), "overwrote a slice changed after detection: %v", err)
+	check("two", 2)
+
+	// examined and unchanged
+	tassert.CheckFatal(t, write(1, "one", examined(2), true))
+	check("one", 1)
+
+	// placement changed since examined (e.g., concurrent metadata update)
+	moved := examined(1)
+	moved.Daemons = cos.MapStrUint16{"t1": 1}
+	err = write(2, "two", moved, true)
+	tassert.Errorf(t, errors.Is(err, ErrorCTChanged), "ignored a placement change after detection: %v", err)
+	check("one", 1)
+
+	// examined: damaged metafile; valid metadata finalized since
+	writeDamaged := func(sliceID int, data string) error {
+		md := &Metadata{MDVersion: MDVersionLast, Generation: 7, Size: 3, Data: 1, Parity: 1, SliceID: sliceID}
+		args := &WriteArgs{MD: md.NewPack(), Generation: 7, Reader: strings.NewReader(data), Damaged: true, Recheck: true}
+		c := newWriteCtx(ct, nil, args)
+		tassert.CheckFatal(t, c.stage(args, 3))
+		return c.submit()
+	}
+	err = writeDamaged(2, "two")
+	tassert.Errorf(t, errors.Is(err, ErrorCTChanged), "overwrote valid metadata finalized after detection: %v", err)
+	check("one", 1)
+
+	// examined: damaged metafile; still damaged - repair
+	tassert.CheckFatal(t, os.WriteFile(ct.GenFQN(fs.ECMetaCT), []byte("damaged"), cos.PermRWR))
+	_, err = LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+	tassert.Fatalf(t, IsErrDamagedMetafile(err), "expected damaged metafile, got %v", err)
+	tassert.CheckFatal(t, writeDamaged(2, "two"))
+	check("two", 2)
+}
+
+// emulate the run loop: serve commitCh until stopped
+func driveCommits(j *putJogger) (stop, done chan struct{}) {
+	stop, done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-j.commitCh:
+				j.commitPending()
+			case <-stop:
+				if j.commitTimer != nil {
+					j.commitTimer.Stop()
+				}
+				return
+			}
+		}
+	}()
+	return stop, done
+}
+
+// busy: retry by timer (no spinning) until the deadline; then fail with cmn.ErrBusy
+func TestECDeferredCommitBusy(t *testing.T) {
+	bck := initECFiles(t)
+	ct, err := core.NewCTFromBO(bck, "deferred-busy", fs.ECSliceCT)
+	tassert.CheckFatal(t, err)
+	result := make(chan error, 1)
+	md := &Metadata{MDVersion: MDVersionLast, Generation: 1, Size: 3, Data: 1, Parity: 1, SliceID: 1}
+	args := &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("one")}
+	pending := newWriteCtx(ct, nil, args)
+	tassert.CheckFatal(t, pending.stage(args, 3))
+	pending.onCommit = func(err error) { result <- err }
+	parent := &XactPut{}
+	j := &putJogger{parent: parent, mi: ct.Mountpath(), putCh: make(chan *request, 2), commitCh: make(chan struct{}, 1)}
+	j.stopCh.Init()
+
+	ct.Lock(false) // emulate an ongoing transmission
+	defer ct.Unlock(false)
+	tassert.CheckFatal(t, j.queueCommit(pending))
+	<-j.commitCh
+	j.commitPending() // busy: requeue for a later retry
+	waitQueued(t, j, 1)
+	<-j.commitCh
+	j.commitPending() // not due: arm the timer, no re-signal
+	select {
+	case <-j.commitCh:
+		t.Fatal("re-signaled before the retry was due")
+	default:
+	}
+	select {
+	case <-j.commitCh: // timer
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry timer did not fire")
+	}
+	j.commitTimer.Stop()
+
+	// past the deadline: fail, release private files
+	pending.retryAt, pending.deadline = 0, mono.NanoTime()
+	j.commitPending()
+	err = recvResult(t, result, "busy commit callback")
+	tassert.Errorf(t, cmn.IsErrBusy(err), "expected busy, got %v", err)
+	waitQueued(t, j, 0)
+	_, err = os.Stat(pending.work)
+	tassert.Errorf(t, cos.IsNotExist(err), "private file survived: %v", err)
+	_, err = os.Stat(ct.FQN())
+	tassert.Errorf(t, cos.IsNotExist(err), "busy commit finalized: %v", err)
+	tassert.Errorf(t, parent.Pending() == 0, "pending=%d", parent.Pending())
+}
+
+// stop: cancel deferred commits not yet started, including a busy one being retried
 func TestECDeferredCommitStop(t *testing.T) {
 	bck := initECFiles(t)
 	ct, err := core.NewCTFromBO(bck, "deferred-stop", fs.ECSliceCT)
@@ -316,22 +536,28 @@ func TestECDeferredCommitStop(t *testing.T) {
 	defer ct.Unlock(false)
 	tassert.CheckFatal(t, j.queueCommit(first))
 	tassert.CheckFatal(t, j.queueCommit(second))
+	// busy: never wait on the object lock - requeue and return
 	done := make(chan struct{})
 	go func() { j.commitPending(); close(done) }()
-	waitQueued(t, j, 1) // the first entry is taken (and waits for the object lock)
-	j.stop()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("cancellation waited for the transmission rlock")
+		t.Fatal("waited for the transmission rlock")
 	}
+	waitQueued(t, j, 2)
+	select {
+	case err := <-result:
+		t.Fatalf("finished a busy commit: %v", err)
+	default:
+	}
+	j.stop()
 
 	for range 2 {
 		err := recvResult(t, result, "canceled commit callback")
 		tassert.Errorf(t, errors.Is(err, errJoggerStopped), "expected cancellation, got %v", err)
 	}
 	_, err = os.Stat(ct.FQN())
-	tassert.Errorf(t, cos.IsNotExist(err), "canceled commit published: %v", err)
+	tassert.Errorf(t, cos.IsNotExist(err), "canceled commit finalized: %v", err)
 	for _, c := range []*writeCtx{first, second} {
 		_, err = os.Stat(c.work)
 		tassert.Errorf(t, cos.IsNotExist(err), "private file survived cancellation: %v", err)
@@ -339,11 +565,11 @@ func TestECDeferredCommitStop(t *testing.T) {
 	tassert.Errorf(t, parent.Pending() == 0, "pending=%d", parent.Pending())
 }
 
-// commit: when either publication step fails, keep the previous (data, metafile) pair
-func TestECCommitPublishFailure(t *testing.T) {
+// commit: when either finalize step fails, keep the previous (data, metafile) pair
+func TestECCommitFinalizeFailure(t *testing.T) {
 	bck := initECFiles(t)
 	for _, replica := range []bool{false, true} {
-		name := fmt.Sprintf("publish-failure-%t", replica)
+		name := fmt.Sprintf("finalize-failure-%t", replica)
 		t.Run(name, func(t *testing.T) {
 			var (
 				lom *core.LOM
@@ -384,13 +610,13 @@ func TestECCommitPublishFailure(t *testing.T) {
 			// fail the first step (metafile)
 			c := write(8, "new")
 			tassert.CheckFatal(t, os.Remove(c.metaWork))
-			tassert.Errorf(t, c.submit() != nil, "expected publish failure")
+			tassert.Errorf(t, c.submit() != nil, "expected finalize failure")
 			check("old", 7)
 
 			// fail the second step (data) after the first (metafile) succeeds
 			c = write(9, "new")
 			tassert.CheckFatal(t, os.Remove(c.work))
-			tassert.Errorf(t, c.submit() != nil, "expected publish failure")
+			tassert.Errorf(t, c.submit() != nil, "expected finalize failure")
 			check("old", 7)
 
 			// cannot put the previous metafile back: never leave the new one over the old data
@@ -521,7 +747,7 @@ func TestECReplicaMetadataMismatch(t *testing.T) {
 	args.Reader = strings.NewReader("bbb")
 	tassert.Errorf(t, WriteReplicaAndMeta(lom, args) != nil, "accepted another object's EC checksum")
 	_, err := os.Stat(lom.FQN)
-	tassert.Errorf(t, cos.IsNotExist(err), "inconsistent replica published: %v", err)
+	tassert.Errorf(t, cos.IsNotExist(err), "inconsistent replica finalized: %v", err)
 }
 
 // a failed encode must not keep an old, equal-sized unchecked generation
@@ -544,6 +770,63 @@ func TestECInvalidateEqualSize(t *testing.T) {
 	j.invalidate(lom)
 	_, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
 	tassert.Errorf(t, cos.IsNotExist(err), "old generation survived equal-size PUT: %v", err)
+}
+
+// a failed encode must not remove the generation when the object cannot be loaded
+func TestECInvalidateLoadError(t *testing.T) {
+	bck := initECFiles(t)
+	lom := core.AllocLOM("load-error")
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	defer core.FreeLOM(lom)
+	lom.SetSize(3)
+	md := &Metadata{MDVersion: MDVersionLast, Generation: 1, Size: 3, Data: 1, Parity: 1, IsCopy: true}
+	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("aaa")}))
+	lom.UncacheDel()
+	tassert.CheckFatal(t, fs.SetXattr(lom.FQN, fs.XattrLOM, []byte("corrupted")))
+	lom.Lock(false)
+	errL := lom.Load(false, true)
+	lom.Unlock(false)
+	tassert.Fatalf(t, errL != nil && !cos.IsNotExist(errL), "expected load error, got %v", errL)
+
+	j := &putJogger{parent: &XactPut{}}
+	j.invalidate(lom)
+	_, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
+	tassert.Errorf(t, err == nil, "generation removed on load error: %v", err)
+}
+
+// encode: after finalizing, remove the metafile only when the bucket is gone (no object load)
+func TestECFinalizeMeta(t *testing.T) {
+	bck := initECFiles(t)
+	lom := core.AllocLOM("finalize")
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	defer core.FreeLOM(lom)
+	lom.SetSize(3)
+	newMD := func(gen int64) *Metadata {
+		return &Metadata{MDVersion: MDVersionLast, Generation: gen, Size: 3, Data: 1, Parity: 1, IsCopy: true}
+	}
+	md := newMD(1)
+	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("aaa")}))
+	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
+	finalize := func(gen int64) error {
+		lom.Lock(false)
+		defer lom.Unlock(false)
+		return finalizeMeta(lom, ctMeta, newMD(gen))
+	}
+
+	// unreadable object metadata does not affect finalizing
+	lom.UncacheDel()
+	tassert.CheckFatal(t, fs.SetXattr(lom.FQN, fs.XattrLOM, []byte("corrupted")))
+	tassert.CheckFatal(t, finalize(2))
+	stored, err := LoadMetadata(ctMeta.FQN())
+	tassert.CheckFatal(t, err)
+	tassert.Errorf(t, stored.Generation == 2, "generation=%d, want 2", stored.Generation)
+
+	// bucket destroyed: the metafile is obsolete
+	core.T.(*mock.TargetMock).BO = mock.NewBaseBownerMock()
+	err = finalize(3)
+	tassert.Errorf(t, cmn.IsErrBckNotFound(err), "expected bucket not found, got %v", err)
+	_, err = LoadMetadata(ctMeta.FQN())
+	tassert.Errorf(t, cos.IsNotExist(err), "metafile survived bucket destruction: %v", err)
 }
 
 // failed encodes retain the generation floor after removing the metafile
@@ -594,7 +877,7 @@ func TestECGenerationConcurrent(t *testing.T) {
 	}
 }
 
-// callers cannot pair old metadata with a newly published CT
+// callers cannot pair old metadata with a newly finalized CT
 func TestECOpenCTSnapshot(t *testing.T) {
 	bck := initECFiles(t)
 	lom := core.AllocLOM("open-snapshot")
@@ -633,6 +916,57 @@ func TestECOpenCTSnapshot(t *testing.T) {
 	tassert.Errorf(t, cos.IsNotExist(err), "expected not-exist, got %v", err)
 }
 
+func hrwLOM(t *testing.T, bck *meta.Bck, objName string) *core.LOM {
+	lom := core.AllocLOM(objName)
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	return lom
+}
+
+// rebalance send: open the selected replica, including one at a non-HRW mountpath
+func TestECOpenMisplacedReplica(t *testing.T) {
+	bck := initECFiles(t)
+	other, err := fs.AddTestMpath(t.TempDir(), "ec-test-other")
+	tassert.CheckFatal(t, err)
+	for _, err := range fs.CreateBucket(bck.Bucket(), false) {
+		tassert.CheckFatal(t, err)
+	}
+	lom := core.AllocLOM("misplaced")
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	defer core.FreeLOM(lom)
+	lom.SetSize(3)
+	md := &Metadata{MDVersion: MDVersionLast, Generation: 1, Size: 3, Data: 1, Parity: 1}
+	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("abc")}))
+	lom.UncacheDel()
+
+	// move the (replica, metafile) pair off its HRW mountpath
+	dst := other
+	if lom.Mountpath().Path == other.Path {
+		for _, mi := range fs.GetAvail() {
+			if mi.Path != other.Path {
+				dst = mi
+			}
+		}
+	}
+	objFQN := dst.MakePathFQN(bck.Bucket(), fs.ObjCT, lom.ObjName)
+	metaFQN := dst.MakePathFQN(bck.Bucket(), fs.ECMetaCT, lom.ObjName)
+	tassert.CheckFatal(t, cos.Rename(lom.FQN, objFQN))
+	tassert.CheckFatal(t, cos.Rename(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN(), metaFQN))
+
+	ct, err := core.NewCTFromFQN(objFQN, core.T.Bowner())
+	tassert.CheckFatal(t, err)
+	reader, _, err := OpenCT(ct, md)
+	tassert.CheckFatal(t, err)
+	b, err := io.ReadAll(reader)
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, reader.Close())
+	tassert.Errorf(t, string(b) == "abc", "read %q", b)
+	locked := lom.TryLock(true)
+	tassert.Errorf(t, locked, "rlock leaked")
+	if locked {
+		lom.Unlock(true)
+	}
+}
+
 func TestECTransmissionRlock(t *testing.T) {
 	bck := initECFiles(t)
 	lom := core.AllocLOM("send")
@@ -643,7 +977,7 @@ func TestECTransmissionRlock(t *testing.T) {
 	args := &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("abc")}
 	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, args))
 	var attrs cmn.ObjAttrs
-	reader, err := newReplicaResponse(&attrs, bck, lom.ObjName, md)
+	reader, err := newReplicaResponse(&attrs, hrwLOM(t, bck, lom.ObjName), md)
 	tassert.CheckFatal(t, err)
 	second, err := reader.Open()
 	tassert.CheckFatal(t, err)
@@ -665,7 +999,7 @@ func TestECTransmissionRlock(t *testing.T) {
 		lom.Unlock(true)
 	}
 	md.Generation++
-	_, err = newReplicaResponse(&attrs, bck, lom.ObjName, md)
+	_, err = newReplicaResponse(&attrs, hrwLOM(t, bck, lom.ObjName), md)
 	tassert.Errorf(t, err != nil, "served a replica from another EC generation")
 	locked = lom.TryLock(true)
 	tassert.Errorf(t, locked, "rejected response leaked its rlock")
@@ -716,15 +1050,15 @@ func TestECCTSnapshot(t *testing.T) {
 	}
 }
 
-type ecPublishBowner struct {
+type ecFinalizeBowner struct {
 	before, after *meta.BMD
-	published     string
+	finalized     string
 	switched      bool
 }
 
-func (o *ecPublishBowner) Get() *meta.BMD {
+func (o *ecFinalizeBowner) Get() *meta.BMD {
 	if !o.switched {
-		_, err := os.Stat(o.published)
+		_, err := os.Stat(o.finalized)
 		o.switched = err == nil
 	}
 	if o.switched {
@@ -746,11 +1080,11 @@ func TestECCommitBucketRecreated(t *testing.T) {
 	afterBck := meta.NewBck(bck.Name, apc.AIS, cmn.NsGlobal, &cmn.Bprops{})
 	after := mock.NewBaseBownerMock(afterBck)
 	afterBck.Props.BID = bck.Props.BID + 1
-	owner := &ecPublishBowner{before: before, after: after.Get(), published: ct.FQN()}
-	// model recreation after publishing data, without relying on scheduler timing
+	owner := &ecFinalizeBowner{before: before, after: after.Get(), finalized: ct.FQN()}
+	// model recreation after finalizing data, without relying on scheduler timing
 	core.T.(*mock.TargetMock).BO = owner
 	tassert.Errorf(t, c.submit() != nil, "accepted data for a recreated bucket")
-	tassert.Errorf(t, owner.switched, "bucket did not change during publication")
+	tassert.Errorf(t, owner.switched, "bucket did not change while finalizing")
 	for _, fqn := range []string{ct.FQN(), c.meta.FQN(), c.work, c.metaWork} {
 		_, err := os.Stat(fqn)
 		tassert.Errorf(t, cos.IsNotExist(err), "old bucket file survived: %s (%v)", fqn, err)
@@ -961,7 +1295,7 @@ func TestInitializeSlices(t *testing.T) {
 	}
 }
 
-func TestFinalizeSlicesDoesNotPublishPartialChecksums(t *testing.T) {
+func TestFinalizeSlicesNoPartialChecksums(t *testing.T) {
 	const cksumType = cos.ChecksumCesXxh
 
 	ctx := &encodeCtx{
@@ -978,7 +1312,7 @@ func TestFinalizeSlicesDoesNotPublishPartialChecksums(t *testing.T) {
 	}
 	for i, sl := range ctx.slices {
 		if sl.cksum != nil {
-			t.Fatalf("slice %d published a checksum after failed encoding", i)
+			t.Fatalf("slice %d set a checksum after failed encoding", i)
 		}
 	}
 }
@@ -1016,7 +1350,7 @@ func TestFinalizeSlicesFailsOnParityWriteError(t *testing.T) {
 			}
 			for i, sl := range ctx.slices {
 				if sl.cksum != nil {
-					t.Fatalf("slice %d published a checksum after failed encoding", i)
+					t.Fatalf("slice %d set a checksum after failed encoding", i)
 				}
 			}
 		})
@@ -1054,7 +1388,7 @@ func TestFinalizeSlicesRejectsShortDataSlices(t *testing.T) {
 					}
 					for i, sl := range ctx.slices {
 						if sl.cksum != nil {
-							t.Fatalf("slice %d published a checksum after a short encode", i)
+							t.Fatalf("slice %d set a checksum after a short encode", i)
 						}
 					}
 				})
@@ -1126,7 +1460,7 @@ func TestECNoWait(t *testing.T) {
 	ct.Unlock(false)
 	tassert.Fatalf(t, cmn.IsErrBusy(err), "expected busy, got %v", err)
 	_, err = os.Stat(ct.FQN())
-	tassert.Errorf(t, cos.IsNotExist(err), "busy receive published: %v", err)
+	tassert.Errorf(t, cos.IsNotExist(err), "busy receive finalized: %v", err)
 }
 
 // slice conflict: displace and restore the local slice only if it is still the one examined
@@ -1170,6 +1504,13 @@ func TestECDisplaceSlice(t *testing.T) {
 	tassert.CheckFatal(t, os.Remove(ctMeta.FQN()))
 	err = c.displaceSlice()
 	tassert.Fatalf(t, errors.Is(err, ErrorCTChanged) && !exists(workFQN) && exists(ct.FQN()), "missing metadata: %v", err)
+
+	// slice removed after detection (metafile remains): skip the receive
+	setMeta(7)
+	tassert.CheckFatal(t, os.Remove(ct.FQN()))
+	err = c.displaceSlice()
+	tassert.Fatalf(t, errors.Is(err, ErrorCTChanged) && !exists(workFQN), "missing slice: %v", err)
+	setSlice()
 
 	// metadata I/O failure while displaced: retain the displaced data
 	setMeta(7)
