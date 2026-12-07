@@ -414,8 +414,6 @@ func (sb *Streams) open() {
 		sb.smap = smap
 		return
 	}
-	core.T.Snode().Flags = node.Flags
-
 	// Xactions that use intra-cluster transport may increase burstiness for their own
 	// data movers by setting their XactConf.Burst (work channel cap). Stream bundles
 	// then derive a per-destination stream burst from XactConf.Burst and the
