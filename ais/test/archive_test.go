@@ -1653,43 +1653,57 @@ func newArchDoneCtx(t *testing.T) *archDoneCtx {
 	for _, name := range a.names {
 		tassert.CheckFatal(t, tools.PutObjRR(tools.BaseAPIParams(), a.bck, name, cos.KiB, cos.ChecksumNone))
 	}
-	msg := struct {
-		apc.ActMsg
-		UUID string `json:"uuid"`
-	}{
-		ActMsg: apc.ActMsg{Action: apc.ActArchive, Value: &cmn.ArchiveBckMsg{
-			ToBck: a.bck,
-			ArchiveMsg: apc.ArchiveMsg{
-				ArchName:  a.arch,
-				ListRange: apc.ListRange{ObjNames: a.names},
-			},
-		}},
-		UUID: a.wid,
-	}
-	a.body = cos.MustMarshal(msg)
-	a.query = make(url.Values)
-	a.bck.SetQuery(a.query)
-	a.bck.AddUnameToQuery(a.query, apc.QparamBckTo, "")
-	a.query.Set(apc.QparamUnixTime, strconv.FormatInt(time.Now().UnixNano(), 36))
-	a.query.Set(apc.QparamHostTimeout, strconv.FormatInt(int64(30*time.Second), 36))
-	a.query.Set(apc.QparamNetwTimeout, strconv.FormatInt(int64(30*time.Second), 36))
-	t.Cleanup(func() {
-		if a.xid != "" {
-			tassert.CheckError(t, api.AbortXaction(tools.BaseAPIParams(), &xact.ArgsMsg{ID: a.xid, Kind: apc.ActArchive}))
-		}
-		for _, tsi := range targets {
-			_, err := archDonePost(t, tsi, a.smap.Primary, apc.URLPathTxn.Join(a.bck.Name, apc.Abort2PC)+"?"+a.query.Encode(), a.body)
-			tassert.CheckError(t, err)
-		}
+	a.body = txnBody(apc.ActArchive, a.wid, &cmn.ArchiveBckMsg{
+		ToBck:      a.bck,
+		ArchiveMsg: apc.ArchiveMsg{ArchName: a.arch, ListRange: apc.ListRange{ObjNames: a.names}},
 	})
+	a.query = txnQuery(a.bck, a.bck)
+	t.Cleanup(func() { a.cleanup(t, apc.ActArchive) })
 	for _, tsi := range targets {
 		a.phase(t, tsi, apc.Begin2PC)
 	}
 	return a
 }
 
+func txnQuery(bck, bckTo cmn.Bck) url.Values {
+	query := make(url.Values)
+	bck.SetQuery(query)
+	bckTo.AddUnameToQuery(query, apc.QparamBckTo, "")
+	query.Set(apc.QparamUnixTime, strconv.FormatInt(time.Now().UnixNano(), 36))
+	query.Set(apc.QparamHostTimeout, strconv.FormatInt(int64(30*time.Second), 36))
+	query.Set(apc.QparamNetwTimeout, strconv.FormatInt(int64(30*time.Second), 36))
+	return query
+}
+
+// body of a 2PC post to a target
+func txnBody(action, uuid string, value any) []byte {
+	return cos.MustMarshal(struct {
+		apc.ActMsg
+		UUID string `json:"uuid"`
+	}{ActMsg: apc.ActMsg{Action: action, Value: value}, UUID: uuid})
+}
+
+func (a *archDoneCtx) cleanup(t *testing.T, kind string) {
+	if a.xid != "" {
+		tassert.CheckError(t, api.AbortXaction(tools.BaseAPIParams(), &xact.ArgsMsg{ID: a.xid, Kind: kind}))
+	}
+	a.abort(t)
+}
+
+// abort the txn on all active targets
+func (a *archDoneCtx) abort(t *testing.T) {
+	for _, tsi := range a.smap.Tmap.ActiveNodes() {
+		_, err := a.post(t, tsi, apc.Abort2PC)
+		tassert.CheckError(t, err)
+	}
+}
+
+func (a *archDoneCtx) post(t *testing.T, tsi *meta.Snode, phase string) (http.Header, error) {
+	return archDonePost(t, tsi, a.smap.Primary, apc.URLPathTxn.Join(a.bck.Name, phase)+"?"+a.query.Encode(), a.body)
+}
+
 func (a *archDoneCtx) phase(t *testing.T, tsi *meta.Snode, phase string) {
-	hdr, err := archDonePost(t, tsi, a.smap.Primary, apc.URLPathTxn.Join(a.bck.Name, phase)+"?"+a.query.Encode(), a.body)
+	hdr, err := a.post(t, tsi, phase)
 	tassert.CheckFatal(t, err)
 	xid := hdr.Get(apc.HdrXactionID)
 	if a.xid == "" {
@@ -1720,4 +1734,158 @@ func archDonePost(t *testing.T, tsi, sender *meta.Snode, path string, body []byt
 	}
 	defer resp.Body.Close()
 	return resp.Header, cmn.CheckResp(resp, req.Method, req.URL.Path)
+}
+
+// abort of one txn must not stop the job that another txn uses
+func TestSharedJobTxnAbort(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
+	if tools.GetClusterConfig(t).Auth.IntraRequestAuthConfigured() {
+		t.Skip("cannot sign intra-cluster requests")
+	}
+	for _, test := range []struct{ name, action, mode string }{
+		{apc.ActArchive, apc.ActArchive, ""},
+		{apc.ActArchive + "-" + txnAfterCommit, apc.ActArchive, txnAfterCommit},
+		{apc.ActArchive + "-" + txnBadTar, apc.ActArchive, txnBadTar},
+		{apc.ActCopyObjects, apc.ActCopyObjects, ""},
+		{apc.ActCopyObjects + "-" + txnAfterCommit, apc.ActCopyObjects, txnAfterCommit},
+	} {
+		t.Run(test.name, func(t *testing.T) { testSharedJobTxnAbort(t, test.action, test.mode) })
+	}
+}
+
+const (
+	txnAfterCommit = "after-commit"
+	txnBadTar      = "bad-tar"
+)
+
+func testSharedJobTxnAbort(t *testing.T, action, mode string) {
+	var (
+		bp         = tools.BaseAPIParams()
+		proxyURL   = tools.RandomProxyURL(t)
+		smap       = tools.GetClusterMap(t, proxyURL)
+		bck        = cmn.Bck{Name: "txn-abort-" + trand.String(8), Provider: apc.AIS}
+		bckTo      = bck
+		dstA, dstB = "a.tar", "b.tar"
+		names      []string
+		tarB       []byte
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	if action == apc.ActCopyObjects {
+		bckTo.Name += "-to"
+		dstA, dstB = "a/", "b/"
+		tools.CreateBucket(t, proxyURL, bckTo, nil, true /*cleanup*/)
+	}
+	for _, tsi := range smap.Tmap.ActiveNodes() {
+		name := tools.GenerateObjectNameOnTarget("obj-", bck, smap, tsi)
+		tassert.CheckFatal(t, tools.PutObjRR(bp, bck, name, cos.KiB, cos.ChecksumNone))
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	switch {
+	case mode == txnBadTar:
+		tassert.CheckFatal(t, tools.PutObjRR(bp, bckTo, dstB, cos.KiB, cos.ChecksumNone))
+	case mode == "" && action == apc.ActArchive:
+		tarB = putSmallTar(t, bckTo, dstB)
+	}
+
+	query := txnQuery(bck, bckTo)
+	a := &archDoneCtx{smap: smap, bck: bck, query: query, body: txnBody(action, cos.GenUUID(), sharedTxnValue(action, bckTo, names, dstA))}
+	b := &archDoneCtx{smap: smap, bck: bck, query: query, body: txnBody(action, cos.GenUUID(), sharedTxnValue(action, bckTo, names, dstB))}
+	t.Cleanup(func() { a.cleanup(t, action); b.abort(t) })
+
+	for _, tsi := range smap.Tmap.ActiveNodes() {
+		a.phase(t, tsi, apc.Begin2PC)
+	}
+	flt := xact.ArgsMsg{ID: a.xid, Kind: action, Timeout: 30 * time.Second}
+	if mode == txnAfterCommit {
+		for _, tsi := range smap.Tmap.ActiveNodes() {
+			a.phase(t, tsi, apc.Commit2PC)
+		}
+		_, err := api.WaitForSnaps(bp, &flt, flt.Idle())
+		tassert.CheckFatal(t, err)
+	}
+	var nerr int
+	for _, tsi := range smap.Tmap.ActiveNodes() {
+		if mode != txnBadTar {
+			b.phase(t, tsi, apc.Begin2PC)
+			continue
+		}
+		hdr, err := b.post(t, tsi, apc.Begin2PC)
+		if err != nil {
+			nerr++
+			tassert.Fatalf(t, strings.Contains(err.Error(), tar.ErrHeader.Error()), "%s: %v", tsi.StringEx(), err)
+			continue
+		}
+		xid := hdr.Get(apc.HdrXactionID)
+		tassert.Fatalf(t, xid == a.xid, "%s: expected job %s, got %q", tsi.StringEx(), a.xid, xid)
+	}
+	if mode == txnBadTar {
+		tassert.Fatalf(t, nerr == 1, "expected the owner of %s to fail the begin, got %d errors", dstB, nerr)
+	} else {
+		tassert.Fatalf(t, a.xid == b.xid, "expected one job: %s vs %s", a.xid, b.xid)
+	}
+	if tarB != nil {
+		_, err := api.GetObject(bp, bckTo, dstB, nil)
+		tassert.Fatalf(t, err != nil, "%s: expected the in-place append to hold it", dstB)
+	}
+	b.abort(t)
+	if tarB != nil {
+		var buf bytes.Buffer
+		_, err := api.GetObject(bp, bckTo, dstB, &api.GetArgs{Writer: &buf})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, bytes.Equal(buf.Bytes(), tarB), "%s: expected the original after the abort", dstB)
+	}
+	if mode == txnAfterCommit {
+		flt.OnlyRunning = true
+		snaps, err := api.QueryXactionSnaps(bp, &flt)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(snaps) == smap.CountActiveTs(), "expected %s[%s] running on all targets: %s", action, a.xid, cos.MustMarshal(snaps))
+	} else {
+		for _, tsi := range smap.Tmap.ActiveNodes() {
+			a.phase(t, tsi, apc.Commit2PC)
+		}
+	}
+
+	_, err := api.WaitForSnaps(bp, &flt, flt.Idle())
+	tassert.CheckFatal(t, err)
+	flt.OnlyRunning = false
+	snaps, err := api.QueryXactionSnaps(bp, &flt)
+	tassert.CheckFatal(t, err)
+	for tid, tsnaps := range snaps {
+		for _, snap := range tsnaps {
+			tassert.Errorf(t, !snap.IsAborted() && snap.Err == "", "%s[%s] on %s: aborted %v, err %q", action, a.xid, tid, snap.AbortErr, snap.Err)
+		}
+	}
+
+	want := make([]string, len(names))
+	for i, name := range names {
+		want[i] = path.Join(dstA, name)
+	}
+	lsmsg := &apc.LsoMsg{Prefix: dstA}
+	if action == apc.ActArchive {
+		lsmsg.SetFlag(apc.LsInArchOnly)
+	}
+	lst, err := api.ListObjects(bp, bckTo, lsmsg, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	checkLsoNames(t, lst.Entries, want, action == apc.ActArchive)
+}
+
+func sharedTxnValue(action string, bckTo cmn.Bck, names []string, dst string) any {
+	lr := apc.ListRange{ObjNames: names}
+	if action == apc.ActArchive {
+		return &cmn.ArchiveBckMsg{ToBck: bckTo, ArchiveMsg: apc.ArchiveMsg{ArchName: dst, ListRange: lr, AppendIfExists: true}}
+	}
+	return &cmn.TCOMsg{ToBck: bckTo, TCOMsg: apc.TCOMsg{ListRange: lr, TCBMsg: apc.TCBMsg{Prepend: dst}}}
+}
+
+func putSmallTar(t *testing.T, bck cmn.Bck, name string) []byte {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	tassert.CheckFatal(t, tw.WriteHeader(&tar.Header{Name: "file", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1}))
+	_, err := tw.Write([]byte{'x'})
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, tw.Close())
+	_, err = api.PutObject(&api.PutArgs{BaseParams: tools.BaseAPIParams(), Bck: bck, ObjName: name, Reader: readers.NewBytes(buf.Bytes())})
+	tassert.CheckFatal(t, err)
+	return buf.Bytes()
 }

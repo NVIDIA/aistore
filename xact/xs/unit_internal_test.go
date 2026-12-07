@@ -544,7 +544,7 @@ func TestTCOPeerControl(t *testing.T) {
 		r.pend.m = make(map[string]*tcowi, 1)
 		page := func() *cmn.TCOMsg { return &cmn.TCOMsg{TxnUUID: txn} }
 
-		r.BeginMsg(page())
+		tassert.CheckFatal(t, r.BeginMsg(page()))
 		r.ContMsg(page()) // page 1
 		r.ContMsg(page()) // page 2, queued while page 1 runs
 		r.wiDone(txn)

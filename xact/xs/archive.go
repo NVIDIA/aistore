@@ -109,8 +109,9 @@ type (
 			mtx sync.RWMutex
 		}
 		pending struct {
-			m   map[string]*archwi
-			mtx sync.Mutex
+			m         map[string]*archwi
+			mtx       sync.Mutex
+			committed bool
 		}
 		// coordinate finish, abort, progress (compare w/ tcb.go, tcobjs.go)
 		sntl sentinel
@@ -251,6 +252,26 @@ func (r *XactArch) BeginMsg(msg *cmn.ArchiveBckMsg, archlom *core.LOM) (err erro
 	return nil
 }
 
+// abort one txn (finish the x-arch only when no other txn has begun or committed)
+func (r *XactArch) TxnAbort(txnUUID string, err error) {
+	var owned *archwi
+	r.pending.mtx.Lock()
+	if wi := r.pending.m[txnUUID]; wi != nil && wi.state == archBegun {
+		delete(r.pending.m, txnUUID)
+		r.wiCnt.Dec()
+		owned = wi
+	}
+	fin := len(r.pending.m) == 0 && !r.pending.committed && r.SetStopping()
+	r.pending.mtx.Unlock()
+
+	if owned != nil {
+		owned.free()
+	}
+	if fin {
+		r.streamingX.TxnAbort(err)
+	}
+}
+
 func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
 	r.pending.mtx.Lock()
 	if !r.IsRunning() {
@@ -268,6 +289,7 @@ func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
 		return
 	}
 	wi.state = archCommitted
+	r.pending.committed = true
 	r.IncPending()
 	r.pending.mtx.Unlock()
 
@@ -389,12 +411,7 @@ func (r *XactArch) cleanup() {
 	r.pending.mtx.Unlock()
 
 	for _, wi := range parked {
-		if wi.writer == nil {
-			core.FreeLOM(wi.archlom)
-		} else if wi.rxRefs.Dec() == 0 {
-			wi.cleanup()
-			core.FreeLOM(wi.archlom)
-		} // otherwise the last receive rolls back
+		wi.free()
 		if wi.state == archCommitted {
 			r.DecPending()
 		}
@@ -946,6 +963,15 @@ func (wi *archwi) nameInArch(objName string) string {
 	buf = append(buf, filepath.Separator)
 	buf = append(buf, objName...)
 	return cos.UnsafeS(buf)
+}
+
+func (wi *archwi) free() {
+	if wi.writer == nil {
+		core.FreeLOM(wi.archlom)
+	} else if wi.rxRefs.Dec() == 0 {
+		wi.cleanup()
+		core.FreeLOM(wi.archlom)
+	}
 }
 
 // close the writer; remove or roll back the work file

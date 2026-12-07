@@ -619,7 +619,7 @@ func newTxnTCObjs(c *txnSrv, bckFrom *meta.Bck, xtco *xs.XactTCO, msg *cmn.TCOMs
 
 func (txn *txnTCObjs) abort(err error) {
 	txn.unlock()
-	txn.xtco.TxnAbort(err)
+	txn.xtco.TxnAbort(txn.msg.TxnUUID, err)
 }
 
 func (txn *txnTCObjs) String() string {
@@ -651,7 +651,7 @@ func newTxnArchMultiObj(c *txnSrv, bckFrom *meta.Bck, xarch *xs.XactArch, msg *c
 
 func (txn *txnArchMultiObj) abort(err error) {
 	txn.unlock()
-	txn.xarch.TxnAbort(err)
+	txn.xarch.TxnAbort(txn.msg.TxnUUID, err)
 }
 
 func (txn *txnArchMultiObj) String() string {

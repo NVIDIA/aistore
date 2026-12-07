@@ -782,18 +782,12 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		if err := t.txns.begin(txn); err != nil {
 			return xid, err
 		}
-		xtco.BeginMsg(msg)
-	case apc.Abort2PC:
-		txn, err := t.txns.find(c.uuid)
-		if err == nil {
-			txnTco := txn.(*txnTCObjs)
-			// if _this_ transaction initiated _that_ on-demand
-			if xtco := txnTco.xtco; xtco != nil && xtco.ID() == c.uuid {
-				xid = xtco.ID()
-				xtco.Abort(nil)
-			}
+		if err := xtco.BeginMsg(msg); err != nil {
 			t.txns.term(c.uuid, apc.Abort2PC)
+			return xid, err
 		}
+	case apc.Abort2PC:
+		t.txns.term(c.uuid, apc.Abort2PC)
 	case apc.Commit2PC:
 		if err := c.bck.Init(t.owner.bmd); err != nil {
 			return xid, err
@@ -806,7 +800,6 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		var done bool
 		if c.query.Get(apc.QparamWaitMetasync) != "" {
 			if err = t.txns.wait(txn, c.timeout.netw, c.timeout.host); err != nil {
-				txnTco.xtco.TxnAbort(err)
 				return "", cmn.NewErrFailedTo(t, "commit", txn, err)
 			}
 			done = true
@@ -945,9 +938,8 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 		archMsg.FromBckName = bckFrom.Name
 		archlom := core.AllocLOM(archMsg.ArchName)
 		if err := xarch.BeginMsg(archMsg, archlom); err != nil {
-			// NOTE: unexpected and unlikely - aborting
 			core.FreeLOM(archlom)
-			xarch.Abort(err)
+			xarch.TxnAbort(c.uuid, err)
 			return "", err
 		}
 		txn := newTxnArchMultiObj(c, bckFrom, xarch, archMsg)
