@@ -538,6 +538,59 @@ func checkLsoPages(t *testing.T, bp api.BaseParams, bck cmn.Bck, expCnt int, fla
 	}
 }
 
+func TestLsoRecursiveResizedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint64
+	}{
+		{"local", 0},
+		{"remote-cached", apc.LsCached},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testLsoRecursiveResizedRetry(t, tc.flags)
+		})
+	}
+}
+
+func testLsoRecursiveResizedRetry(t *testing.T, flags uint64) {
+	bck := cmn.Bck{Name: trand.String(15), Provider: apc.AIS}
+	if flags == apc.LsCached {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true})
+		bck.Ns.UUID = tools.RemoteCluster.UUID
+	}
+	m := ioContext{t: t, bck: bck, num: 64, fileSize: 128, skipRemoteEvict: true}
+	m.init(false)
+	tools.CreateBucket(t, m.proxyURL, bck, nil, true)
+	m.puts()
+	slices.Sort(m.objNames)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	msg := &apc.LsoMsg{Flags: flags, PageSize: 1}
+	first, err := api.ListObjectsPage(bp, bck, msg, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(first.Entries) == 1 && first.ContinuationToken == m.objNames[0], "unexpected first page")
+	retry := msg.Clone()
+	second, err := api.ListObjectsPage(bp, bck, msg, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(second.Entries) == 1 && second.Entries[0].Name == m.objNames[1], "unexpected second page")
+
+	// Restart page two at the same marker. The remaining 63 objects fill three pages exactly.
+	retry.PageSize = 21
+	for offset := 1; offset < m.num; offset += 21 {
+		page, err := api.ListObjectsPage(bp, bck, retry, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(page.Entries) == 21, "at offset %d: requested %d entries, got %d (next token %q)",
+			offset, retry.PageSize, len(page.Entries), page.ContinuationToken)
+		for i, en := range page.Entries {
+			tassert.Fatalf(t, en.Name == m.objNames[offset+i], "got %q, expected %q", en.Name, m.objNames[offset+i])
+		}
+		wantToken := ""
+		if offset+21 < m.num {
+			wantToken = m.objNames[offset+20]
+		}
+		tassert.Fatalf(t, page.ContinuationToken == wantToken, "got token %q, expected %q", page.ContinuationToken, wantToken)
+	}
+}
+
 func TestLsoExactPageBoundary(t *testing.T) {
 	var (
 		bp = tools.BaseAPIParams()

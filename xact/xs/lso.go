@@ -495,14 +495,6 @@ func (r *LsoXact) doPage() *LsoRsp {
 	// throttle
 	r.adv.Throttle(r.stats.nreq.Inc())
 
-	// repeated request for same page
-	if r.msg.ContinuationToken != "" && r.msg.ContinuationToken == r.token {
-		if !r.walk.done || r.walk.err == nil {
-			page := &cmn.LsoRes{UUID: r.msg.UUID, Entries: r.page, ContinuationToken: r.nextToken}
-			return &LsoRsp{Lst: page, Status: http.StatusOK}
-		}
-	}
-
 	debug.Assert(!r.walk.remote || r.nbi == nil)
 	switch {
 	case r.walk.remote:
