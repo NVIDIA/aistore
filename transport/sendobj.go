@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync"
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -29,6 +30,7 @@ type (
 		sendoff sendoff
 		base
 		chanFull cos.ChanFull
+		finMu    sync.RWMutex // FIN enqueue vs collector channel closure (no object-send locking)
 	}
 	lz4Stream struct {
 		s             *Stream
@@ -420,8 +422,10 @@ func (s *Stream) drain(err error) {
 
 // gc:
 func (s *Stream) closeAndFree() {
+	s.finMu.Lock()
 	close(s.workCh)
 	close(s.cmplCh)
+	s.finMu.Unlock()
 
 	g.mm.Free(s.maxhdr)
 	if s.pdu != nil {

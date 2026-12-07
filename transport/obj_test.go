@@ -14,6 +14,7 @@ package transport_test
 // go test -v -run=Multi -tags=debug
 
 import (
+	"bytes"
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"flag"
@@ -341,6 +342,49 @@ func TestSendCallback(t *testing.T) {
 	if recv := totalRecv.Load(); recv != totalSend {
 		t.Fatalf("total received bytes %d is different from expected: %d", recv, totalSend)
 	}
+}
+
+// a stream must not open an extra request after Fin (stray post upon the very first Send);
+// w/ compression, the extra request carries a bare lz4 frame header, and the receiver fails it
+func TestFinNoExtraRequest(t *testing.T) {
+	ts := httptest.NewServer(objmux)
+	defer ts.Close()
+
+	trname := "fin-extra"
+	err := transport.Handle(trname, func(_ *transport.ObjHdr, objReader io.Reader, err error) error {
+		if err == nil {
+			_, err = io.Copy(io.Discard, objReader)
+		}
+		return err
+	})
+	tassert.CheckFatal(t, err)
+	defer transport.Unhandle(trname)
+
+	const numStreams = 32
+	var (
+		wg     sync.WaitGroup
+		failed atomic.Int32
+	)
+	for range numStreams {
+		wg.Go(func() {
+			var (
+				url    = ts.URL + transport.ObjURLPath(trname)
+				extra  = &transport.Extra{Config: cmn.GCO.Get(), Compression: apc.CompressAlways}
+				stream = transport.NewObjStream(transport.NewIntraDataClient(), url, cos.GenTie(), extra)
+				hdr    = transport.ObjHdr{Bck: cmn.Bck{Name: trname, Provider: apc.AIS}, ObjName: cos.GenTie()}
+			)
+			hdr.ObjAttrs.Size = cos.KiB
+			if err := stream.Send(&transport.Obj{Hdr: hdr, Reader: io.NopCloser(bytes.NewReader(make([]byte, cos.KiB)))}); err != nil {
+				t.Error(err)
+			}
+			if err := stream.Fin(); err != nil {
+				failed.Inc()
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	tassert.Fatalf(t, failed.Load() == 0, "%d/%d streams failed to finish", failed.Load(), numStreams)
 }
 
 func TestObjAttrs(t *testing.T) {

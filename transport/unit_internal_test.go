@@ -446,6 +446,54 @@ func TestFinCanceledDuringCleanup(t *testing.T) {
 	}
 }
 
+// collector cleanup must wait until FIN stops trying to enqueue
+func TestFinDuringCollectorCleanup(t *testing.T) {
+	for range 64 {
+		s := &Stream{workCh: make(chan *Obj), cmplCh: make(chan cmpl)}
+		s.stopCh.Init()
+		s.finCh = make(chan struct{})
+		s.maxhdr, _ = g.mm.Alloc()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		done := make(chan error, 1)
+		go func() { done <- s.FinContext(ctx) }()
+		// FIN is trying to enqueue into the unbuffered work queue
+		for s.sessST.Load() != active && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		want := errors.New("request failed")
+		s.term.err.Store(&want)
+		s.Stop()
+		s.closeAndFree()
+		close(s.finCh)
+		if err := <-done; err != want {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+		cancel()
+	}
+}
+
+// a post may arrive after sendLoop has already started its first request
+func TestNextRequestAfterTermination(t *testing.T) {
+	for _, finished := range []bool{false, true} {
+		for range 64 {
+			s := &base{postCh: make(chan struct{}, 1)}
+			s.lastCh.Init()
+			s.stopCh.Init()
+			want := errStopped
+			if finished {
+				s.lastCh.Close()
+				want = errEndOfStream
+			} else {
+				s.stopCh.Close()
+			}
+			s.postCh <- struct{}{}
+			if err := s.isNextReq(); err != want {
+				t.Fatalf("finished=%t: got %v, want %v", finished, err, want)
+			}
+		}
+	}
+}
+
 func TestSendPDUObjectEOF(t *testing.T) {
 	sourceErr := errors.New("source failed")
 	tests := []struct {

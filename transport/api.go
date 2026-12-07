@@ -201,6 +201,7 @@ func (s *Stream) Fin() error {
 
 // ctx bounds both enqueueing FIN and draining the stream
 func (s *Stream) FinContext(ctx context.Context) error {
+	s.finMu.RLock()
 	if !s.IsTerminated() {
 		fin := &Obj{Hdr: ObjHdr{Opcode: opcFin}}
 		if err := s.startSend(fin); err == nil {
@@ -208,10 +209,12 @@ func (s *Stream) FinContext(ctx context.Context) error {
 			case s.workCh <- fin:
 			case <-s.stopCh.Listen():
 			case <-ctx.Done():
+				s.finMu.RUnlock()
 				return s.finCanceled(ctx.Err())
 			}
 		}
 	}
+	s.finMu.RUnlock()
 	select {
 	case <-s.finCh:
 	case <-ctx.Done():

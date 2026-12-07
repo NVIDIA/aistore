@@ -239,6 +239,14 @@ func (s *base) isNextReq() error {
 			}
 			return errStopped // Explicit stop
 		case <-s.postCh:
+			// a delayed post must not reopen a finished or stopped stream
+			select {
+			case <-s.lastCh.Listen():
+				return errEndOfStream
+			case <-s.stopCh.Listen():
+				return errStopped
+			default:
+			}
 			s.sessST.Store(active)
 			if cmn.Rom.V(5, cos.ModTransport) {
 				nlog.Infoln(s.String(), "active <- posted")
@@ -265,6 +273,11 @@ func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 	// main loop
 	for {
 		if s.sessST.Load() == active {
+			// consume an early post; isNextReq also handles a delayed one
+			select {
+			case <-s.postCh:
+			default:
+			}
 			if dryrun {
 				s.streamer.dryrun()
 			} else {
