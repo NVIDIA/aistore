@@ -103,6 +103,13 @@ On expiry, the receiver passes the error to the receive callback, counts it once
 
 ## Closing and completions
 
+Sized payloads stop at the header-declared byte count. Transport detects short reads
+and excess bytes returned by an existing read, without probing EOF with another read.
+Extra source bytes that were never read cannot be detected. A detected mismatch fails
+the request and terminates the stream: the HTTP client (fasthttp or net/http) closes the
+connection without the terminating chunk, and the receiver fails the object in progress.
+Receive callbacks must consume the object reader and propagate its errors before finalizing the object.
+
 In streams, the sending pipeline is implemented as a pair (SQ, SCQ) where the former is a send queue
 realized as a channel, and the latter is a send completion queue (and a different Go channel).
 Together, SQ and SCQ form a FIFO as far as ordering of transmitted objects.

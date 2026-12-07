@@ -221,17 +221,18 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 		for !s.pdu.done {
 			err = s.pdu.readFrom(&s.sendoff)
 			switch err {
-			case nil:
-			case io.EOF:
-				// validate EOF vs sent size
-				size := s.sendoff.obj.Size()
-				if off := s.sendoff.off + int64(s.pdu.plength()); off < size {
-					return 0, fmt.Errorf("%s: read (%d) shorter than size (%d): %w", s, off, size, io.ErrUnexpectedEOF)
-				}
+			case nil, io.EOF:
 			default:
 				return 0, err
 			}
 			if s.pdu.done {
+				// validate the final sized frame before sending any of it
+				obj := &s.sendoff.obj
+				if s.pdu.last && !obj.IsUnsized() {
+					if off := s.sendoff.off + int64(s.pdu.plength()); off != obj.Size() {
+						return 0, s.errSize(obj, off)
+					}
+				}
 				s.pdu.insHeader()
 				break
 			}
@@ -303,25 +304,44 @@ func (s *Stream) sendHdr(b []byte) (n int, err error) {
 	return
 }
 
-func (s *Stream) sendData(b []byte) (n int, err error) {
+// send exactly the header-declared size, or fail the request
+// - excess bytes would break the framing (receiver parses them as the next header)
+// - detect excess bytes returned by this read; never probe EOF with another read
+// - no debug.Assert: TestSendSizeMismatch exercises this path in debug builds
+func (s *Stream) sendData(b []byte) (int, error) {
 	var (
 		obj     = &s.sendoff.obj
 		objSize = obj.Size()
+		rem     = objSize - s.sendoff.off
 	)
-	n, err = obj.Reader.Read(b)
-	s.sendoff.off += int64(n)
-	if err != nil {
-		if err == io.EOF {
-			if s.sendoff.off < objSize {
-				return n, fmt.Errorf("%s: read (%d) shorter than size (%d)", s, s.sendoff.off, objSize)
-			}
-			err = nil
-		}
-		s.eoObj(err)
-	} else if s.sendoff.off >= objSize {
-		s.eoObj(err)
+	if int64(len(b)) > rem {
+		b = b[:rem+1]
 	}
-	return
+	n, err := obj.Reader.Read(b)
+	switch {
+	case int64(n) > rem:
+		return 0, s.errSize(obj, s.sendoff.off+int64(n))
+	case err != nil && err != io.EOF:
+		return 0, err
+	}
+	s.sendoff.off += int64(n)
+	if s.sendoff.off == objSize {
+		s.eoObj(nil)
+		return n, nil
+	}
+	if err == io.EOF {
+		return 0, s.errSize(obj, s.sendoff.off)
+	}
+	return n, nil
+}
+
+// sized object: payload does not match the header-declared size
+// (return any error but io.EOF, to have the HTTP client abort the request)
+func (s *Stream) errSize(obj *Obj, read int64) error {
+	if read < obj.Size() {
+		return fmt.Errorf("%s: %s size mismatch: read %d, size %d: %w", s, obj, read, obj.Size(), io.ErrUnexpectedEOF)
+	}
+	return fmt.Errorf("%s: %s size mismatch: read %d, size %d", s, obj, read, obj.Size())
 }
 
 func (s *Stream) sendPDU(b []byte) (n int) {
@@ -463,6 +483,9 @@ func (lz4s *lz4Stream) Read(b []byte) (n int, err error) {
 	}
 re:
 	n, err = lz4s.s.Read(b)
+	if err != nil && err != io.EOF {
+		return 0, err // fail the request without flushing partial compressed data
+	}
 	_, _ = lz4s.zw.Write(b[:n])
 	if last {
 		lz4s.zw.Flush()

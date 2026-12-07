@@ -181,6 +181,8 @@ func NewObjStream(client Client, dstURL, dstID string, extra *Extra) (s *Stream)
 // Callers must not access `obj` after calling Send, including when Send returns an error.
 func (s *Stream) Send(obj *Obj) (err error) {
 	debug.Assertf(len(obj.Hdr.Opaque) < len(s.maxhdr)-sizeofh, "(%d, %d)", len(obj.Hdr.Opaque), len(s.maxhdr))
+	debug.Assert(!obj.IsUnsized() || s.usePDU(), "expecting PDUs for unsized")
+
 	if err = s.startSend(obj); err != nil {
 		s.doCmpl(obj, err) // take a shortcut
 		return

@@ -442,6 +442,14 @@ func (obj *objReader) readPDU(b []byte) (n int, err error) {
 		if pdu.err = pdu.readHdr(); pdu.err != nil {
 			return 0, pdu.err
 		}
+		// reject invalid sized frames before exposing their payload
+		if !obj.IsUnsized() {
+			off := it.off + int64(pdu.plen)
+			if off > obj.Size() || (pdu.last && off != obj.Size()) {
+				pdu.err = it.newErr(io.ErrUnexpectedEOF, sbrPDUDataSize, obj.String())
+				return 0, pdu.err
+			}
+		}
 	}
 	for !pdu.done {
 		if _, err = pdu.readFrom(); err != nil {
@@ -463,9 +471,6 @@ func (obj *objReader) readPDU(b []byte) (n int, err error) {
 			err = io.EOF
 			if obj.IsUnsized() {
 				obj.hdr.ObjAttrs.Size = it.off
-			} else if obj.Size() != it.off {
-				pdu.err = it.newErr(io.ErrUnexpectedEOF, sbrPDUDataSize, obj.String())
-				return n, pdu.err
 			}
 		} else {
 			pdu.reset()

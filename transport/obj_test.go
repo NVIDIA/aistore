@@ -387,6 +387,114 @@ func TestFinNoExtraRequest(t *testing.T) {
 	tassert.Fatalf(t, failed.Load() == 0, "%d/%d streams failed to finish", failed.Load(), numStreams)
 }
 
+// reader has more (overrun) or fewer (short) bytes than the header-declared size:
+// - fail the object on both sides: send completion and receive error, nothing received
+// - terminate the stream and fail queued objects
+func TestSendSizeMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		delta   int
+		cmpr    string
+		sizePDU int32
+	}{
+		{"overrun", 3302, "", 0},
+		{"short", -3302, "", 0},
+		{"overrun-lz4", 3302, apc.CompressAlways, 0},
+		{"short-lz4", -3302, apc.CompressAlways, 0},
+		{"overrun-pdu", 3302, "", 16 * cos.KiB},
+		{"short-pdu", -3302, "", 16 * cos.KiB},
+		{"overrun-pdu-lz4", 3302, apc.CompressAlways, 16 * cos.KiB},
+		{"short-pdu-lz4", -3302, apc.CompressAlways, 16 * cos.KiB},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testSendSizeMismatch(t, tc.name, tc.delta, tc.cmpr, tc.sizePDU) })
+	}
+}
+
+func testSendSizeMismatch(t *testing.T, trname string, delta int, cmpr string, sizePDU int32) {
+	ts := httptest.NewServer(objmux)
+	defer ts.Close()
+
+	const size = 64*cos.KiB + 123
+	var (
+		mu     sync.Mutex
+		recv   = make(map[string][]byte, 3)
+		rxErrs = make(map[string]error, 1)
+		rxErr  = make(chan struct{}, 4)
+	)
+	recvFunc := func(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
+		if err == nil {
+			var b []byte
+			if b, err = io.ReadAll(objReader); err == nil {
+				mu.Lock()
+				recv[hdr.ObjName] = b
+				mu.Unlock()
+				return nil
+			}
+		}
+		mu.Lock()
+		rxErrs[hdr.ObjName] = err // (empty name: request-level error)
+		mu.Unlock()
+		rxErr <- struct{}{}
+		return err
+	}
+	err := transport.Handle(trname, recvFunc)
+	tassert.CheckFatal(t, err)
+	defer transport.Unhandle(trname)
+
+	var (
+		httpclient = transport.NewIntraDataClient()
+		url        = ts.URL + transport.ObjURLPath(trname)
+		extra      = &transport.Extra{Config: cmn.GCO.Get(), Compression: cmpr, SizePDU: sizePDU}
+		stream     = transport.NewObjStream(httpclient, url, cos.GenTie(), extra)
+		names      = []string{"mismatch", "after"}
+		sentErrs   = make(map[string]error, len(names))
+		wg         sync.WaitGroup
+	)
+	for _, name := range names {
+		b := make([]byte, size+max(delta, 0))
+		_, err := cryptorand.Read(b)
+		tassert.CheckFatal(t, err)
+
+		hdr := transport.ObjHdr{Bck: cmn.Bck{Name: trname, Provider: apc.AIS}, ObjName: name}
+		hdr.ObjAttrs.Size = size
+		reader := bytes.NewReader(b[:size])
+		if name == "mismatch" {
+			reader = bytes.NewReader(b[:size+delta])
+		}
+		wg.Add(1)
+		cb := func(hdr *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
+			mu.Lock()
+			sentErrs[hdr.ObjName] = err
+			mu.Unlock()
+			wg.Done()
+		}
+		err = stream.Send(&transport.Obj{Hdr: hdr, Reader: io.NopCloser(reader), SentCB: cb})
+		if name == "mismatch" {
+			tassert.CheckFatal(t, err)
+		}
+	}
+	tassert.Errorf(t, stream.Fin() != nil, "expected stream failure")
+	wg.Wait()
+
+	// receiver fails the aborted request asynchronously (e.g., net/http client returns right away)
+	select {
+	case <-rxErr:
+	case <-time.After(10 * time.Second):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, name := range names {
+		got, ok := recv[name]
+		tassert.Errorf(t, !ok, "%q: must not be received (%d bytes)", name, len(got))
+		tassert.Errorf(t, sentErrs[name] != nil, "%q: expected send error", name)
+		if name == "mismatch" {
+			// (w/ compression, the object header may not reach the receiver - request-level error)
+			tassert.Errorf(t, rxErrs[name] != nil || rxErrs[""] != nil, "%q: expected receive error", name)
+		}
+	}
+}
+
 func TestObjAttrs(t *testing.T) {
 	testAttrs := []cmn.ObjAttrs{
 		{
