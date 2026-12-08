@@ -913,6 +913,76 @@ func TestSmapVoteSecret(t *testing.T) {
 	}
 }
 
+// what=bmd&renamedlb=<bucket>: intra-control only, from a target, to the primary
+func TestRenamedLBIntraTarget(t *testing.T) {
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	tsi := newTestSnode(t)
+	psi := newSnode("p2", apc.Proxy)
+
+	smap := p.owner.smap.get().clone()
+	smap.Tmap = meta.NodeMap{tsi.ID(): tsi}
+	smap.Pmap[psi.ID()] = psi
+	p.owner.smap.put(smap)
+
+	get := func(net reqNet, sender *meta.Snode) int {
+		q := url.Values{apc.QparamWhat: []string{apc.WhatBMD}, whatRenamedLB: []string{"renamed"}}
+		req := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
+		if sender != nil {
+			req.Header.Set(apc.HdrSenderID, sender.ID())
+			req.Header.Set(apc.HdrSenderName, sender.Name())
+		}
+		req = req.WithContext(context.WithValue(req.Context(), keyReqNet, net))
+		w := httptest.NewRecorder()
+		p.httpdaeget(w, req)
+		return w.Code
+	}
+
+	for _, test := range []struct {
+		name   string
+		net    reqNet
+		sender *meta.Snode
+		status int
+	}{
+		{"public", reqNetPub, tsi, http.StatusForbidden},
+		{"intra-data", reqNetData, tsi, http.StatusForbidden},
+		{"proxy-sender", reqNetCtrl, psi, http.StatusForbidden}, // incl. public request via /v1/reverse
+		{"no-sender", reqNetCtrl, nil, http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			code := get(test.net, test.sender)
+			tassert.Fatalf(t, code == test.status, "expected status %d, got %d", test.status, code)
+		})
+	}
+
+	// renamed bucket: uname (see cmn.Bck.MakeUname) or name only (older targets)
+	t.Run("uname", func(t *testing.T) {
+		for _, b := range []cmn.Bck{
+			{Name: "renamed", Provider: apc.AIS},
+			{Name: "renamed", Provider: apc.AIS, Ns: cmn.Ns{Name: "ns"}},
+		} {
+			bck, err := renamedLB(string(b.MakeUname("")))
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, bck.Bucket().Equal(&b), "expected %s, got %s", b.Cname(""), bck.Cname(""))
+		}
+		bck, err := renamedLB("renamed")
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, bck.Bucket().Equal(&cmn.Bck{Name: "renamed", Provider: apc.AIS}), "legacy name-only: got %s", bck.Cname(""))
+
+		remais := cmn.Bck{Name: "renamed", Provider: apc.AIS, Ns: cmn.Ns{UUID: "uuid", Name: "ns"}}
+		_, err = renamedLB(string(remais.MakeUname("")))
+		tassert.Fatalf(t, err != nil, "expected error for %s", remais.Cname(""))
+	})
+
+	// target sender, non-primary: target retries (with updated Smap)
+	t.Run("non-primary", func(t *testing.T) {
+		smap := p.owner.smap.get().clone()
+		smap.Primary = psi
+		p.owner.smap.put(smap)
+		code := get(reqNetCtrl, tsi)
+		tassert.Fatalf(t, code == http.StatusServiceUnavailable, "expected status %d, got %d", http.StatusServiceUnavailable, code)
+	})
+}
+
 // public /v1/reverse/daemon: relay supported node-level requests and nothing else
 func TestReversePubAllowed(t *testing.T) {
 	p := newTestProxy(t, false /*requestAuthConfigured*/)

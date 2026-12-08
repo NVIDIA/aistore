@@ -1182,7 +1182,15 @@ func (t *target) getPrimaryBMD(renamed string) (*bucketMD, error) {
 	if res.err != nil {
 		freeCR(res)
 		time.Sleep(timeout / 2)
+		// retry with (possibly) updated Smap and primary - same query
 		smap = t.owner.smap.get()
+		if err := smap.validate(); err != nil {
+			freeCargs(cargs)
+			return nil, cmn.NewErrFailedTo(t, "get-primary-bmd", smap, err)
+		}
+		psi = smap.Primary
+		cargs.si = psi
+		cargs.req.Base = psi.URL(cmn.NetIntraControl)
 		res = t.call(cargs, smap)
 	}
 
@@ -1203,14 +1211,14 @@ func _getbmd(res *callResult, tname, what string) (bmd *bucketMD, err error) {
 
 func (t *target) BMDVersionFixup(r *http.Request, bcks ...cmn.Bck) {
 	var (
-		sender string
-		bck    cmn.Bck
+		sender  string
+		renamed string
 	)
 	if len(bcks) > 0 {
-		bck = bcks[0]
+		renamed = string(bcks[0].MakeUname("")) // (renamed bucket; see whatRenamedLB)
 	}
 	time.Sleep(cos.PollSleepMedium)
-	newBucketMD, err := t.getPrimaryBMD(bck.Name)
+	newBucketMD, err := t.getPrimaryBMD(renamed)
 	if err != nil {
 		nlog.Errorln(err)
 		return

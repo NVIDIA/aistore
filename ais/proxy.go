@@ -2955,16 +2955,54 @@ func (p *proxy) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
 	}
 }
 
-func (p *proxy) handlePendingRenamedLB(renamedBucket string) {
+// remove renamed bucket from BMD (the last step of bucket rename)
+// - requested by target upon finishing x-move-bck (see xs.BckRename and t.BMDVersionFixup)
+// - intra-control only, primary only, target senders only
+func (p *proxy) handlePendingRenamedLB(r *http.Request, renamedBucket string) (int, error) {
+	if net := _reqNet(r); net != reqNetCtrl {
+		return http.StatusForbidden, errReqNet(p, reqNetCtrl, net)
+	}
+	smap := p.owner.smap.get()
+	if ecode, err := p.checkIntra(r, smap, false /*only primary*/); err != nil {
+		return ecode, err
+	}
+	// (not trusting unknown senders; proxies relay, including /v1/reverse)
+	if tsi := smap.GetNode(r.Header.Get(apc.HdrSenderID)); tsi == nil || !tsi.IsTarget() {
+		return http.StatusForbidden, fmt.Errorf("%s: %q requires target sender (have %q)",
+			p, whatRenamedLB, r.Header.Get(apc.HdrSenderName))
+	}
+	// target retries, possibly with updated Smap
+	if !smap.IsPrimary(p.si) {
+		return http.StatusServiceUnavailable, newErrNotPrimary(p.si, smap)
+	}
+	bck, err := renamedLB(renamedBucket)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
 	ctx := &bmdModifier{
 		pre:   p.bmodPostMv,
 		final: p.bmodSync,
-		msg:   &apc.ActMsg{Value: apc.ActMoveBck},
-		bcks:  []*meta.Bck{meta.NewBck(renamedBucket, apc.AIS, cmn.NsGlobal)},
+		msg:   &apc.ActMsg{Action: apc.ActMoveBck},
+		bcks:  []*meta.Bck{bck},
 		wait:  true,
 	}
-	_, err := p.owner.bmd.modify(ctx)
-	debug.AssertNoErr(err)
+	_, err = p.owner.bmd.modify(ctx)
+	return 0, err
+}
+
+// bucket uname (see bck.MakeUname)
+func renamedLB(s string) (*meta.Bck, error) {
+	if !strings.Contains(s, "/") {
+		return meta.NewBck(s, apc.AIS, cmn.NsGlobal), nil
+	}
+	bck, _, err := meta.ParseUname(s, false /*with objname*/)
+	if err != nil {
+		return nil, err
+	}
+	if !bck.IsAIS() {
+		return nil, fmt.Errorf("%q: expecting ais:// bucket, got %s", whatRenamedLB, bck.Cname(""))
+	}
+	return bck, nil
 }
 
 func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
@@ -2978,7 +3016,7 @@ func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 		return nil
 	}
 	if props.Renamed == "" {
-		nlog.Errorf("%s: renamed bucket %s: unexpected props %+v", p, bck.Name, *bck.Props)
+		nlog.Errorf("%s: renamed bucket %s: unexpected props %+v", p, bck.Name, props)
 		ctx.terminate = true
 		return nil
 	}
@@ -2998,7 +3036,10 @@ func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
 	switch what {
 	case apc.WhatBMD:
 		if renamedBucket := query.Get(whatRenamedLB); renamedBucket != "" {
-			p.handlePendingRenamedLB(renamedBucket)
+			if ecode, err := p.handlePendingRenamedLB(r, renamedBucket); err != nil {
+				p.writeErr(w, r, err, ecode)
+				return
+			}
 		}
 		fallthrough // fallthrough
 	case apc.WhatNodeConfig, apc.WhatSmapVote, apc.WhatSnode, apc.WhatLog, apc.WhatNodeStats, apc.WhatMetricNames:

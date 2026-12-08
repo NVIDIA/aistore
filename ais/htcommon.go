@@ -41,6 +41,7 @@ import (
 
 const unknownDaemonID = "unknown"
 
+// GET(what=bmd) query param: target => primary, to remove renamed bucket (see handlePendingRenamedLB)
 const whatRenamedLB = "renamedlb"
 
 const dfltControlChanCap = 48 // Smap listeners and metasync

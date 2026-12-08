@@ -1582,6 +1582,287 @@ func TestRenameBucketNonExistentSrc(t *testing.T) {
 	}
 }
 
+// rename bucket with misplaced objects:
+// - PUT 100 objects; start maintenance (no rebalance); PUT another 1000; stop maintenance (no rebalance)
+// - the target that was in maintenance has (relatively) few objects to rename and finishes first;
+// - the rest of the targets copy their own and misplaced objects
+// - all 1100 objects must be renamed; source bucket must be gone
+func TestRenameBucketMisplaced(t *testing.T) {
+	const (
+		num1 = 100
+		num2 = 1000
+	)
+	var (
+		m1 = ioContext{
+			t:      t,
+			num:    num1,
+			prefix: "first/",
+		}
+		bp     = tools.BaseAPIParams()
+		dstBck = cmn.Bck{
+			Name:     cos.GenTie() + "_renamed",
+			Provider: apc.AIS,
+		}
+	)
+
+	m1.initAndSaveState(false /*cleanup*/)
+	m1.expectTargets(2)
+
+	srcBck := m1.bck
+	tools.CreateBucket(t, m1.proxyURL, srcBck, nil, false /*cleanup*/)
+	t.Cleanup(func() {
+		destroyBuckets(t, bp, srcBck /*expected to be gone*/, dstBck)
+	})
+
+	m1.puts()
+
+	// 1. start maintenance (no rebalance)
+	tsi := m1.startMaintenanceNoRebalance()
+	inMaint := true
+	t.Cleanup(func() {
+		if !inMaint {
+			return
+		}
+		_, err := stopMaintenanceRetry(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true})
+		tassert.CheckError(t, err)
+		m1.waitAndCheckCluState()
+	})
+
+	// 2. PUT while in maintenance
+	m2 := ioContext{
+		t:      t,
+		num:    num2,
+		prefix: "second/",
+		bck:    srcBck,
+	}
+	m2.init(false /*cleanup*/)
+	m2.puts()
+
+	// 3. stop maintenance (no rebalance)
+	tlog.Logfln("Take %s out of maintenance mode (no rebalance)...", tsi.StringEx())
+	rebID, err := stopMaintenanceRetry(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, rebID == "", "expecting no rebalance, got %q", rebID)
+	inMaint = false
+	m1.waitAndCheckCluState()
+
+	// misplaced objects are listed only with apc.LsMissing
+	lst, err := api.ListObjects(bp, srcBck, &apc.LsoMsg{Flags: apc.LsMissing}, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	var misplaced int
+	for _, en := range lst.Entries {
+		if en.Status() == apc.LocMisplacedNode {
+			misplaced++
+		}
+	}
+	tlog.Logfln("%s: %d objects (%d misplaced)", srcBck.String(), len(lst.Entries), misplaced)
+	tassert.Fatalf(t, len(lst.Entries) == num1+num2, "expected %d objects, got %d", num1+num2, len(lst.Entries))
+	tassert.Fatalf(t, misplaced > 0, "expected misplaced objects in %s", srcBck.String())
+
+	// 4. rename
+	tlog.Logfln("rename %s => %s", srcBck.String(), dstBck.String())
+	xid, err := api.RenameBucket(bp, srcBck, dstBck)
+	if err != nil && ensurePrevRebalanceIsFinished(bp, err) {
+		// can retry
+		xid, err = api.RenameBucket(bp, srcBck, dstBck)
+	}
+	tassert.CheckFatal(t, err)
+
+	args := xact.ArgsMsg{ID: xid, Kind: apc.ActMoveBck, Timeout: tools.RebalanceTimeout}
+	err = api.WaitForXaction(bp, &args)
+	tassert.CheckFatal(t, err)
+
+	// 5. validate
+	exists, err := api.QueryBuckets(bp, cmn.QueryBcks(srcBck), apc.FltPresent)
+	tassert.CheckFatal(t, err)
+	tassert.Errorf(t, !exists, "source bucket %s shouldn't exist", srcBck.String())
+
+	lst, err = api.ListObjects(bp, dstBck, &apc.LsoMsg{Flags: apc.LsMissing}, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	for _, en := range lst.Entries {
+		tassert.Errorf(t, en.IsStatusOK(), "%s: unexpected status %d", dstBck.Cname(en.Name), en.Status())
+	}
+	tassert.Fatalf(t, len(lst.Entries) == num1+num2, "expected %d renamed objects, got %d", num1+num2, len(lst.Entries))
+
+	tlog.Logln("validating objects in renamed bucket...")
+	m1.bck = dstBck
+	m1.objNames = append(m1.objNames, m2.objNames...)
+	m1.num = len(m1.objNames)
+	m1.gets(nil, true /*validate*/)
+	m1.ensureNoGetErrors()
+}
+
+// change primary while renaming: the new primary must remove the source bucket
+// (requested by targets upon finishing - see `whatRenamedLB`)
+func TestRenameBucketPrimaryHandoff(t *testing.T) {
+	var (
+		m = ioContext{
+			t:        t,
+			num:      5000,
+			fileSize: 16 * cos.KiB,
+		}
+		dstBck = cmn.Bck{
+			Name:     cos.GenTie() + "_renamed",
+			Provider: apc.AIS,
+		}
+	)
+	m.initAndSaveState(false /*cleanup*/)
+	m.expectTargets(2)
+	m.expectProxies(3)
+
+	smap := tools.GetClusterMap(t, tools.GetPrimaryURL())
+	oldPrimary := smap.Primary
+	var newPrimary *meta.Snode
+	for _, psi := range smap.Pmap {
+		if psi.ID() != oldPrimary.ID() && smap.IsIC(psi) && !psi.InMaintOrDecomm() {
+			newPrimary = psi
+			break
+		}
+	}
+	if newPrimary == nil {
+		t.Skipf("%s: no other active IC member", smap.StringEx())
+	}
+
+	var (
+		bp     = tools.BaseAPIParams(oldPrimary.URL(cmn.NetPublic))
+		newBP  = tools.BaseAPIParams(newPrimary.URL(cmn.NetPublic))
+		srcBck = m.bck
+	)
+	tools.CreateBucket(t, oldPrimary.URL(cmn.NetPublic), srcBck, nil, false /*cleanup*/)
+	t.Cleanup(func() {
+		destroyBuckets(t, tools.BaseAPIParams(tools.GetPrimaryURL()), srcBck, dstBck)
+	})
+
+	m.puts()
+
+	tlog.Logfln("rename %s => %s", srcBck.String(), dstBck.String())
+	xid, err := api.RenameBucket(bp, srcBck, dstBck)
+	tassert.CheckFatal(t, err)
+
+	tlog.Logfln("set primary %s => %s", oldPrimary.StringEx(), newPrimary.StringEx())
+	tassert.CheckFatal(t, api.SetPrimary(bp, newPrimary.ID(), "", false /*force*/))
+	t.Cleanup(func() {
+		tlog.Logfln("restore primary %s", oldPrimary.StringEx())
+		tassert.CheckError(t, api.SetPrimary(newBP, oldPrimary.ID(), "", false /*force*/))
+	})
+
+	// poll the new primary's Smap until it is primary
+	for deadline := time.Now().Add(tools.RebalanceStartTimeout); ; {
+		nsmap, err := api.GetClusterMap(newBP)
+		tassert.CheckFatal(t, err)
+		if nsmap.Primary.ID() == newPrimary.ID() {
+			break
+		}
+		tassert.Fatalf(t, time.Now().Before(deadline), "%s: timed out waiting for primary %s", nsmap.StringEx(), newPrimary.StringEx())
+		time.Sleep(cos.PollSleepShort)
+	}
+
+	// (from here on, only the new primary can remove it - see handlePendingRenamedLB)
+	bmd, err := api.GetBMD(newBP)
+	tassert.CheckFatal(t, err)
+	exists, err := api.QueryBuckets(newBP, cmn.QueryBcks(srcBck), apc.FltPresent)
+	tassert.CheckFatal(t, err)
+	if !exists {
+		t.Skipf("inconclusive: %s removed prior to the handoff (new primary %s)", srcBck.String(), bmd.StringEx())
+	}
+
+	args := xact.ArgsMsg{ID: xid, Kind: apc.ActMoveBck, Timeout: tools.RebalanceTimeout}
+	tassert.CheckFatal(t, api.WaitForXaction(newBP, &args))
+
+	exists, err = api.QueryBuckets(newBP, cmn.QueryBcks(srcBck), apc.FltPresent)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, !exists, "source bucket %s remains in BMD after primary handoff", srcBck.String())
+
+	// removed by the new primary: BMD version advanced past the post-handoff one
+	nbmd, err := api.GetBMD(newBP)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, nbmd.Version > bmd.Version, "expected BMD version > %d, got %d", bmd.Version, nbmd.Version)
+
+	lst, err := api.ListObjects(newBP, dstBck, nil, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(lst.Entries) == m.num, "expected %d renamed objects, got %d", m.num, len(lst.Entries))
+}
+
+// rename namespaced bucket next to a same-name global one:
+// the namespaced source must be removed; the global bucket must remain intact
+func TestRenameBucketNamespace(t *testing.T) {
+	const (
+		numSrc = 200
+		numGlb = 100
+	)
+	var (
+		name = trand.String(10)
+		ns   = cmn.Ns{Name: cos.GenTie()}
+		bp   = tools.BaseAPIParams()
+
+		srcBck = cmn.Bck{Name: name, Provider: apc.AIS, Ns: ns}
+		dstBck = cmn.Bck{Name: name + "_renamed", Provider: apc.AIS, Ns: ns}
+		glbBck = cmn.Bck{Name: name, Provider: apc.AIS, Ns: cmn.NsGlobal}
+
+		msrc = ioContext{t: t, num: numSrc, bck: srcBck, prefix: "src/"}
+		mglb = ioContext{t: t, num: numGlb, bck: glbBck, prefix: "glb/"}
+	)
+	msrc.initAndSaveState(false /*cleanup*/)
+	msrc.expectTargets(1)
+	mglb.init(false /*cleanup*/)
+
+	tools.CreateBucket(t, msrc.proxyURL, srcBck, nil, false /*cleanup*/)
+	tools.CreateBucket(t, msrc.proxyURL, glbBck, nil, false /*cleanup*/)
+	t.Cleanup(func() {
+		destroyBuckets(t, bp, srcBck /*expected to be gone*/, dstBck, glbBck)
+	})
+
+	msrc.puts()
+	mglb.puts()
+
+	tlog.Logfln("rename %s => %s (next to %s)", srcBck.Cname(""), dstBck.Cname(""), glbBck.Cname(""))
+	xid, err := api.RenameBucket(bp, srcBck, dstBck)
+	if err != nil && ensurePrevRebalanceIsFinished(bp, err) {
+		// can retry
+		xid, err = api.RenameBucket(bp, srcBck, dstBck)
+	}
+	tassert.CheckFatal(t, err)
+	args := xact.ArgsMsg{ID: xid, Kind: apc.ActMoveBck, Timeout: tools.RebalanceTimeout}
+	tassert.CheckFatal(t, api.WaitForXaction(bp, &args))
+
+	// source: gone
+	exists, err := api.QueryBuckets(bp, cmn.QueryBcks(srcBck), apc.FltPresent)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, !exists, "source bucket %s shouldn't exist", srcBck.Cname(""))
+
+	// global: unchanged
+	exists, err = api.QueryBuckets(bp, cmn.QueryBcks(glbBck), apc.FltPresent)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, exists, "global bucket %s must remain", glbBck.Cname(""))
+	lst, err := api.ListObjects(bp, glbBck, nil, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(lst.Entries) == numGlb, "%s: expected %d objects, got %d", glbBck.Cname(""), numGlb, len(lst.Entries))
+	mglb.gets(nil, true /*validate*/)
+	mglb.ensureNoGetErrors()
+
+	// destination: all renamed objects
+	lst, err = api.ListObjects(bp, dstBck, nil, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(lst.Entries) == numSrc, "%s: expected %d objects, got %d", dstBck.Cname(""), numSrc, len(lst.Entries))
+	msrc.bck = dstBck
+	msrc.gets(nil, true /*validate*/)
+	msrc.ensureNoGetErrors()
+}
+
+// destroy each bucket; report all errors except not-found (non-fatal - keep going)
+func destroyBuckets(t *testing.T, bp api.BaseParams, bcks ...cmn.Bck) {
+	for _, bck := range bcks {
+		err := api.DestroyBucket(bp, bck)
+		if err == nil {
+			continue
+		}
+		if herr := cmn.AsErrHTTP(err); herr != nil && herr.Status == http.StatusNotFound {
+			continue
+		}
+		t.Errorf("destroy %s: %v", bck.Cname(""), err)
+	}
+}
+
 func TestRenameBucketWithBackend(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{CloudBck: true, Bck: cliBck})
 
