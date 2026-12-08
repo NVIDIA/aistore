@@ -19,6 +19,7 @@ import (
 
 // ActMsg.Action
 // includes Xaction.Kind == ActMsg.Action (when the action is asynchronous)
+// public and intra-cluster callers may share an action; access is endpoint-specific
 const (
 	ActCreateBck   = "create-bck"  // NOTE: compare w/ ActAddRemoteBck below
 	ActDestroyBck  = "destroy-bck" // destroy bucket data and metadata
@@ -72,10 +73,11 @@ const (
 	ActMptComplete = "mpt-complete" // complete a multipart upload
 	ActMptAbort    = "mpt-abort"    // abort a multipart upload
 
-	// cp (reverse)
+	// cluster and node config/stats
+	// public daemon PUT bodies: see revPubAction in ais/prxrev.go
 	ActResetStats  = "reset-stats"
 	ActResetConfig = "reset-config"
-	ActSetConfig   = "set-config"
+	ActSetConfig   = "set-config" // public node updates use the set-config path item (revPubItem)
 
 	ActRotateLogs = "rotate-logs"
 
@@ -100,6 +102,7 @@ const (
 	ActDisableBackend = "disable-bend"
 
 	// node maintenance & cluster membership (see also ActRmNodeUnsafe below)
+	// public cluster operations; their per-node phases are intra-cluster
 	ActStartMaintenance = "start-maintenance" // put into maintenance state
 	ActStopMaintenance  = "stop-maintenance"  // cancel maintenance state
 	ActShutdownNode     = "shutdown-node"     // shutdown node
@@ -107,6 +110,7 @@ const (
 
 	ActDecommissionCluster = "decommission" // decommission all nodes in the cluster (cleanup system data)
 
+	// intra-cluster membership events
 	ActAdminJoinTarget = "admin-join-target"
 	ActSelfJoinTarget  = "self-join-target"
 	ActAdminJoinProxy  = "admin-join-proxy"
@@ -116,7 +120,7 @@ const (
 	// added in 5.2
 	ActSetPlacementWeights = "set-placement-weights"
 
-	// IC
+	// IC (intra-cluster)
 	ActListenToNotif     = "watch-xaction"
 	ActMergeOwnershipTbl = "ic-merge-own-tbl"
 	ActRegGlobalXaction  = "reg-global-xaction"
@@ -134,7 +138,8 @@ const (
 )
 
 const (
-	// Actions on mountpaths (/v1/daemon/mountpaths)
+	// public mountpath operations via /v1/reverse/daemon/mountpaths
+	// path-item allowance: see revPubItem in ais/prxrev.go
 	ActMountpathAttach  = "attach-mp"
 	ActMountpathEnable  = "enable-mp"
 	ActMountpathDetach  = "detach-mp"
@@ -149,6 +154,7 @@ const (
 )
 
 // intra-cluster actions (internal use)
+// excluded from public /v1/reverse/daemon
 const (
 	ActAddRemoteBck = "add-remote-bck"         // add to BMD existing remote bucket, usually on the fly
 	ActHeadBckWith  = "head-bck-with-bprops"   // HEAD(cloud bucket) with one-shot bprops (such as `extra.aws.profile` et al.)

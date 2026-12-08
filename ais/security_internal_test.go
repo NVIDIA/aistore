@@ -6,17 +6,21 @@
 package ais
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -907,6 +911,152 @@ func TestSmapVoteSecret(t *testing.T) {
 			tassert.Fatalf(t, got == secret, "expected key %q, got %q", secret, got)
 		})
 	}
+}
+
+// public /v1/reverse/daemon: relay supported node-level requests and nothing else
+func TestReversePubAllowed(t *testing.T) {
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	tsi := newTestSnode(t)
+	smap := p.owner.smap.get().clone()
+	smap.Tmap = meta.NodeMap{tsi.ID(): tsi}
+	p.owner.smap.put(smap)
+
+	rt := &revRecorder{}
+	rawURL := tsi.URL(cmn.NetIntraControl)
+	u, err := url.Parse(rawURL)
+	tassert.CheckFatal(t, err)
+	rproxy := httputil.NewSingleHostReverseProxy(u)
+	rproxy.Transport = rt
+	p.rproxy.nodes.Store(tsi.ID(), &singleRProxy{rp: rproxy, u: rawURL})
+
+	type revReq struct {
+		method, item, what string
+		msg                *apc.ActMsg
+	}
+	var (
+		// expected public API, independent of revPub* allowlists
+		expectedWhat = [...]string{
+			apc.WhatNodeConfig, apc.WhatSmap, apc.WhatBMD, apc.WhatSnode, apc.WhatLog,
+			apc.WhatNodeStats, apc.WhatNodeStatsAndStatus, apc.WhatMetricNames, apc.WhatSysInfo,
+			apc.WhatMountpaths, apc.WhatDiskRWUtilCap, apc.WhatRemoteAIS,
+			apc.WhatSoftwareVersion, apc.WhatCertificate,
+		}
+		expectedActions = [...]string{apc.ActResetConfig, apc.ActRotateLogs, apc.ActResetStats}
+		allowed         = []revReq{
+			{method: http.MethodPut, item: apc.ActSetConfig},
+			{method: http.MethodPut, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathEnable, Value: "/tmp/mp"}},
+			{method: http.MethodPost, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathRescan, Value: "/tmp/mp"}},
+			{method: http.MethodDelete, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathDetach, Value: "/tmp/mp"}},
+		}
+		denied = []revReq{
+			// intra-cluster `what`s
+			{method: http.MethodGet, what: apc.WhatSmapVote},
+			{method: http.MethodGet, what: apc.WhatXactStats},
+			{method: http.MethodGet, what: apc.WhatICBundle},
+			{method: http.MethodGet},
+			{method: http.MethodGet, item: "any", what: apc.WhatSmapVote},
+			{method: http.MethodGet, item: apc.Mountpaths, what: apc.WhatSmap},
+			// intra-cluster action messages
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActStartMaintenance}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActShutdownNode}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActShutdownCluster}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActDecommissionNode}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActDecommissionCluster}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActRmNodeUnsafe}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActReloadBackendCreds}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActClearLcache}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActXactStop}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActSetConfig}},
+			{method: http.MethodPut, msg: &apc.ActMsg{}},
+			// intra-cluster URL path items
+			{method: http.MethodPut, item: apc.Proxy + "/" + testProxyID},
+			{method: http.MethodPut, item: apc.ActEnableBackend + "/" + apc.AWS + "/" + apc.Begin2PC},
+			{method: http.MethodPut, item: apc.ActDisableBackend + "/" + apc.AWS + "/" + apc.Commit2PC},
+			{method: http.MethodPut, item: apc.LoadX509},
+			{method: http.MethodPost, item: apc.AdminJoin},
+			{method: http.MethodPost, item: apc.ActPrimaryForce},
+			{method: http.MethodPost},
+			{method: http.MethodDelete},
+		}
+	)
+	for _, what := range expectedWhat {
+		allowed = append(allowed, revReq{method: http.MethodGet, what: what})
+	}
+	for _, action := range expectedActions {
+		allowed = append(allowed, revReq{method: http.MethodPut, msg: &apc.ActMsg{Action: action, Value: false}})
+	}
+
+	do := func(rr *revReq) (*httptest.ResponseRecorder, []byte) {
+		path := apc.URLPathReverseDae.S
+		if rr.item != "" {
+			path += "/" + rr.item
+		}
+		if rr.what != "" {
+			path += "?" + url.Values{apc.QparamWhat: []string{rr.what}}.Encode()
+		}
+		var body []byte
+		if rr.msg != nil {
+			body = cos.MustMarshal(rr.msg)
+		}
+		req := httptest.NewRequest(rr.method, path, bytes.NewReader(body))
+		req.Header.Set(apc.HdrNodeID, tsi.ID())
+		req = req.WithContext(context.WithValue(req.Context(), keyReqNet, reqNetPub))
+		w := httptest.NewRecorder()
+		rt.reset()
+		p.revPubHandler(w, req)
+		return w, body
+	}
+
+	for i := range allowed {
+		rr := &allowed[i]
+		w, body := do(rr)
+		tassert.Fatalf(t, w.Code == http.StatusOK, "%+v: expected status 200, got %d: %s", rr, w.Code, w.Body.String())
+		reached, rbody := rt.get()
+		tassert.Fatalf(t, reached, "%+v: not relayed", rr)
+		tassert.Fatalf(t, bytes.Equal(rbody, body), "%+v: relayed body %q, expected %q", rr, rbody, body)
+	}
+	for i := range denied {
+		rr := &denied[i]
+		w, _ := do(rr)
+		tassert.Fatalf(t, w.Code == http.StatusForbidden, "%+v: expected status 403, got %d: %s", rr, w.Code, w.Body.String())
+		reached, _ := rt.get()
+		tassert.Fatalf(t, !reached, "%+v: relayed", rr)
+	}
+}
+
+// records the relayed request (body included) and responds 200
+type revRecorder struct {
+	body    []byte
+	mu      sync.Mutex
+	reached bool
+}
+
+func (rt *revRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		b, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Body.Close()
+		body = b
+	}
+	rt.mu.Lock()
+	rt.reached, rt.body = true, body
+	rt.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+}
+
+func (rt *revRecorder) reset() {
+	rt.mu.Lock()
+	rt.reached, rt.body = false, nil
+	rt.mu.Unlock()
+}
+
+func (rt *revRecorder) get() (bool, []byte) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.reached, rt.body
 }
 
 func _daePub(method, what string) *httptest.ResponseRecorder {

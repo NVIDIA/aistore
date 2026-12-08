@@ -19,14 +19,15 @@ import (
 const Version = "v1"
 
 // API endpoints (l2)
+// listener access is defined by proxy/target initRecvHandlers, not by these constants
 const (
 	Buckets  = "buckets"
 	Objects  = "objects"
-	EC       = "ec"
+	EC       = "ec" // intra-cluster
 	Daemon   = "daemon"
-	Metasync = "metasync"
+	Metasync = "metasync" // intra-cluster
 	Health   = "health"
-	Vote     = "vote"
+	Vote     = "vote" // intra-cluster
 	S3       = "s3"
 	ML       = "ml"
 
@@ -39,13 +40,13 @@ const (
 	Cluster = "cluster" // primary
 	Tokens  = "tokens"  // auth & access
 	Reverse = "reverse" // as in: reverse proxy
-	IC      = "ic"      // information center
+	IC      = "ic"      // intra-cluster information center
 	Notifs  = "notifs"  // intra-cluster notifications
 
 	// target only
-	ObjStream = "objstream" // transport streams
-	Xactions  = "xactions"  // jobs
-	Txn       = "txn"       // 2PC transactions
+	ObjStream = "objstream" // intra-cluster transport streams
+	Xactions  = "xactions"  // intra-cluster job execution/control
+	Txn       = "txn"       // intra-cluster 2PC transactions
 )
 
 // AuthN server endpoints (l2)
@@ -138,6 +139,8 @@ func urlpath(words ...string) URLPath {
 	return URLPath{L: words, S: cos.JoinW0(words[0], words[1:]...)}
 }
 
+// public and intra-cluster paths; methods, selectors, and actions further restrict access
+// public node-control relays: see revPubWhat, revPubAction, and revPubItem in ais/prxrev.go
 var (
 	URLPathS3 = urlpath(S3) // URLPath{[]string{S3}, S3}
 
@@ -153,10 +156,10 @@ var (
 
 	URLPathClu        = urlpath(Version, Cluster)
 	URLPathCluProxy   = urlpath(Version, Cluster, Proxy)
-	URLPathCluUserReg = urlpath(Version, Cluster, AdminJoin)
-	URLPathCluAutoReg = urlpath(Version, Cluster, SelfJoin)
-	URLPathCluKalive  = urlpath(Version, Cluster, Keepalive)
-	URLPathCluDaemon  = urlpath(Version, Cluster, Daemon) // (internal)
+	URLPathCluUserReg = urlpath(Version, Cluster, AdminJoin) // public admin-join
+	URLPathCluAutoReg = urlpath(Version, Cluster, SelfJoin)  // node bootstrap (separate join authentication)
+	URLPathCluKalive  = urlpath(Version, Cluster, Keepalive) // intra-cluster keepalive
+	URLPathCluDaemon  = urlpath(Version, Cluster, Daemon)    // (internal)
 	URLPathCluSetConf = urlpath(Version, Cluster, ActSetConfig)
 	URLPathCluAttach  = urlpath(Version, Cluster, ActAttachRemAis)
 	URLPathCluDetach  = urlpath(Version, Cluster, ActDetachRemAis)
@@ -167,16 +170,17 @@ var (
 	URLPathCluBendEnable  = urlpath(Version, Cluster, ActEnableBackend)
 
 	URLPathDae          = urlpath(Version, Daemon)
-	URLPathDaeProxy     = urlpath(Version, Daemon, Proxy)
-	URLPathDaeSetConf   = urlpath(Version, Daemon, ActSetConfig)
-	URLPathDaeAdminJoin = urlpath(Version, Daemon, AdminJoin)
-	URLPathDaeForceJoin = urlpath(Version, Daemon, ActPrimaryForce)
+	URLPathDaeProxy     = urlpath(Version, Daemon, Proxy)           // internal primary change
+	URLPathDaeSetConf   = urlpath(Version, Daemon, ActSetConfig)    // public via reverse (revPubItem)
+	URLPathDaeAdminJoin = urlpath(Version, Daemon, AdminJoin)       // internal admin-join handshake
+	URLPathDaeForceJoin = urlpath(Version, Daemon, ActPrimaryForce) // internal force-join phases
 
-	URLPathDaeBendDisable = urlpath(Version, Daemon, ActDisableBackend)
-	URLPathDaeBendEnable  = urlpath(Version, Daemon, ActEnableBackend)
+	URLPathDaeBendDisable = urlpath(Version, Daemon, ActDisableBackend) // internal 2PC
+	URLPathDaeBendEnable  = urlpath(Version, Daemon, ActEnableBackend)  // ditto
 
-	URLPathDaeX509 = urlpath(Version, Daemon, LoadX509)
+	URLPathDaeX509 = urlpath(Version, Daemon, LoadX509) // internal; public entry point: URLPathCluX509
 
+	// public node-control entry point; only revPub* operations may be relayed onto intra-control
 	URLPathReverse    = urlpath(Version, Reverse)
 	URLPathReverseDae = urlpath(Version, Reverse, Daemon)
 

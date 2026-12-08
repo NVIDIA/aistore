@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,8 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/stats"
+
+	jsoniter "github.com/json-iterator/go"
 )
 
 // This source implements reverse proxying: this proxy relays requests that it
@@ -32,6 +35,8 @@ import (
 //  1. reverseNodeRequest: authorized request => designated cluster node over
 //     intra-control. The relay is stamped/signed via setIntraHdrs: the proxy
 //     vouches for the forwarding hop after caller access has been checked.
+//     Public requests are limited to the node-level revPub* lists: everything
+//     else would arrive at the node as an intra-cluster request.
 //  2. forwardCP: client control-plane request => current primary over pub-net.
 //     The forwarded request remains indistinguishable from a direct client call.
 //     See TODO below.
@@ -120,8 +125,8 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 		if err := p.checkAccess(w, r, nil, ace); err != nil {
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Query().Get(apc.QparamWhat) == apc.WhatSmapVote {
-			p.writeErr(w, r, errReqNet(p, reqNetCtrl, reqNetPub), http.StatusForbidden)
+		if ecode, err := p.revPubAllowed(r, apiEndpoint); err != nil {
+			p.writeErr(w, r, err, ecode)
 			return
 		}
 	}
@@ -191,6 +196,65 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 		return
 	}
 	p.reverseNodeRequest(w, r, smap, si)
+}
+
+// public requests that may be reversed onto intra-control (default = deny)
+// - must include all node-level requests via api.*: apc.URLPathReverseDae
+// - must exclude all intra-cluster `what`s, actions, and URL path items
+var (
+	revPubWhat = [...]string{ // GET /v1/daemon?what=
+		apc.WhatNodeConfig, apc.WhatSmap, apc.WhatBMD, apc.WhatSnode, apc.WhatLog,
+		apc.WhatNodeStats, apc.WhatNodeStatsAndStatus, apc.WhatMetricNames, apc.WhatSysInfo,
+		apc.WhatMountpaths, apc.WhatDiskRWUtilCap, apc.WhatRemoteAIS,
+		apc.WhatSoftwareVersion, apc.WhatCertificate,
+	}
+	revPubAction = [...]string{ // PUT /v1/daemon + apc.ActMsg
+		apc.ActResetConfig, apc.ActRotateLogs, apc.ActResetStats,
+	}
+	revPubItem = [...]string{ // PUT|POST|DELETE /v1/daemon/<item>
+		apc.ActSetConfig, apc.Mountpaths,
+	}
+)
+
+// check public request against the revPub* lists above
+// - endpoint: "daemon" or "daemon/<item>[/...]"
+// - PUT action message: read the body and restore it for relaying
+func (p *proxy) revPubAllowed(r *http.Request, endpoint string) (int, error) {
+	var item, word string
+	if len(endpoint) > len(apc.Daemon)+1 {
+		item = endpoint[len(apc.Daemon)+1:]
+		if i := strings.IndexByte(item, '/'); i >= 0 {
+			item = item[:i]
+		}
+	}
+	switch {
+	case r.Method == http.MethodGet:
+		word = r.URL.Query().Get(apc.QparamWhat)
+		if item == "" && slices.Contains(revPubWhat[:], word) {
+			return 0, nil
+		}
+	case item != "":
+		word = item
+		if slices.Contains(revPubItem[:], item) {
+			return 0, nil
+		}
+	case r.Method == http.MethodPut:
+		body, err := cmn.ReadBytes(r)
+		if err != nil {
+			return http.StatusBadRequest, err
+		}
+		msg := &apc.ActMsg{}
+		if err := jsoniter.Unmarshal(body, msg); err != nil {
+			return http.StatusBadRequest, fmt.Errorf(cmn.FmtErrUnmarshal, p, "action message", cos.BHead(body), err)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+		word = msg.Action
+		if slices.Contains(revPubAction[:], word) {
+			return 0, nil
+		}
+	}
+	return http.StatusForbidden, fmt.Errorf("%w (%q)", errReqNet(p, reqNetCtrl, reqNetPub), word)
 }
 
 func (p *proxy) _clremoved(sid string) {

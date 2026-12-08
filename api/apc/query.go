@@ -250,7 +250,8 @@ const (
 	QparamSystem = "sys"
 )
 
-// QparamWhat enum.
+// public QparamWhat selectors; supported values depend on the endpoint
+// public node-level relays: see revPubWhat in ais/prxrev.go
 const (
 	// cluster metadata
 	WhatSmap = "smap"
@@ -296,6 +297,7 @@ const (
 )
 
 // intra-cluster QparamWhat (internal use)
+// excluded from public /v1/reverse/daemon
 const (
 	WhatXactStats = "getxstats" // stats: xaction by uuid
 	WhatICBundle  = "ic_bundle" // IC peer sync: Smap and xaction ownership table
