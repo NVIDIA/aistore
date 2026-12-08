@@ -30,6 +30,7 @@ jobs:
         with:
           # NOTE: See `lint-update-ci` target in Makefile.
           version: v2.15.0
+          install-mode: goinstall
           args: --timeout=30m
 
       - name: Lint go
