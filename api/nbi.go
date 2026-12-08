@@ -29,6 +29,7 @@ func CreateNBI(bp BaseParams, bck cmn.Bck, cinvMsg *apc.CreateNBIMsg) (string, e
 // Destroy bucket inventory.
 // - invName: inventory to destroy; empty string destroys all inventories of the bucket
 // - invName must be a valid inventory name (see CreateNBI); otherwise, return an error
+// - returns 404 if no active target has the named inventory
 // - requires admin permission
 func DestroyNBI(bp BaseParams, bck cmn.Bck, invName string /*optional*/) error {
 	q := qalloc()

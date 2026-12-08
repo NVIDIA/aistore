@@ -141,14 +141,35 @@ func (p *proxy) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bck
 	args.timeout = 2*cmn.Rom.MaxKeepalive() + cmn.Rom.CplaneOperation()
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
-	var err error
+	var (
+		err, errNotFound error
+		removed          bool
+		nmiss            int
+	)
 	for _, res := range results {
-		if res.err != nil {
-			err = res.toErr()
-			break
+		if res.err == nil {
+			removed = true
+			continue
+		}
+		e := res.toErr()
+		if herr := cmn.AsErrHTTP(e); herr != nil && herr.TypeCode == tcodeNotFound {
+			if errNotFound == nil {
+				errNotFound = e
+			}
+			nmiss++
+		} else if err == nil {
+			err = e
 		}
 	}
+	nres := len(results)
 	freeBcastRes(results)
+	switch {
+	case nres == 0:
+		smap := p.owner.smap.get()
+		err = cmn.NewErrNoNodes(apc.Target, smap.CountTargets())
+	case err == nil && !removed:
+		err = errNotFound
+	}
 
 	if errP := p.pgcInvalidate(am.msg.Action, bck, am.msg.Name); err == nil {
 		err = errP
@@ -157,7 +178,11 @@ func (p *proxy) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bck
 		p.writeErr(w, r, err)
 		return
 	}
-	nlog.Infoln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]")
+	if nmiss > 0 {
+		nlog.Warningln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]:", nmiss, "of", nres, "targets had no part of the inventory")
+	} else {
+		nlog.Infoln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]")
+	}
 }
 
 //
@@ -250,7 +275,11 @@ func (t *target) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bc
 	err := rmNBI(msg.Action, bck, msg.Name /*invName*/)
 	nlp.Unlock()
 	if err != nil {
-		t.writeErr(w, r, err)
+		if cos.IsNotExist(err) {
+			t.writeErr(w, r, err, http.StatusNotFound, Silent)
+		} else {
+			t.writeErr(w, r, err)
+		}
 		return
 	}
 	nlog.Infoln(msg.Action, "for bucket", bck.Cname(""), "[", msg.Name, "]")
@@ -262,11 +291,15 @@ func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
 	if err != nil {
 		return err
 	}
-	deadline := mono.NanoTime() + int64(cmn.Rom.MaxKeepalive())
+	var (
+		deadline = mono.NanoTime() + int64(cmn.Rom.MaxKeepalive())
+		found    = invName == ""
+	)
 	for _, info := range nbis {
 		if invName != "" && info.Name != invName {
 			continue
 		}
+		found = true
 		lom := &core.LOM{ObjName: bck.SysObjName(info.Name)}
 		if err := lom.InitBck(meta.SysBckNBI()); err != nil {
 			return err
@@ -288,5 +321,11 @@ func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
 			nlog.Warningln(action, "inventory", info.Name, "for bucket", bck.Cname(""), "[", err, "]")
 		}
 	}
-	return fs.DestroyNBI(action, bck.Bucket(), invName)
+	if err := fs.DestroyNBI(action, bck.Bucket(), invName); err != nil {
+		return err
+	}
+	if !found {
+		return cos.NewErrNotFoundFmt(nil, "inventory %q for bucket %s", invName, bck.Cname(""))
+	}
+	return nil
 }

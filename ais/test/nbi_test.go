@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -169,6 +170,34 @@ func TestCreateNbiSimple(t *testing.T) {
 	herr := cmn.AsErrHTTP(err)
 	tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest,
 		"LsCached with LsNBI must be rejected, got: %v", err)
+
+	t.Run("rm-missing", func(t *testing.T) {
+		invName := "inv-missing-" + cos.GenTie()
+		err := api.DestroyNBI(bp, m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "rm of missing inventory %q: expecting 'not found', got: %v", invName, err)
+	})
+
+	t.Run("rm-partial", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
+		var (
+			r       = &_nbiReplace{m: m, bp: bp}
+			invName = "inv-partial-" + cos.GenTie()
+			sysBck  = meta.SysBckNBI().Bucket()
+			objName = r.sysObjName(t, invName)
+		)
+		r.create(t, invName)
+		smap := tools.GetClusterMap(t, bp.URL)
+		for _, tsi := range smap.Tmap {
+			if smap.InMaintOrDecomm(tsi.ID()) {
+				continue
+			}
+			tassert.CheckFatal(t, os.Remove(fntlTargetFQN(t, bp, tsi, *sysBck, objName)))
+			break
+		}
+		tassert.CheckFatal(t, api.DestroyNBI(bp, m.bck, invName))
+		err := api.DestroyNBI(bp, m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "second rm of inventory %q: expecting 'not found', got: %v", invName, err)
+	})
 }
 
 func TestCreateNbiAbort(t *testing.T) {
@@ -203,7 +232,9 @@ func TestCreateNbiAbort(t *testing.T) {
 
 		tassert.CheckFatal(t, api.AbortXaction(bp, &xact.ArgsMsg{ID: xid}))
 		waitLsoCtxAborted(t, bp, xid, apc.ActCreateNBI, nat)
-		tassert.CheckFatal(t, api.DestroyNBI(bp, b.bck, invName))
+		if err := api.DestroyNBI(bp, b.bck, invName); !cmn.IsStatusNotFound(err) {
+			tassert.CheckFatal(t, err)
+		}
 	})
 
 	t.Run("cleanup", func(t *testing.T) {
@@ -1560,7 +1591,8 @@ func TestInventoryReplace(t *testing.T) {
 		other := invName + ".12345678"
 		r.create(t, other)
 
-		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		err := api.DestroyNBI(r.bp, r.m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "rm of missing inventory %q: expecting 'not found', got: %v", invName, err)
 		r.listAll(t, other)
 	})
 

@@ -36,6 +36,7 @@ const (
 	tcodeJoinRejected   = "ErrJoinRejected"   // the joining node must fix its request (e.g., placement weight)
 	tcodeJoinUnresolved = "ErrJoinUnresolved" // the joining node's public hostname does not resolve (yet)
 	tcodeNotReadyToJoin = "ErrNotReadyToJoin" // force-join destination is not ready yet or has rebalance enabled
+	tcodeNotFound       = "ErrNotFound"       // cos.ErrNotFound
 )
 
 // error types

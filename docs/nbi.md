@@ -482,7 +482,7 @@ That is why several options that make sense for a live list request do **not** m
 | `lsWantOnlyRemoteProps`        | NBI is not a pass-through remote-property listing path.                                                               |
 | `--diff` (`LsDiff`)            | NBI does not perform remote-versus-cluster diff during listing.                                                       |
 
-`ais nbi rm` fails with a conflict (409) while a `create-inventory` job runs for the same bucket. Targets that finished the job can remove their part of the inventory before the others return 409. Wait for the job to finish, then run `ais nbi rm` again.
+`ais nbi rm` with an inventory name fails with 404 if no active target has an inventory with that name. `ais nbi rm` fails with a conflict (409) while a `create-inventory` job runs for the same bucket. Targets that finished the job can remove their part of the inventory before the others return 409. Wait for the job to finish, then run `ais nbi rm` again.
 
 If an inventory is removed or replaced while a listing reads it (e.g. `ais nbi create --force` or `ais nbi rm`), the listing fails (see Terminal invalidation in [Proxy cache lifecycle](#proxy-cache-lifecycle)). If the inventory is replaced, wait for the `create-inventory` job to finish, then start a new listing.
 
