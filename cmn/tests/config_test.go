@@ -893,15 +893,41 @@ func TestUpdateClusterConfigSparseOverride(t *testing.T) {
 		"disk max watermark: got %d, expected 95", config.Disk.DiskUtilMaxWM)
 }
 
-func TestNodeJoinNonceWindow(t *testing.T) {
+func TestAuthNonceWindow(t *testing.T) {
 	var auth cmn.AuthConf
-	tassert.Fatalf(t, auth.NodeJoinNonceWindow() == time.Minute, "unexpected default %v", auth.NodeJoinNonceWindow())
+	tassert.Fatalf(t, auth.NonceWindow() == time.Minute, "unexpected default %v", auth.NonceWindow())
 
 	auth.IntraCluster = &cmn.IntraClusterConf{}
-	tassert.Fatalf(t, auth.NodeJoinNonceWindow() == time.Minute, "unexpected zero-value default %v", auth.NodeJoinNonceWindow())
+	tassert.Fatalf(t, auth.NonceWindow() == time.Minute, "unexpected zero-value default %v", auth.NonceWindow())
 
 	auth.IntraCluster.NonceWindow = cos.Duration(2 * time.Minute)
-	tassert.Fatalf(t, auth.NodeJoinNonceWindow() == 2*time.Minute, "unexpected configured value %v", auth.NodeJoinNonceWindow())
+	tassert.Fatalf(t, auth.NonceWindow() == 2*time.Minute, "unexpected configured value %v", auth.NonceWindow())
+}
+
+// request freshness has a timeout floor; node-join retains the configured window
+func TestSignNonceWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		intra  *cmn.IntraClusterConf
+		cplane time.Duration
+		want   time.Duration
+	}{
+		{"nil", nil, 2 * time.Second, time.Minute},
+		{"unset", &cmn.IntraClusterConf{RequestAuth: true}, 2 * time.Second, time.Minute},
+		{"configured", &cmn.IntraClusterConf{NonceWindow: cos.Duration(2 * time.Minute)}, 2 * time.Second, 2 * time.Minute},
+		{"minimum", &cmn.IntraClusterConf{NonceWindow: cos.Duration(time.Millisecond)}, 100 * time.Millisecond, time.Second},
+		{"cplane-floor", &cmn.IntraClusterConf{NonceWindow: cos.Duration(time.Second)}, 8 * time.Second, 4 * time.Second},
+		{"default-floor", &cmn.IntraClusterConf{}, 4 * time.Minute, 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &cmn.Config{}
+			c.Auth.IntraCluster = tc.intra
+			c.Timeout.CplaneOperation = cos.Duration(tc.cplane)
+			joinWindow := c.Auth.NonceWindow()
+			tassert.Fatalf(t, cmn.SignNonceWindow(c) == tc.want, "expected %v, got %v", tc.want, cmn.SignNonceWindow(c))
+			tassert.Fatalf(t, c.Auth.NonceWindow() == joinWindow, "request floor changed the node-join window")
+		})
+	}
 }
 
 func TestJoinTimeout(t *testing.T) {

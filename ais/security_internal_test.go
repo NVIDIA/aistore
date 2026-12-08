@@ -8,6 +8,7 @@ package ais
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -309,6 +310,160 @@ func TestSignerVerifyRoundTrip(t *testing.T) {
 	if status, err := p.verify(&uBad, orig); err == nil || status != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for tampered path, got status=%d, err=%v", status, err)
 	}
+}
+
+// time-based signing nonce: kind and age arithmetic (incl. 60-bit wrap)
+func TestSignNonce(t *testing.T) {
+	// kind and time
+	n := newNonce()
+	tassert.Fatalf(t, n>>nonceKindShift == nonceKindTime, "expected nonce kind %d, got %d", nonceKindTime, n>>nonceKindShift)
+	age := nonceAge(uint64(time.Now().UnixNano()), n)
+	tassert.Fatalf(t, age >= 0 && age < time.Second, "unexpected nonce age %v", age)
+
+	// age across the 60-bit wrap
+	const wrap = uint64(1) << nonceKindShift
+	tassert.Fatalf(t, nonceAge(wrap+5, wrap-5) == 10, "wrap: expected age 10ns, got %v", nonceAge(wrap+5, wrap-5))
+	tassert.Fatalf(t, nonceAge(wrap-5, wrap+5) == -10, "wrap: expected age -10ns, got %v", nonceAge(wrap-5, wrap+5))
+
+	// check: legacy, unsupported kind, outside window (both directions)
+	var (
+		w   = cmn.SignNonceWindow(cmn.GCO.Get())
+		now = uint64(time.Now().UnixNano())
+	)
+	tassert.CheckFatal(t, checkNonce(12345))
+	tassert.Fatalf(t, checkNonce(2<<nonceKindShift|now&nonceTimeMask) != nil, "expected error for unsupported nonce kind")
+	tassert.CheckFatal(t, checkNonce(nonceKindTime<<nonceKindShift|now&nonceTimeMask))
+	stale := now - uint64(2*w)
+	tassert.Fatalf(t, checkNonce(nonceKindTime<<nonceKindShift|stale&nonceTimeMask) != nil, "expected error for stale nonce")
+	future := now + uint64(2*w)
+	tassert.Fatalf(t, checkNonce(nonceKindTime<<nonceKindShift|future&nonceTimeMask) != nil, "expected error for future nonce")
+}
+
+// signed redirect: rejected when its nonce is outside the window; legacy nonce accepted
+func TestSignerVerifyNonceWindow(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			p, req, u := makeRedirect(t, true /*signVerifyEnabled*/, method, "/v1/objects/bck/obj", "", 999)
+			dst := newTestSnode(t)
+
+			status, err := p.verify(u, req)
+			tassert.Fatalf(t, err == nil && status == 0, "fresh: status=%d, err=%v", status, err)
+
+			// editing the timestamp or downgrading its kind must fail signature verification
+			nonce, err := strconv.ParseUint(u.Query().Get(apc.QparamNonce), svNumBase, 64)
+			tassert.CheckFatal(t, err)
+			for _, edited := range []uint64{nonce + 1, nonce & nonceTimeMask} {
+				uBad := *u
+				q := uBad.Query()
+				q.Set(apc.QparamNonce, strconv.FormatUint(edited, svNumBase))
+				uBad.RawQuery = q.Encode()
+				status, err = p.verify(&uBad, req)
+				tassert.Fatalf(t, err != nil && status == http.StatusUnauthorized, "edited nonce: status=%d, err=%v", status, err)
+			}
+
+			var (
+				w   = cmn.SignNonceWindow(cmn.GCO.Get())
+				now = uint64(time.Now().UnixNano())
+			)
+			for _, tc := range []struct {
+				name  string
+				nonce uint64
+				ok    bool
+			}{
+				{"fresh", newNonce(), true},
+				{"stale", nonceKindTime<<nonceKindShift | (now-uint64(2*w))&nonceTimeMask, false},
+				{"future", nonceKindTime<<nonceKindShift | (now+uint64(2*w))&nonceTimeMask, false},
+				{"legacy", 12345, true},
+				{"unknown-kind", 2<<nonceKindShift | now&nonceTimeMask, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					// utm is current even for the stale nonce; refreshing it cannot extend validity
+					u := signedRedirectNonce(t, p, dst, req, 999, tc.nonce)
+					r := req.Clone(context.WithValue(t.Context(), keyReqNet, reqNetPub))
+					r.URL = u
+					dpq := dpqAlloc()
+					defer dpqFree(dpq)
+					tassert.CheckFatal(t, dpq.parse(u.RawQuery))
+
+					// exercise the target's redirect admission path, beyond the raw verifier
+					tgt := &target{}
+					tgt.owner.smap = p.owner.smap
+					status, err := tgt.checkObjVerb(r, dpq)
+					if tc.ok {
+						tassert.Fatalf(t, err == nil && status == 0, "status=%d, err=%v", status, err)
+					} else {
+						tassert.Fatalf(t, err != nil && status == http.StatusUnauthorized, "status=%d, err=%v", status, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// control requests and stream handshakes enforce the same freshness and legacy rules
+func TestSignedIntraNonceWindow(t *testing.T) {
+	tgt := newTestTarget(t, &cmn.AuthConf{IntraCluster: &cmn.IntraClusterConf{RequestAuth: true}})
+	smap := tgt.owner.smap.get()
+	var (
+		w   = cmn.SignNonceWindow(cmn.GCO.Get())
+		now = uint64(time.Now().UnixNano())
+	)
+	for _, tc := range []struct {
+		name  string
+		nonce uint64
+		ok    bool
+	}{
+		{"fresh", newNonce(), true},
+		{"stale", nonceKindTime<<nonceKindShift | (now-uint64(2*w))&nonceTimeMask, false},
+		{"future", nonceKindTime<<nonceKindShift | (now+uint64(2*w))&nonceTimeMask, false},
+		{"legacy", 12345, true},
+		{"unknown-kind", 2<<nonceKindShift | now&nonceTimeMask, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newReq(http.MethodPost, "/v1/daemon", "")
+			r.Header = make(http.Header)
+			r.Header.Set(apc.HdrSenderSmapVer, smap.vstr)
+			r.Header.Set(apc.HdrSenderNonce, strconv.FormatUint(tc.nonce, 10))
+
+			sb := sbAlloc()
+			defer sbFree(sb)
+			sv := newSigner(r, &tgt.htrun, sb, smap.version())
+			sv.nonce = tc.nonce
+			sv.sign(tgt.SID())
+			r.Header.Set(apc.HdrSenderSig, string(sv.sig))
+			status, err := tgt.verifyIntra(r, tgt.si, tgt.SID(), tgt.si.Name(), smap)
+			tassert.Fatalf(t, (err == nil) == tc.ok, "control: status=%d, err=%v", status, err)
+			if !tc.ok {
+				tassert.Fatalf(t, status == http.StatusUnauthorized, "control: expected 401, got %d", status)
+			}
+
+			const (
+				trname = "nonce-window"
+				sessID = int64(42)
+			)
+			sb.Reset(_streamPayloadSize(trname, tgt.SID()), false)
+			msg := _streamPayload(sb, trname, tgt.SID(), sessID, smap.version(), tc.nonce)
+			raw, err := cos.SignNodeMessage(tgt.nodeKeyPair.SigningKey, msg)
+			tassert.CheckFatal(t, err)
+			r.Header.Set(apc.HdrSenderSig, base64.RawURLEncoding.EncodeToString(raw))
+			r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetData))
+			err = tgt.streamVerify(trname, sessID, tgt.SID(), r)
+			tassert.Fatalf(t, (err == nil) == tc.ok, "stream: %v", err)
+		})
+	}
+}
+
+// sign a redirect with a given nonce (compare w/ redurl)
+func signedRedirectNonce(t *testing.T, p *proxy, dst *meta.Snode, req *http.Request, smapVer int64, nonce uint64) *url.URL {
+	t.Helper()
+	nodeURL := dst.URL(cmn.NetIntraControl)
+	sb := sbAlloc()
+	defer sbFree(sb)
+	sb.Reset(len(nodeURL)+len(req.URL.Path)+len(req.URL.RawQuery)+svOverheadURL, true)
+	sv := newSigner(req, &p.htrun, sb, smapVer)
+	sv.nonce = nonce
+	sv.sign(p.SID())
+	return parseRedirect(t, sv.buildURL(nodeURL, time.Now().UnixNano()))
 }
 
 // S3 copy: the signed redirect binds the copy-source bucket (not the object name)

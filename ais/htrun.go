@@ -971,7 +971,7 @@ func (h *htrun) setIntraHdrs(req *http.Request, smap *smapX, peerPresent bool) {
 // sign an intra-cluster control-plane request with this node's signing key
 func (h *htrun) signIntra(req *http.Request, smap *smapX) {
 	sb := sbAlloc()
-	sv := newSigner(req, h, sb, &h.svs, smap.version())
+	sv := newSigner(req, h, sb, smap.version())
 	sv.sign(h.SID()) // sv.sig points into sb (recycled below)
 
 	// transmit everything the receiver can't derive from the request itself:
@@ -2510,7 +2510,7 @@ func (h *htrun) verifyJoinResponse(res *callResult, config *cmn.Config) {
 	if res.err != nil || len(h.joinSecret) == 0 {
 		return
 	}
-	maxSkew := config.Auth.NodeJoinNonceWindow()
+	maxSkew := config.Auth.NonceWindow()
 	res.err = verifyNodeJoin(nodeJoinResponseHMACDomain, h.joinSecret, res.bytes, res.header, maxSkew)
 }
 

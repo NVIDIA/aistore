@@ -953,8 +953,10 @@ func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request) {
 		nlog.Infoln("GET", bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
+	// signed redirects expire (nonce window): 307 - unlike 301, not heuristically cacheable
+	status := cos.Ternary(cmn.Rom.SignVerifyEnabled(), http.StatusTemporaryRedirect, http.StatusMovedPermanently)
 	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
-	http.Redirect(w, r, redurl, http.StatusMovedPermanently)
+	http.Redirect(w, r, redurl, status)
 
 	// 5. stats
 	p.statsT.IncBck(stats.GetCount, bck.Bucket())

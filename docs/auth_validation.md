@@ -208,12 +208,22 @@ proxy-to-target redirects must enable both settings. During the v5.0 bridge, or 
 intra-cluster signing cannot be enabled, target public listeners must not be exposed to
 untrusted client networks.
 
-The request-authentication window settings apply only to
-`auth.intra_cluster.request_auth`:
+The following settings control intra-cluster authentication windows:
 
-- `auth.intra_cluster.ttl`: TTL for request signatures; `0s` means no expiration
-- `auth.intra_cluster.nonce_window`: tolerated clock skew between nodes
+- `auth.intra_cluster.nonce_window`: maximum age of a signed request, and tolerated clock skew between nodes (default 1m, maximum 10m)
+  - applies to signed redirects, signed intra-cluster control requests, and transport connections;
+    for these, the effective window is no less than `max(timeout.cplane_operation/2, 1s)`
+  - also bounds node-join proofs (`auth.intra_cluster.node_join_secret_path`)
 - `auth.intra_cluster.rotation_grace`: time to accept old and new signing keys during rotation
+- `auth.intra_cluster.ttl`: deprecated in v5.3 and ignored; signatures expire per `nonce_window`
+
+Starting in v5.3, signers carry the signing time in the signed nonce. v5.3 receivers
+reject time-based nonces older than the effective window or dated beyond it. The window
+covers both clock skew and delivery delay; an admitted request or stream can continue
+beyond it. Requests can be replayed within the window.
+
+Legacy counter nonces remain accepted without expiry, and pre-v5.3 receivers do not
+enforce freshness. See [signed-request expiry during upgrades](relnotes/5.3.md#signed-request-expiry).
 
 In v5.1, nodes use per-node Ed25519 keys distributed through cluster metadata to
 sign and verify protected intra-cluster requests. Node-join authentication is

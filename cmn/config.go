@@ -860,13 +860,13 @@ type (
 	// IntraClusterConf controls authentication for protected intra-cluster requests.
 	// The feature name is mechanism-neutral: the pre-v5.0 implementation uses
 	// CSK/HMAC; the v5.x replacement is per-node Ed25519 signing.
-	// TTL, NonceWindow, and RotationGrace define request validation windows.
+	// NonceWindow and RotationGrace define request validation windows (TTL: deprecated, ignored).
 	IntraClusterConf struct {
 		NodeJoinSecretPath string `json:"node_join_secret_path"`
 
 		// intra-cluster request signing and verification
-		TTL           cos.Duration `json:"ttl"`            // default: 0 (never expire)
-		NonceWindow   cos.Duration `json:"nonce_window"`   // max clock skew for timestamp validation, default: 1m
+		TTL           cos.Duration `json:"ttl,omitempty"`  // deprecated and ignored (v5.3); see NonceWindow
+		NonceWindow   cos.Duration `json:"nonce_window"`   // max age and clock skew of signed timestamps (node-join, request signing), default: 1m
 		RotationGrace cos.Duration `json:"rotation_grace"` // accept old+new key during rotation, default: 1m
 		RequestAuth   bool         `json:"request_auth"`
 	}
@@ -2733,9 +2733,9 @@ func (c *AuthConf) NodeJoinSecretPath() string {
 	return c.IntraCluster.NodeJoinSecretPath
 }
 
-// max clock skew tolerated when verifying a node-join proof; nil-safe for the same reason
-// as above - `intra_cluster` is optional and normalizes to nil when omitted
-func (c *AuthConf) NodeJoinNonceWindow() time.Duration {
+// max age and clock skew of signed timestamps: node-join proofs and signed intra-cluster requests;
+// nil-safe for the same reason as above - `intra_cluster` is optional and normalizes to nil when omitted
+func (c *AuthConf) NonceWindow() time.Duration {
 	if c.IntraCluster == nil || c.IntraCluster.NonceWindow == 0 {
 		return dfltNonceWindow
 	}
@@ -2899,11 +2899,19 @@ const (
 	minIntraClusterTTL  = time.Hour
 
 	dfltNonceWindow   = time.Minute
+	minNonceWindow    = time.Second
 	dfltRotationGrace = time.Minute
 
 	maxNonceWindow   = 10 * time.Minute
 	maxRotationGrace = time.Hour
 )
+
+// nonce window of signed intra-cluster requests: configured, no less than max(cplane-operation/2, minNonceWindow)
+// (cross-section: clamped here rather than rejected by validation)
+func SignNonceWindow(c *Config) time.Duration {
+	lo := max(c.Timeout.CplaneOperation.D()>>1, minNonceWindow)
+	return max(c.Auth.NonceWindow(), lo)
+}
 
 func (c *IntraClusterConf) validate() error {
 	if c.RequestAuth {
@@ -2916,8 +2924,9 @@ func (c *IntraClusterConf) validate() error {
 }
 
 func (c *IntraClusterConf) validateRequestAuth() error {
-	// TTL: 0 == never expire; otherwise must be >= minIntraClusterTTL
+	// TTL: deprecated and ignored (v5.3); still validated - older nodes in a mixed-version cluster do
 	if d := c.TTL.D(); d != dfltIntraClusterTTL {
+		nlog.Warningln("auth.intra_cluster.ttl is deprecated and ignored (signatures expire per auth.intra_cluster.nonce_window)")
 		if d < 0 {
 			return fmt.Errorf("invalid intra_cluster.ttl %v (expecting >= 0)", d)
 		}

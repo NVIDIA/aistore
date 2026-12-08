@@ -34,14 +34,18 @@ import (
 // additionally covers the HTTP method, path, and content length.
 // Copy redirects additionally bind the parsed S3 source bucket (not the raw header)
 // or the native copy/transform destination (apc.QparamObjTo).
+// The nonce carries the signing time (see newNonce); receivers reject signatures
+// outside the nonce window (auth.intra_cluster.nonce_window).
 //
 // TODO:
+// - bind the body: object POST action and name (separately in progress)
+// - replay within the nonce window: no per-sender nonce tracking
+// - chunked bodies: Content-Length -1 is signed as 0 (any length accepted)
 // - add canonical query/body coverage; currently, client-controlled redirect inputs are unsigned:
 //   * native API: target derives bucket provider and namespace from query (dpq, newBckFromQ)
 //   * audit remaining native qparams (etl name, archpath, etc.) and bind authz-relevant ones
 //   * S3: bind canonical query (parsed, sans sv qparams, re-encoded)
-//   * mixed-version membership: consider introducing meta-version for the redirect envelope only
-//     (qencode/_verifySigned; intra-cluster headers unaffected)
+//   * mixed-version membership: introduce signed-envelope meta-version (nonce kind bits reserved)
 // - copy binding (S3 source bucket, native destination) covers client-carried redirects only:
 //   * redurl/_verifySigned via newSignerExt/newVerifierExt; the bound value is parsed once
 //     on each side (dpq; s3.ParseCopyObjSrc) - never re-parsed from the raw query
@@ -77,10 +81,8 @@ type (
 		last int64 // last `config.auth.intra_cluster.request_auth` toggle
 	}
 	svState struct {
-		cur   atomic.Pointer[_sv]
-		_     cpu.CacheLinePad // (isolate)
-		nonce atomic.Uint64    // per-node monotonic signing nonce
-		_     cpu.CacheLinePad
+		cur atomic.Pointer[_sv]
+		_   cpu.CacheLinePad // (isolate)
 	}
 )
 
@@ -93,8 +95,6 @@ func (h *htrun) toggleSignVerify(enabled bool) {
 }
 
 func (svs *svState) init() {
-	svs.nonce.Store(uint64(cos.CryptoRandI())) // cryptorand.Read => uint16
-
 	now := mono.NanoTime()
 	svs.cur.Store(&_sv{
 		on:   false,                  // off until cluster-started (at least until)
@@ -114,6 +114,46 @@ func (svs *svState) set(on bool) {
 		last: mono.NanoTime(),
 	}
 	svs.cur.Store(upd)
+}
+
+// signing nonce: wall-clock nanoseconds with the 4 high bits replaced by the nonce kind
+// - kind 0: legacy monotonic counter (older signers) - not time-checked
+// - kind 1: time-based; checked against the nonce window (see checkNonce)
+// - not monotonic: follows the wall clock, including steps (a ratchet would outlast a corrected clock)
+// - the 60-bit time wraps every ~36.5 years
+const (
+	nonceKindShift = 60
+	nonceTimeMask  = 1<<nonceKindShift - 1
+	nonceKindTime  = 1
+)
+
+func newNonce() uint64 {
+	return nonceKindTime<<nonceKindShift | uint64(time.Now().UnixNano())&nonceTimeMask
+}
+
+// check time-based nonce: |now - nonce| <= nonce window (both directions; mod 2^60)
+func checkNonce(nonce uint64) error {
+	switch kind := nonce >> nonceKindShift; kind {
+	case 0:
+		return nil // legacy
+	case nonceKindTime:
+	default:
+		return fmt.Errorf("unsupported nonce kind %d", kind)
+	}
+	var (
+		d = nonceAge(uint64(time.Now().UnixNano()), nonce)
+		w = cmn.SignNonceWindow(cmn.GCO.Get())
+	)
+	if d > w || d < -w {
+		return fmt.Errorf("signature outside nonce window: age %v (window %v)", d, w)
+	}
+	return nil
+}
+
+// signed (now - nonce) in 60-bit time space; negative when the nonce is ahead of the local clock
+func nonceAge(now, nonce uint64) time.Duration {
+	x := (now - nonce) & nonceTimeMask
+	return time.Duration(int64(x<<(64-nonceKindShift)) >> (64 - nonceKindShift)) // sign-extend
 }
 
 func (svs *svState) sign() bool {
@@ -157,8 +197,8 @@ func sigLen() int {
 // send-side: sign the redirect with this node's private key
 //
 
-func newSigner(r *http.Request, h *htrun, sb *cos.SB, svs *svState, smapVer int64) (sv *svReq) {
-	nonce := svs.nonce.Add(1)
+func newSigner(r *http.Request, h *htrun, sb *cos.SB, smapVer int64) (sv *svReq) {
+	nonce := newNonce()
 	sv = &svReq{
 		r:       r,
 		h:       h,
@@ -174,9 +214,9 @@ func newSigner(r *http.Request, h *htrun, sb *cos.SB, svs *svState, smapVer int6
 // - the suffix also distinguishes a copy from an ordinary PUT:
 // - (adding or removing the header (or apc.QparamObjTo) invalidates the signature)
 // - mixed-version copy requests fail verification; do not fall back
-func newSignerExt(r *http.Request, h *htrun, sb *cos.SB, svs *svState, smapVer int64, xval string) (sv *svReq) {
+func newSignerExt(r *http.Request, h *htrun, sb *cos.SB, smapVer int64, xval string) (sv *svReq) {
 	debug.Assert(xval != "")
-	sv = newSigner(r, h, sb, svs, smapVer)
+	sv = newSigner(r, h, sb, smapVer)
 	sv.xval = xval
 	return
 }
@@ -272,6 +312,9 @@ func (sv *svReq) verify(sid string, snode *meta.Snode, smap *smapX) (int, error)
 
 	if verr != nil {
 		return na, verr
+	}
+	if err := checkNonce(sv.nonce); err != nil {
+		return na, err
 	}
 	return 0, nil
 }
@@ -415,7 +458,7 @@ func (t *target) streamSign(trname string, sessID int64) (auth transport.Auth) {
 	debug.Assert(t.nodeKeyPair != nil)
 	var (
 		senderID = t.SID()
-		nonce    = t.svs.nonce.Add(1)
+		nonce    = newNonce()
 		sb       = sbAlloc()
 	)
 
@@ -481,6 +524,9 @@ func (t *target) streamVerify(trname string, sessID int64, senderID string, r *h
 	sbFree(sb)
 
 	if err != nil {
+		return fmt.Errorf("stream %s[%d] from %s: %w", trname, sessID, senderID, err)
+	}
+	if err := checkNonce(svgrp.nonce); err != nil {
 		return fmt.Errorf("stream %s[%d] from %s: %w", trname, sessID, senderID, err)
 	}
 	return nil

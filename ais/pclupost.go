@@ -315,7 +315,7 @@ func (c *clupost) verifyJoinSecret() error {
 	if len(c.p.joinSecret) == 0 {
 		return nil
 	}
-	maxSkew := c.config.Auth.NodeJoinNonceWindow()
+	maxSkew := c.config.Auth.NonceWindow()
 	if err := verifyNodeJoin(nodeJoinRequestHMACDomain, c.p.joinSecret, c.body, c.r.Header, maxSkew); err != nil {
 		return cmn.NewErrHTTP(c.r, err, http.StatusUnauthorized)
 	}

@@ -71,9 +71,9 @@ func (p *proxy) redurl(r *http.Request, si *meta.Snode, smapVer int64, netIntra,
 		size := len(nodeURL) + len(r.URL.Path) + len(r.URL.RawQuery) + svOverheadURL // !special size; not optimizing
 		sb.Reset(size, true)
 		if len(xcopy) > 0 && xcopy[0] != "" {
-			sv = newSignerExt(r, &p.htrun, sb, &p.svs, smapVer, xcopy[0])
+			sv = newSignerExt(r, &p.htrun, sb, smapVer, xcopy[0])
 		} else {
-			sv = newSigner(r, &p.htrun, sb, &p.svs, smapVer)
+			sv = newSigner(r, &p.htrun, sb, smapVer)
 		}
 		sv.sign(p.SID())
 

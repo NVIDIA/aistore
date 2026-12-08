@@ -3580,8 +3580,9 @@ func resetGETMidTransfer(t *testing.T, bp api.BaseParams, proxyURL string, bck c
 	redirResp, err := noRedirectClient.Do(req)
 	tassert.CheckFatal(t, err)
 	redirResp.Body.Close()
-	tassert.Fatalf(t, redirResp.StatusCode == http.StatusMovedPermanently,
-		"expected redirect status %d, got %d", http.StatusMovedPermanently, redirResp.StatusCode)
+	// 307 when signed, 301 otherwise
+	tassert.Fatalf(t, redirResp.StatusCode == http.StatusTemporaryRedirect || redirResp.StatusCode == http.StatusMovedPermanently,
+		"expected redirect status %d or %d, got %d", http.StatusTemporaryRedirect, http.StatusMovedPermanently, redirResp.StatusCode)
 	targetGetURL := redirResp.Header.Get(cos.HdrLocation)
 	tassert.Fatalf(t, targetGetURL != "", "empty redirect Location header")
 

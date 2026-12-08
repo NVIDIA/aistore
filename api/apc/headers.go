@@ -140,9 +140,9 @@ const (
 	// (ais/psetforce; advanced use)
 	HdrReadyToJoinClu = HdrPrefixAIS + "Ready-Join-Clu"
 
-	// cluster key (csk)
-	HdrSenderSig   = HdrPrefixAIS + "Caller-Sig"   // base64 RawURL HMAC-SHA256 over the intra request
-	HdrSenderNonce = HdrPrefixAIS + "Caller-Nonce" // monotonic nonce bound into the signature
+	// intra-cluster request signing
+	HdrSenderSig   = HdrPrefixAIS + "Caller-Sig"   // base64 RawURL Ed25519 signature
+	HdrSenderNonce = HdrPrefixAIS + "Caller-Nonce" // signed time-based nonce (legacy: monotonic counter)
 
 	// node-join shared secret (request and response)
 	HdrJoinTime = HdrPrefixAIS + "Join-Time"

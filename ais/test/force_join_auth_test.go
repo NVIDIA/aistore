@@ -113,8 +113,10 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	attack.Smap.Version += 100
 	attack.Config.Auth.ClientAuthRequired = false
 
+	// victim's Smap via primary (reverse): direct target access is denied with request (or client) auth
+	bp := tools.BaseAPIParams(smap.Primary.URL(cmn.NetPublic))
 	t.Cleanup(func() {
-		smap, err := api.GetClusterMap(tools.BaseAPIParams(victim.PubNet.URL))
+		smap, err := api.GetNodeClusterMap(bp, victim.ID())
 		tassert.CheckFatal(t, err)
 		if smap.Primary.ControlNet.URL == rogue.URL {
 			tassert.CheckError(t, forceJoin(victim.ControlNet.URL, original, hdr))
@@ -122,7 +124,7 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	})
 
 	err = forceJoin(victim.ControlNet.URL, attack, hdr)
-	got, getErr := api.GetClusterMap(tools.BaseAPIParams(victim.PubNet.URL))
+	got, getErr := api.GetNodeClusterMap(bp, victim.ID())
 	tassert.CheckFatal(t, getErr)
 	if got.Primary.ControlNet.URL == rogue.URL || registrations.Load() != 0 {
 		t.Fatalf("unauthenticated force-join took over %s: primary URL changed to %q, registrations=%d",
