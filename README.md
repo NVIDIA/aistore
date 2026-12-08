@@ -155,6 +155,12 @@ Let others know your project is powered by high-performance AI storage:
 * Use CLI `search` command, e.g.: `ais search copy`
 * Clone the repository and run `git grep`, e.g.: `git grep -n out-of-band -- "*.md"`
 
+## Community Slack
+
+1. [Request an invite to the DSX AI Factory Slack workspace](https://inviter.co/dsx-ai-factory).
+2. After joining the workspace, allow about 5 minutes for it to sync before channels appear.
+3. Open [#nvidia-aistore](https://dsx-ai-factory.slack.com/archives/C0CQC8Z5H18) or search for `#nvidia-aistore` in Slack. Then select **Join Channel**.
+
 ## License
 
 MIT
