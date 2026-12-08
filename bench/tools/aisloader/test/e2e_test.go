@@ -264,10 +264,10 @@ func TestAISLoaderCleanup(t *testing.T) {
 		t.Run("Overwrite With -randomname=false", func(t *testing.T) {
 			const maxPuts = 10
 			args := []string{
-				"-subdir="+runner.rootPrefix,
+				"-subdir=" + runner.rootPrefix,
 				"-randomname=false",
 				"-pctput=100",
-				"-maxputs="+strconv.Itoa(maxPuts),
+				"-maxputs=" + strconv.Itoa(maxPuts),
 				"-minsize=1KiB",
 				"-maxsize=1KiB",
 			}

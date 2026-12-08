@@ -1,9 +1,5 @@
 #!/bin/bash
 
-function list_all_go_dirs {
-  go list -f '{{.Dir}}' "${AISTORE_PATH}/..."
-}
-
 function check_gomod {
   if ! go mod tidy -diff &>/dev/null; then
     printf "\nproject requires to run 'go mod tidy'\n"
