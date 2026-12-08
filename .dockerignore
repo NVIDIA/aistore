@@ -8,4 +8,5 @@ python/venv*
 python/examples
 bench
 !bench/tools/aisloader
+!bench/tools/aisloader-composer/consolidate_results.py
 venv

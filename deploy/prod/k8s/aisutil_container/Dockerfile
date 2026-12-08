@@ -33,6 +33,7 @@ RUN python3 -m venv /venv \
 ENV PATH="/venv/bin:$PATH"
 
 COPY --from=builder /go/bin /usr/bin/
+COPY bench/tools/aisloader-composer/consolidate_results.py /usr/local/share/aisloader/consolidate_results.py
 
 RUN KUBECTL_URL="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" && \
     curl -fSL "${KUBECTL_URL}" -o /tmp/kubectl && \
