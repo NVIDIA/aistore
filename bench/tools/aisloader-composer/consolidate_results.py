@@ -1,5 +1,5 @@
 #
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
 """
@@ -7,6 +7,7 @@ Python script designed to analyze and amalgamate the data from
 AIS Loader-generated files into a cohesive report
 
 Example Usage:
+python consolidate_results.py output/mixed/ais-bench-1MiB auto
 python consolidate_results.py output/get_batch/ais-bench-1MiB/16 get_batch
 python consolidate_results.py output/get/ais-bench-1MiB
 python consolidate_results.py output/put/ais-bench-1MiB put
@@ -19,26 +20,22 @@ import sys
 # Specify the folder where your files are located
 if len(sys.argv) not in [2, 3]:
     print("Usage: python consolidate_results.py <folder_path> [operation_type]")
-    print("  operation_type: get, put, or get_batch (default: get)")
+    print(
+        "  operation_type: auto, get, put, put_multipart, or get_batch (default: get)"
+    )
     sys.exit(1)
 
 FOLDER_PATH = sys.argv[1]
 OPERATION = sys.argv[2] if len(sys.argv) == 3 else "get"
 
-if OPERATION not in ["get", "put", "get_batch"]:
+if OPERATION not in ["auto", "get", "put", "put_multipart", "get_batch"]:
     print(
-        f"Error: Invalid operation type '{OPERATION}'. Must be 'get', 'put', or 'get_batch'"
+        f"Error: Invalid operation type '{OPERATION}'. "
+        "Must be 'auto', 'get', 'put', 'put_multipart', or 'get_batch'"
     )
     sys.exit(1)
 
-MIN_LATENCY = float("inf")
-MAX_LATENCY = 0
-SUM_AVG_LATENCY = 0
-SUM_THROUGHPUT = 0
-SUM_ERRORS = 0
-SUM_COUNT = 0
-SUM_BYTES = 0
-FILE_COUNT = 0
+STATS_BY_OP = {}
 
 
 def nanoseconds_to_milliseconds(ns):
@@ -56,9 +53,9 @@ if not os.path.exists(FOLDER_PATH):
     print(f"Error: Folder '{FOLDER_PATH}' does not exist!")
     sys.exit(1)
 
-file_list = [
+file_list = sorted(
     f for f in os.listdir(FOLDER_PATH) if not f.startswith(".") and f.endswith(".json")
-]
+)
 
 if not file_list:
     print(f"Error: No JSON files found in '{FOLDER_PATH}'")
@@ -77,83 +74,123 @@ for file_name in file_list:
         with open(file_path, "r", encoding="utf-8") as current_file:
             data = json.load(current_file)
 
-        # Get the last entry (most recent snapshot)
-        if not data:
-            print(f"Warning: Empty data in {file_name}, skipping...")
-            continue
-
         last_entry = data[-1]
 
-        # Extract metrics for the specified operation
-        if OPERATION not in last_entry:
-            print(
-                f"Warning: Operation '{OPERATION}' not found in {file_name}, skipping..."
+        if OPERATION == "auto":
+            ops = list(last_entry.keys())
+        else:
+            if OPERATION not in last_entry:
+                print(
+                    f"Warning: Operation '{OPERATION}' not found in {file_name}, skipping..."
+                )
+                continue
+            ops = [OPERATION]
+
+        for op_name in ops:
+            op_data = last_entry[op_name]
+
+            # Extract metrics
+            count = int(op_data.get("count", 0))
+            bytes_transferred = int(op_data.get("bytes", 0))
+            errors = int(op_data.get("errors", 0))
+            avg_latency_ns = int(op_data.get("latency", 0))
+            min_latency_ns = int(op_data.get("min_latency", 0))
+            max_latency_ns = int(op_data.get("max_latency", 0))
+            throughput_bps = int(op_data.get("throughput", 0))
+
+            # Skip if no operations or errors were recorded
+            if count == 0 and errors == 0:
+                if OPERATION != "auto":
+                    print(f"Warning: No operations in {file_name}, skipping...")
+                continue
+
+            # Convert to appropriate units
+            throughput_gib_s = bytes_per_second_to_gib_per_second(throughput_bps)
+
+            totals = STATS_BY_OP.setdefault(
+                op_name,
+                {
+                    "min_latency": float("inf"),
+                    "max_latency": 0,
+                    "sum_avg_latency": 0,
+                    "sum_throughput": 0,
+                    "sum_errors": 0,
+                    "sum_count": 0,
+                    "sum_bytes": 0,
+                    "file_count": 0,
+                    "latency_count": 0,
+                    "lines": [],
+                },
             )
-            continue
 
-        op_data = last_entry[OPERATION]
+            # Aggregate metrics
+            if count > 0:
+                totals["min_latency"] = min(
+                    totals["min_latency"], nanoseconds_to_milliseconds(min_latency_ns)
+                )
+                totals["max_latency"] = max(
+                    totals["max_latency"], nanoseconds_to_milliseconds(max_latency_ns)
+                )
+                totals["sum_avg_latency"] += nanoseconds_to_milliseconds(avg_latency_ns)
+                totals["latency_count"] += 1
 
-        # Extract metrics
-        count = int(op_data.get("count", 0))
-        bytes_transferred = int(op_data.get("bytes", 0))
-        errors = int(op_data.get("errors", 0))
-        avg_latency_ns = int(op_data.get("latency", 0))
-        min_latency_ns = int(op_data.get("min_latency", 0))
-        max_latency_ns = int(op_data.get("max_latency", 0))
-        throughput_bps = int(op_data.get("throughput", 0))
+            totals["sum_throughput"] += throughput_gib_s
+            totals["sum_errors"] += errors
+            totals["sum_count"] += count
+            totals["sum_bytes"] += bytes_transferred
+            totals["file_count"] += 1
 
-        # Skip if no operations were performed
-        if count == 0:
-            print(f"Warning: No operations in {file_name}, skipping...")
-            continue
-
-        # Convert to appropriate units
-        avg_latency_ms = nanoseconds_to_milliseconds(avg_latency_ns)
-        min_latency_ms = nanoseconds_to_milliseconds(min_latency_ns)
-        max_latency_ms = nanoseconds_to_milliseconds(max_latency_ns)
-        throughput_gib_s = bytes_per_second_to_gib_per_second(throughput_bps)
-
-        # Aggregate metrics
-        MIN_LATENCY = min(MIN_LATENCY, min_latency_ms)
-        MAX_LATENCY = max(MAX_LATENCY, max_latency_ms)
-        SUM_AVG_LATENCY += avg_latency_ms
-        SUM_THROUGHPUT += throughput_gib_s
-        SUM_ERRORS += errors
-        SUM_COUNT += count
-        SUM_BYTES += bytes_transferred
-        FILE_COUNT += 1
-
-        print(
-            f"✓ {file_name}: {count:,} ops, {throughput_gib_s:.2f} GiB/s, {errors} errors"
-        )
+            line = f"✓ {file_name}: {count:,} ops, {throughput_gib_s:.2f} GiB/s, {errors} errors"
+            if OPERATION == "auto":
+                totals["lines"].append(line)
+            else:
+                print(line)
 
     except json.JSONDecodeError as e:
         print(f"Error: Failed to parse JSON in {file_name}: {e}")
-        continue
+        sys.exit(1)
     except Exception as e:
         print(f"Error processing {file_name}: {e}")
-        continue
+        sys.exit(1)
 
-if FILE_COUNT == 0:
-    print("\nError: No valid files were processed!")
+# Every final JSON file had valid data, but no operations were recorded.
+if not STATS_BY_OP:
+    print(f"Error: No results for operation type '{OPERATION}'.")
     sys.exit(1)
 
-# Calculate averages
-avg_of_avg_latency = SUM_AVG_LATENCY / FILE_COUNT
-avg_throughput = SUM_THROUGHPUT / FILE_COUNT
-total_gib = SUM_BYTES / (1024**3)
+for op_name, totals in STATS_BY_OP.items():
+    if OPERATION == "auto":
+        print(f"\nOperation: {op_name}")
+        print("-" * 80)
+        for line in totals["lines"]:
+            print(line)
 
-# Print the consolidated results
-print("\n" + "=" * 80)
-print("CONSOLIDATED RESULTS")
-print("=" * 80)
-print(f"Files Processed:                 {FILE_COUNT}")
-print(f"Total Operations:                {SUM_COUNT:,}")
-print(f"Total Data Transferred:          {total_gib:.2f} GiB")
-print(f"Minimum Latency:                 {MIN_LATENCY:.3f} ms")
-print(f"Average of Average Latencies:    {avg_of_avg_latency:.3f} ms")
-print(f"Maximum Latency:                 {MAX_LATENCY:.3f} ms")
-print(f"Average Throughput:              {avg_throughput:.2f} GiB/s")
-print(f"Summation of all Throughputs:    {SUM_THROUGHPUT:.2f} GiB/s")
-print(f"Total Errors:                    {SUM_ERRORS}")
-print("=" * 80)
+    # Calculate averages
+    avg_throughput = totals["sum_throughput"] / totals["file_count"]
+    total_gib = totals["sum_bytes"] / (1024**3)
+    if totals["latency_count"] > 0:
+        min_lat = f"{totals['min_latency']:.3f} ms"
+        avg_lat = f"{totals['sum_avg_latency'] / totals['latency_count']:.3f} ms"
+        max_lat = f"{totals['max_latency']:.3f} ms"
+    else:
+        min_lat = avg_lat = max_lat = "N/A"
+
+    # Print the consolidated results
+    header = (
+        f"CONSOLIDATED RESULTS ({op_name})"
+        if OPERATION == "auto"
+        else "CONSOLIDATED RESULTS"
+    )
+    print("\n" + "=" * 80)
+    print(header)
+    print("=" * 80)
+    print(f"Files Processed:                 {totals['file_count']}")
+    print(f"Total Operations:                {totals['sum_count']:,}")
+    print(f"Total Data Transferred:          {total_gib:.2f} GiB")
+    print(f"Minimum Latency:                 {min_lat}")
+    print(f"Average of Average Latencies:    {avg_lat}")
+    print(f"Maximum Latency:                 {max_lat}")
+    print(f"Average Throughput:              {avg_throughput:.2f} GiB/s")
+    print(f"Summation of all Throughputs:    {totals['sum_throughput']:.2f} GiB/s")
+    print(f"Total Errors:                    {totals['sum_errors']}")
+    print("=" * 80)
