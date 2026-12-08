@@ -95,7 +95,9 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	}))
 	defer rogue.Close()
 
-	original := getForceJoinCluMeta(t, victim.ControlNet.URL) // (smapvote: intra-control only)
+	// smapvote is intra-control only (target's: cluster members only) - get cluster-wide metadata from the primary
+	smap := tools.GetClusterMap(t, tools.GetPrimaryURL())
+	original := getForceJoinCluMeta(t, smap.Primary.ControlNet.URL)
 	attack := &forceJoinCluMeta{}
 	err := jsoniter.Unmarshal(cos.MustMarshal(original), attack)
 	tassert.CheckFatal(t, err)
