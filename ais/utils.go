@@ -24,6 +24,8 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/stats"
+
+	jsoniter "github.com/json-iterator/go"
 )
 
 const (
@@ -513,6 +515,17 @@ func parseMultiRange(s string, size int64) (ranges []htrange, err error) {
 //
 // misc. helpers
 //
+
+// decode only the action, preserving ActMsg field matching and duplicate-key semantics
+// must match node-side cmn.ReadJSON(&apc.ActMsg{})
+// (jsoniter default: case-insensitive, last-wins)
+func parseActionOnly(body []byte) (string, error) {
+	var msg struct {
+		Action string `json:"action"`
+	}
+	err := jsoniter.Unmarshal(body, &msg)
+	return msg.Action, err
+}
 
 func deploymentType() string {
 	switch {

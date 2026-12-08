@@ -932,6 +932,8 @@ func TestReversePubAllowed(t *testing.T) {
 	type revReq struct {
 		method, item, what string
 		msg                *apc.ActMsg
+		body               string
+		status             int
 	}
 	var (
 		// expected public API, independent of revPub* allowlists
@@ -943,12 +945,24 @@ func TestReversePubAllowed(t *testing.T) {
 		}
 		expectedActions = [...]string{apc.ActResetConfig, apc.ActRotateLogs, apc.ActResetStats}
 		allowed         = []revReq{
+			{method: http.MethodPut, body: ` {"action":"shutdown","action":"reset-stats","value":false} `},
+			{method: http.MethodPut, body: `{"action":"shutdown","ACTION":"reset-stats","value":false}`},
+			{method: http.MethodPut, body: `{"act\u0069on":"reset-stats","value":false}`},
+			{method: http.MethodPut, body: `{"action":"reset-stats","value":{"action":"shutdown","nested":[1,{"x":true}]}}`},
 			{method: http.MethodPut, item: apc.ActSetConfig},
 			{method: http.MethodPut, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathEnable, Value: "/tmp/mp"}},
 			{method: http.MethodPost, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathRescan, Value: "/tmp/mp"}},
 			{method: http.MethodDelete, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathDetach, Value: "/tmp/mp"}},
 		}
 		denied = []revReq{
+			{method: http.MethodPut, body: `{"action":"reset-stats","action":null,"value":false}`},
+			{method: http.MethodPut, body: `{"action":"reset-stats","action":"shutdown"}`},
+			{method: http.MethodPut, body: `{"action":"reset-stats","ACTION":"shutdown"}`},
+			{method: http.MethodPut, body: `{"value":{"action":"reset-stats"}}`},
+			{method: http.MethodPut, body: `{"action":123}`, status: http.StatusBadRequest},
+			{method: http.MethodPut, body: `{"action":123,"action":"reset-stats"}`, status: http.StatusBadRequest},
+			{method: http.MethodPut, body: `{"action":"reset-stats","value":[}`, status: http.StatusBadRequest},
+			{method: http.MethodPut, body: `{"action":"reset-stats"} {}`, status: http.StatusBadRequest},
 			// intra-cluster `what`s
 			{method: http.MethodGet, what: apc.WhatSmapVote},
 			{method: http.MethodGet, what: apc.WhatXactStats},
@@ -994,7 +1008,7 @@ func TestReversePubAllowed(t *testing.T) {
 		if rr.what != "" {
 			path += "?" + url.Values{apc.QparamWhat: []string{rr.what}}.Encode()
 		}
-		var body []byte
+		body := []byte(rr.body)
 		if rr.msg != nil {
 			body = cos.MustMarshal(rr.msg)
 		}
@@ -1018,7 +1032,11 @@ func TestReversePubAllowed(t *testing.T) {
 	for i := range denied {
 		rr := &denied[i]
 		w, _ := do(rr)
-		tassert.Fatalf(t, w.Code == http.StatusForbidden, "%+v: expected status 403, got %d: %s", rr, w.Code, w.Body.String())
+		status := rr.status
+		if status == 0 {
+			status = http.StatusForbidden
+		}
+		tassert.Fatalf(t, w.Code == status, "%+v: expected status %d, got %d: %s", rr, status, w.Code, w.Body.String())
 		reached, _ := rt.get()
 		tassert.Fatalf(t, !reached, "%+v: relayed", rr)
 	}

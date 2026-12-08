@@ -25,8 +25,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/stats"
-
-	jsoniter "github.com/json-iterator/go"
 )
 
 // This source implements reverse proxying: this proxy relays requests that it
@@ -243,13 +241,12 @@ func (p *proxy) revPubAllowed(r *http.Request, endpoint string) (int, error) {
 		if err != nil {
 			return http.StatusBadRequest, err
 		}
-		msg := &apc.ActMsg{}
-		if err := jsoniter.Unmarshal(body, msg); err != nil {
+		word, err = parseActionOnly(body)
+		if err != nil {
 			return http.StatusBadRequest, fmt.Errorf(cmn.FmtErrUnmarshal, p, "action message", cos.BHead(body), err)
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
-		word = msg.Action
 		if slices.Contains(revPubAction[:], word) {
 			return 0, nil
 		}

@@ -27,8 +27,6 @@ import (
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
-
-	jsoniter "github.com/json-iterator/go"
 )
 
 const (
@@ -325,18 +323,8 @@ func (p *proxy) delMultipleObjs(w http.ResponseWriter, r *http.Request, bucket s
 	evdMsg.ObjNames = objNames
 	msg.Value = evdMsg
 
-	// marshal+unmarshal to convince `p.listrange` to treat `listMsg` as `map[string]interface`
-	var (
-		msg2  apc.ActMsg
-		bt    = cos.MustMarshal(&msg)
-		query = bck.AddToQuery(nil)
-	)
-	if err := jsoniter.Unmarshal(bt, &msg2); err != nil {
-		err = fmt.Errorf(cmn.FmtErrUnmarshal, p, "list-range action message", cos.BHead(bt), err)
-		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
-		return
-	}
-	if _, err := p.bcastBckAction(http.MethodDelete, bucket, &msg2, query); err != nil {
+	query := bck.AddToQuery(nil)
+	if _, err := p.bcastBckAction(http.MethodDelete, bucket, &msg, query); err != nil {
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 	}
 	// TODO: The client wants the response containing two lists:
