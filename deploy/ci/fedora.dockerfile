@@ -14,6 +14,7 @@ RUN dnf -y --setopt=install_weak_deps=False install \
   gcc-c++ \
   gettext \
   git \
+  hdf5-devel \
   jq \
   lsof \
   make \
