@@ -103,9 +103,18 @@ type (
 		Lst    *cmn.LsoRes
 		Status int
 	}
+
+	// target-wide list-objects requests in flight
+	lsoInflight struct {
+		logged cos.StatsLog[[2]int64]
+		n      atomic.Int64
+		peak   atomic.Int64 // in the current interval
+	}
 )
 
 const assertContProgress = "continuation token must make forward progress"
+
+var lsoInfl lsoInflight
 
 var (
 	errLsoStopped  = errors.New("stopped")
@@ -464,6 +473,9 @@ func (r *LsoXact) initWalk() {
 func (r *LsoXact) Do(msg *apc.LsoMsg) *LsoRsp {
 	debug.Assert(r.vlabs != nil)
 	begin := mono.NanoTime()
+	lsoInfl.log(begin, cmn.GCO.Get().Log.StatsIval())
+	lsoInfl.inc()
+	defer lsoInfl.n.Dec()
 	select {
 	case r.msgCh <- msg:
 		resp := <-r.respCh
@@ -1098,5 +1110,27 @@ func (s *lsoStats) addResp(resp *LsoRsp, delta int64) {
 	maxLat := s.maxLat.Load()
 	if delta > maxLat {
 		s.maxLat.CAS(maxLat, delta)
+	}
+}
+
+/////////////////
+// lsoInflight //
+/////////////////
+
+func (l *lsoInflight) inc() {
+	n := l.n.Inc()
+	if peak := l.peak.Load(); n > peak {
+		l.peak.CAS(peak, n)
+	}
+}
+
+func (l *lsoInflight) snapshot() [2]int64 {
+	n := l.n.Load()
+	return [2]int64{n, max(l.peak.Swap(n), n)}
+}
+
+func (l *lsoInflight) log(now int64, ival time.Duration) {
+	if vals, ok := l.logged.Due(now, ival, false, l.snapshot); ok {
+		nlog.Infoln(cos.StatsLine("lso", []string{"inflight", "peak"}, vals[:]))
 	}
 }

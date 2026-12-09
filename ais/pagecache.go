@@ -62,14 +62,12 @@ import (
 // - terminated:   listing marked with its cause (abort, 404, or 410) until its last lso request exits
 //
 // TODO:
-// 1. support lookup by bucket and inventory
-// 2. avoid the broadcast to all proxies
-// 3. observability: consider target-global count of all in-flight requests
-// 4. performance: read-ahead (background refill when plenty of memory)
-// 5. housekeeping: review forced GC; optimize
-// 6. stress testing
-// 7. large-cluster bench
-// 8. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
+// 1. avoid the broadcast to all proxies
+// 2. performance: read-ahead (background refill when plenty of memory)
+// 3. housekeeping: review forced GC; optimize
+// 4. stress testing
+// 5. large-cluster bench
+// 6. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
 
 var errPgcReplaced = errors.New("replaced while listing")
 

@@ -765,3 +765,21 @@ func TestMossAbortAfterStopping(t *testing.T) {
 	tassert.Fatalf(t, !r.Abort(err), "abort entered cleanup owned by fini")
 	tassert.Fatalf(t, !r.IsAborted(), "abort changed state after cleanup was claimed")
 }
+
+//
+// list-objects ----------------------------------------------------------
+//
+
+func TestLsoInflight(t *testing.T) {
+	var l lsoInflight
+	for range 3 {
+		l.inc()
+	}
+	l.n.Dec()
+	l.n.Dec()
+
+	vals := l.snapshot()
+	tassert.Fatalf(t, vals == [2]int64{1, 3}, "unexpected %v", vals)
+	vals = l.snapshot()
+	tassert.Fatalf(t, vals == [2]int64{1, 1}, "peak not reset: %v", vals)
+}

@@ -389,6 +389,15 @@ page-cache[pages=15 hits=14 tcalls=6 discarded=0 evicted=0 expired=1 listings=0 
 
 These are estimates, rather than hard heap limits: entry strings can exceed previous observations and response decoding allocates before the actual size is known. If even one minimum-size page cannot fit, a foreground request still makes progress: it fetches minimum-size pages from all exhausted targets in parallel and retires its state on release. The client-requested output page can also exceed the cache allowance. Background refill remains a subsequent optimization.
 
+Each target logs the number of list-objects requests in progress, over all proxies and all listings. A request is in progress while it runs in or waits for its list-objects job. The target logs the line on a list-objects request when the values change, at most once per log.stats_time:
+
+```
+lso[inflight=0 peak=2]
+```
+
+* `inflight`: the count when the line is logged.
+* `peak`: the approximate highest count in the last interval.
+
 ### Non-recursive listing
 
 Inventory creation always stores a **flat snapshot**. Non-recursive behavior, when requested during listing, is derived later as a **view** over that flat snapshot rather than stored as a separate hierarchical inventory format.
