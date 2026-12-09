@@ -212,6 +212,8 @@ func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) error {
 	return nil
 }
 
+// abort one txn - one work item;
+// finish the entire x-tco only when no other txn (WI) has begun or committed
 func (r *XactTCO) TxnAbort(txnUUID string, err error) {
 	r.pend.mtx.Lock()
 	_, ok := r.pend.m[txnUUID]
@@ -358,7 +360,9 @@ outer:
 			break outer
 		}
 	}
-	r.DemandBase.Stop() // prevent new requests from reusing this xaction
+	r.pend.mtx.Lock()
+	r.DemandBase.Stop() // (serialize with BeginMsg)
+	r.pend.mtx.Unlock()
 
 	if r.p.dm != nil {
 		r.sntl.closeDM(r.p.dm)

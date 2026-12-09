@@ -1804,7 +1804,15 @@ func testSharedJobTxnAbort(t *testing.T, action, mode string) {
 		_, err := api.WaitForSnaps(bp, &flt, flt.Idle())
 		tassert.CheckFatal(t, err)
 	}
-	var nerr int
+	var (
+		nerr  int
+		owner *meta.Snode
+	)
+	if mode == txnBadTar {
+		var err error
+		owner, err = smap.HrwObjName2T(meta.CloneBck(&bckTo), dstB)
+		tassert.CheckFatal(t, err)
+	}
 	for _, tsi := range smap.Tmap.ActiveNodes() {
 		if mode != txnBadTar {
 			b.phase(t, tsi, apc.Begin2PC)
@@ -1813,7 +1821,8 @@ func testSharedJobTxnAbort(t *testing.T, action, mode string) {
 		hdr, err := b.post(t, tsi, apc.Begin2PC)
 		if err != nil {
 			nerr++
-			tassert.Fatalf(t, strings.Contains(err.Error(), tar.ErrHeader.Error()), "%s: %v", tsi.StringEx(), err)
+			tassert.Fatalf(t, tsi.ID() == owner.ID(),
+				"%s: unexpected begin failure (owner of %s: %s): %v", tsi.StringEx(), dstB, owner.StringEx(), err)
 			continue
 		}
 		xid := hdr.Get(apc.HdrXactionID)
