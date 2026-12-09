@@ -14,7 +14,7 @@ Security updates and support are provided for the latest and most recent AIStore
 
 Do not open a public issue or pull request. Report vulnerabilities privately using one of these methods:
 
-1. **GitHub private vulnerability reporting (preferred):** Open this repository's **Security** tab and select **Report a vulnerability**.
+1. **GitHub private vulnerability reporting (preferred):** Open this repository's [**Security**](https://github.com/NVIDIA/aistore/security) tab and click the **Report a vulnerability** button.
 2. **NVIDIA Vulnerability Disclosure Program:** Submit the [official NVIDIA vulnerability report](https://www.nvidia.com/en-us/security/report-vulnerability/).
 3. **Email:** Send vulnerability details to [psirt@nvidia.com](mailto:psirt@nvidia.com) and copy [aistore@nvidia.com](mailto:aistore@nvidia.com) for AIStore-specific coordination.
 
