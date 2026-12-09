@@ -815,8 +815,12 @@ func (t *target) checkObjVerb(r *http.Request, dpq *dpq) (ecode int, err error) 
 		return t._verifySigned(r, dpq)
 	}
 
-	// 3. signed T2T
-	debug.Assert(net == reqNetCtrl || net == reqNetData)
+	// 3. unmarked on the public net: neither a redirect nor T2T
+	if net == reqNetPub {
+		return http.StatusForbidden, errDirectTargetAccess
+	}
+
+	// 4. signed T2T
 	debug.AssertFunc(func() bool { return !hasRedirectMarker(dpq) })
 
 	return t.checkIntra(r, nil /*smap*/, false /*only primary*/, net)

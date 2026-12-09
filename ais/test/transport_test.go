@@ -24,6 +24,9 @@ import (
 
 func TestMalformedTransportHeader(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+	if tools.GetClusterConfig(t).Auth.IntraRequestAuthConfigured() {
+		t.Skip("cannot sign intra-cluster requests")
+	}
 	const hlen = 13*cos.SizeofI16 + 2*cos.SizeofI64
 	smap := tools.GetClusterMap(t, tools.RandomProxyURL(t))
 	target, err := smap.GetRandTarget()
