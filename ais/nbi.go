@@ -175,7 +175,11 @@ func (p *proxy) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bck
 		err = errP
 	}
 	if err != nil {
-		p.writeErr(w, r, err)
+		if err == errNotFound {
+			p.writeErr(w, r, err, http.StatusNotFound, Silent)
+		} else {
+			p.writeErr(w, r, err)
+		}
 		return
 	}
 	if nmiss > 0 {
@@ -321,6 +325,10 @@ func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
 			nlog.Warningln(action, "inventory", info.Name, "for bucket", bck.Cname(""), "[", err, "]")
 		}
 	}
+	if !found {
+		// discovery skips manifests with unreadable NBI metadata
+		found = hasNBI(bck, invName)
+	}
 	if err := fs.DestroyNBI(action, bck.Bucket(), invName); err != nil {
 		return err
 	}
@@ -328,4 +336,17 @@ func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
 		return cos.NewErrNotFoundFmt(nil, "inventory %q for bucket %s", invName, bck.Cname(""))
 	}
 	return nil
+}
+
+// check for a named manifest without reading its metadata
+// - any error other than not-exist counts as present (no false 404)
+func hasNBI(bck *meta.Bck, invName string) bool {
+	debug.Assert(invName != "")
+	sysBck, objName := meta.SysBckNBI().Bucket(), bck.SysObjName(invName)
+	for _, mi := range fs.GetAvail() {
+		if err := cos.Stat(mi.MakePathFQN(sysBck, fs.ObjCT, objName)); !cos.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }

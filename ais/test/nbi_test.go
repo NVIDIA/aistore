@@ -1571,6 +1571,31 @@ func TestInventoryReplace(t *testing.T) {
 		}
 	})
 
+	t.Run("rm-corrupted-version", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+		invName := "inv-rm-ver-" + cos.GenTie()
+		r.create(t, invName)
+		tassert.Fatalf(t, len(r.chunks(t, invName)) > 0, "inventory %q: expecting chunks", invName)
+		sysBck, objName := meta.SysBckNBI().Bucket(), r.sysObjName(t, invName)
+		for _, tsi := range tools.GetClusterMap(t, r.bp.URL).Tmap {
+			if tsi.InMaintOrDecomm() {
+				continue
+			}
+			fqn := fntlTargetFQN(t, r.bp, tsi, *sysBck, objName)
+			buf, err := fs.GetXattr(fqn, fs.XattrNBI)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(buf) > 0, "inventory %q: missing NBI metadata", invName)
+			buf[0]++ // unsupported version; the remaining metadata still unpacks
+			tassert.CheckFatal(t, fs.SetXattr(fqn, fs.XattrNBI, buf))
+		}
+
+		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		chunks := r.chunks(t, invName)
+		tassert.Fatalf(t, len(chunks) == 0, "inventory %q: %d chunks left after rm: %v", invName, len(chunks), chunks)
+		err := api.DestroyNBI(r.bp, r.m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "second rm of inventory %q: expecting 'not found', got: %v", invName, err)
+	})
+
 	t.Run("show-partly-corrupted", func(t *testing.T) {
 		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
 		invName := "inv-partly-" + cos.GenTie()
