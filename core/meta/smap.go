@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"slices"
@@ -785,15 +786,12 @@ func (m NodeMap) IDs() []string {
 	return ids
 }
 
-func (m NodeMap) ActiveMap() (clone NodeMap) {
-	clone = make(NodeMap, len(m))
-	for id, node := range m {
-		if node.InMaintOrDecomm() {
-			continue
-		}
-		clone[id] = node
-	}
-	return
+// return a clone without nodes in maintenance or being decommissioned
+// - non-nil unless m is nil (callers add nodes to the result)
+func (m NodeMap) ActiveMap() NodeMap {
+	clone := maps.Clone(m)
+	maps.DeleteFunc(clone, func(_ string, node *Snode) bool { return node.InMaintOrDecomm() })
+	return clone
 }
 
 func (m NodeMap) ActiveNodes() []*Snode {

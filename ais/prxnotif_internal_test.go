@@ -129,8 +129,11 @@ func TestNotifAbortActiveNotifiers(t *testing.T) {
 
 	p := &proxy{}
 	p.si = newSnode("primary", apc.Proxy)
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
 	p.svs.init()
 	smap := newSmap()
+	smap.Primary = p.si
+	smap.addProxy(p.si)
 	tsis := make([]*meta.Snode, 0, 4)
 	for i := range 4 {
 		tsi := newSnode("t"+strconv.Itoa(i), apc.Target)
@@ -388,6 +391,7 @@ func TestNotifRebPostRebLateReply(t *testing.T) {
 				snap := &core.Snap{ID: nl.UUID(), EndTime: time.Now(), AbortedX: true, AbortErr: "late abort"}
 				done = n.reconcilePulledStats(nl, t2, snap, true, true)
 			} else {
+				// bcastGetStats handles a late 404 under the listener lock.
 				nl.Lock()
 				done = n.markFinished(nl, t2, errors.New("late not-found"), true)
 				nl.Unlock()
