@@ -796,20 +796,27 @@ func TestNbiNoActiveTargets(t *testing.T) {
 	tassert.Fatalf(t, calls.Load() == 0, "unexpected target calls: %d", calls.Load())
 }
 
-// served pages, target calls, and entries fetched but never returned
+// served pages, cache hits, target calls, and entries fetched but never returned
 func TestNbiCounters(t *testing.T) {
 	c, calls := newTestNbiContext(t)
 	cnt := &c.p.pagecache.cnt
 	first, err := c.lsNBI()
 	tassert.CheckFatal(t, err)
 	tcalls := cnt.tcalls.Load()
-	tassert.Fatalf(t, cnt.pages.Load() == 1, "pages=%d", cnt.pages.Load())
+	tassert.Fatalf(t, cnt.pages.Load() == 1 && cnt.hits.Load() == 0, "pages=%d hits=%d", cnt.pages.Load(), cnt.hits.Load())
 	tassert.Fatalf(t, tcalls > 0 && tcalls == int64(calls.Load()), "tcalls=%d calls=%d", tcalls, calls.Load())
 
 	// replay: served, no target calls
 	_, err = c.lsNBI()
 	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, cnt.pages.Load() == 2 && cnt.tcalls.Load() == tcalls, "replay miscounted")
+	tassert.Fatalf(t, cnt.pages.Load() == 2 && cnt.hits.Load() == 1 && cnt.tcalls.Load() == tcalls, "replay miscounted")
+
+	// next page: merged from cached pages without any target calls
+	c.lsmsg.ContinuationToken = first.ContinuationToken
+	_, err = c.lsNBI()
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, cnt.tcalls.Load() == tcalls, "next page called targets: tcalls=%d", cnt.tcalls.Load())
+	tassert.Fatalf(t, cnt.pages.Load() == 3 && cnt.hits.Load() == 2, "pages=%d hits=%d", cnt.pages.Load(), cnt.hits.Load())
 
 	// unexpected token: reset discards whatever remains cached
 	cached := c.p.pagecache.m[c.lsmsg.UUID]
@@ -912,6 +919,7 @@ func TestPageCacheAbortScope(t *testing.T) {
 	}
 	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.idle.Len() == 0, "idle terminated listings were not removed")
 	tassert.Fatalf(t, pgc.cnt.discarded.Load() == 3, "discarded=%d", pgc.cnt.discarded.Load())
+	tassert.Fatalf(t, pgc.cnt.evicted.Load() == 0 && pgc.cnt.expired.Load() == 0, "terminated listings counted as evicted or expired")
 
 	cached := pgc.get("a3", &bckA)
 	cached.mu.Lock()
@@ -1087,6 +1095,7 @@ func TestPageCacheLifetime(t *testing.T) {
 	putTestPageCache(pgc, next)
 	putTestPageCache(pgc, queued)
 	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "evicted listing was retained")
+	tassert.Fatalf(t, pgc.cnt.evicted.Load() == 1, "evicted=%d", pgc.cnt.evicted.Load())
 	replacement := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, replacement != active, "evicted listing was reused")
 	putTestPageCache(pgc, replacement)
@@ -1095,6 +1104,21 @@ func TestPageCacheLifetime(t *testing.T) {
 	tassert.Fatalf(t, pgc.m["active"] == replacement, "freshly released listing expired")
 	pgc.housekeep(mono.NanoTime() + int64(2*pgc.tunables.idle))
 	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "idle listing did not expire")
+	tassert.Fatalf(t, pgc.cnt.expired.Load() == 1 && pgc.cnt.evicted.Load() == 1,
+		"expired=%d evicted=%d", pgc.cnt.expired.Load(), pgc.cnt.evicted.Load())
+
+	pgc.tunables.evict = 1
+	for _, uuid := range []string{"old1", "old2"} {
+		old := pgc.get(uuid, &cmn.Bck{})
+		old.tgts = []*pgcT{{bytes: 4 * cos.KiB}}
+		putTestPageCache(pgc, old)
+	}
+	released := pgc.get("released", &cmn.Bck{})
+	pgc.tunables.limit = 2 * released.memSize()
+	putTestPageCache(pgc, released)
+	tassert.Fatalf(t, pgc.m["old1"] == nil && pgc.m["old2"] != nil && pgc.m["released"] == nil,
+		"expected old1 trimmed and released refused")
+	tassert.Fatalf(t, pgc.cnt.evicted.Load() == 3, "evicted=%d", pgc.cnt.evicted.Load())
 }
 
 // caller holds cached.mu; use deterministic memory samples for admission tests
@@ -1181,5 +1205,18 @@ func TestPageCacheLogDue(t *testing.T) {
 	tassert.Fatalf(t, !logDue(now+int64(ival)-1), "logged before interval elapsed")
 	tassert.Fatalf(t, logDue(now+int64(ival)), "change not logged after interval")
 	tassert.Fatalf(t, !logDue(now+int64(time.Hour)), "unchanged stats logged")
-	tassert.Fatalf(t, strings.HasPrefix(stats.String(), "page-cache[pages=2 tcalls=0 discarded=0 "), "unexpected %s", stats.String())
+
+	pgc := newTestPageCache()
+	pgc.cnt.pages.Store(2)
+	pgc.cnt.hits.Store(1)
+	pgc.cnt.tcalls.Store(3)
+	pgc.cnt.discarded.Store(4)
+	pgc.cnt.evicted.Store(5)
+	pgc.cnt.expired.Store(6)
+	pgc.bytes, pgc.cost.peak, pgc.cost.kibs = 8, 9, 10
+	pgc.mu.Lock()
+	stats = pgc.snapshot()
+	pgc.mu.Unlock()
+	const line = "page-cache[pages=2 hits=1 tcalls=3 discarded=4 evicted=5 expired=6 listings=0 bytes=8 peak=9 kib-sec=10]"
+	tassert.Fatalf(t, stats.String() == line, "unexpected %s", stats.String())
 }

@@ -374,13 +374,16 @@ Idle listings become eligible for expiration after three times `lso.idle_time` s
 The owner proxy logs a summary line from housekeeping when values change, at most once per log.stats_time (3 minutes by default), or at most once per one tenth of it at verbosity 5 or higher (or with ais in log.modules):
 
 ```
-page-cache[pages=35 tcalls=18 discarded=28000 listings=0 bytes=0 peak=4795959 kib-sec=480324]
+page-cache[pages=15 hits=14 tcalls=6 discarded=0 evicted=0 expired=1 listings=0 bytes=0 peak=39637 kib-sec=259]
 ```
 
 * `pages`: client pages served, including retried pages replayed from the cache.
+* `hits`: pages served from the cache only, without target calls.
 * `tcalls`: actual list requests sent to targets, including probes and optional refills. For a fixed active target count, compare with `pages` × targets as the cost without the cache. The difference can be negative for short or abandoned listings.
 
-* `discarded`: fetched entries never returned, counted on reset or eviction, including partial output abandoned after a later refill fails. Dropping a retained replay copy does not count entries already returned to the client.
+* `discarded`: fetched entries never returned, counted on reset or removal (evicted, expired, or terminated), including partial output abandoned after a later refill fails. Dropping a retained replay copy does not count entries already returned to the client.
+* `evicted`: listings removed to free memory before their idle time passed. The next page of an evicted listing calls all active targets again from the client's continuation token.
+* `expired`: idle listings removed after the idle time, including EOF and abandoned listings. Listings terminated by a stop or by a terminal invalidation (see [Proxy cache lifecycle](#proxy-cache-lifecycle)) are not counted as `evicted` or `expired`.
 * `listings`, `bytes`, `peak`: cached listings (active, idle, at EOF, or terminated), current and peak accounted memory.
 * `kib-sec`: accounted memory integrated over time, in KiB × seconds. The increase between two samples divided by elapsed seconds gives average accounted KiB over that interval.
 

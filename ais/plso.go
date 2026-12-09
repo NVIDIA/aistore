@@ -810,6 +810,7 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 			page := &cmn.LsoRes{UUID: lsmsg.UUID, Entries: slices.Clone(cached.prev.entries), Flags: cached.flags()}
 			page.ContinuationToken = cached.cursor
 			cached.cnt.pages.Inc()
+			cached.cnt.hits.Inc()
 			return page, nil
 		}
 		cached.reset(c.smap, token) // same input token, different page size
@@ -825,7 +826,7 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 	}
 
 	c.cached = cached
-	out, err := c.nbiPage(want)
+	out, hit, err := c.nbiPage(want)
 
 	// discard late refill results and partial output of a terminated listing
 	if cause := p.pagecache.terminated(cached); cause != nil {
@@ -855,27 +856,33 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 		cached.prev.bytes += pgcEntrySize(en)
 	}
 	cached.cnt.pages.Inc()
+	if hit {
+		cached.cnt.hits.Inc()
+	}
 	return page, nil
 }
 
 // next page: merge cached pages; refill targets that have nothing cached
 // on refill failure, return partial output for discard accounting
-func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, error) {
+// hit when no target was called
+func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, bool, error) {
 	cached := c.cached
 	out := make(cmn.LsoEntries, 0, min(want, pgcAutoPage))
 	cached.working = int64(cap(out)) * pgcPtrSize
 	defer func() { cached.working = 0 }()
+	hit := true
 	for {
 		if exhausted := cached.exhausted(); len(exhausted) > 0 {
+			hit = false
 			if err := c.nbiRefill(exhausted); err != nil {
-				return out, err
+				return out, false, err
 			}
 			continue // (a target may return nothing and be done)
 		}
 		cut, all := cached.cut()
 		out = cached.merge(out, want, cut, all)
 		if len(out) >= want || all {
-			return out, nil
+			return out, hit, nil
 		}
 	}
 }

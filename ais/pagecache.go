@@ -64,8 +64,7 @@ import (
 // TODO:
 // 1. support lookup by bucket and inventory
 // 2. avoid the broadcast to all proxies
-// 3. observability: consider cache-only pages, refills, eviction reasons, and/or
-//    target-global count of all in-flight requests
+// 3. observability: consider target-global count of all in-flight requests
 // 4. performance: read-ahead (background refill when plenty of memory)
 // 5. housekeeping: review forced GC; optimize
 // 6. stress testing
@@ -158,13 +157,17 @@ type (
 	// benefit (and wasted work), outside pgc.mu
 	pgcCounters struct {
 		pages     atomic.Int64 // pages served, including replays
+		hits      atomic.Int64 // pages served without calling targets
 		tcalls    atomic.Int64 // target calls (refills)
-		discarded atomic.Int64 // entries fetched and never returned (reset, eviction)
+		discarded atomic.Int64 // entries fetched and never returned (reset, removal)
+		evicted   atomic.Int64 // listings removed to free memory
+		expired   atomic.Int64 // idle listings removed after the idle time
 		logged    cos.StatsLog[pgcStats]
 	}
 	pgcStats struct {
-		pages, tcalls, discarded    int64
-		listings, bytes, peak, kibs int64
+		pages, hits, tcalls, discarded int64
+		evicted, expired               int64
+		listings, bytes, peak, kibs    int64
 	}
 
 	pgcHeap []*pgcT
@@ -219,9 +222,13 @@ func (pgc *pgc) put(cached *pgcXact, size int64) {
 	cached.lsoReqs--
 	cached.atime = now
 	if cached.lsoReqs == 0 {
-		if cached.evict || cached.cause != nil {
+		switch {
+		case cached.cause != nil:
 			pgc.remove(cached)
-		} else {
+		case cached.evict:
+			pgc.cnt.evicted.Inc()
+			pgc.remove(cached)
+		default:
 			cached.idle = pgc.idle.PushBack(cached)
 		}
 	}
@@ -229,6 +236,7 @@ func (pgc *pgc) put(cached *pgcXact, size int64) {
 	pgc.trim(now, grade)
 	// refuse new retention if a bounded eviction pass could not make room
 	if pgc.over(grade) && cached.lsoReqs == 0 && pgc.m[cached.uuid] == cached {
+		pgc.cnt.evicted.Inc()
 		pgc.remove(cached)
 	}
 	pgc.mu.Unlock()
@@ -464,7 +472,12 @@ func (pgc *pgc) trimTo(now, limit int64) (more bool) {
 		if cached == nil {
 			return false
 		}
-		if pgc.bytes <= limit && !cached.expired(now, pgc.tunables.idle) {
+		switch {
+		case cached.expired(now, pgc.tunables.idle):
+			pgc.cnt.expired.Inc()
+		case pgc.bytes > limit:
+			pgc.cnt.evicted.Inc()
+		default:
 			return false
 		}
 		pgc.remove(cached)
@@ -798,20 +811,24 @@ func (h *pgcHeap) Pop() any {
 
 // under pgc.mu
 func (pgc *pgc) snapshot() pgcStats {
+	hits := pgc.cnt.hits.Load()
+	pages := pgc.cnt.pages.Load()
+	debug.Assert(hits <= pages, hits, " vs ", pages)
 	return pgcStats{
-		pages: pgc.cnt.pages.Load(), tcalls: pgc.cnt.tcalls.Load(), discarded: pgc.cnt.discarded.Load(),
+		pages: pages, hits: hits, tcalls: pgc.cnt.tcalls.Load(), discarded: pgc.cnt.discarded.Load(),
+		evicted: pgc.cnt.evicted.Load(), expired: pgc.cnt.expired.Load(),
 		listings: int64(len(pgc.m)), bytes: pgc.bytes, peak: pgc.cost.peak, kibs: int64(pgc.cost.kibs),
 	}
 }
 
 // pgcStats.String() order
 var pgcStatNames = [...]string{
-	"pages", "tcalls", "discarded", "listings", "bytes", "peak", "kib-sec",
+	"pages", "hits", "tcalls", "discarded", "evicted", "expired", "listings", "bytes", "peak", "kib-sec",
 }
 
 func (s *pgcStats) String() string {
 	vals := [len(pgcStatNames)]int64{
-		s.pages, s.tcalls, s.discarded, s.listings, s.bytes, s.peak, s.kibs,
+		s.pages, s.hits, s.tcalls, s.discarded, s.evicted, s.expired, s.listings, s.bytes, s.peak, s.kibs,
 	}
 	return cos.StatsLine("page-cache", pgcStatNames[:], vals[:])
 }
