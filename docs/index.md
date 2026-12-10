@@ -26,8 +26,8 @@ AIS consistently shows [balanced I/O distribution and linear scalability](https:
 * ✅ **kTLS Transmit Offload:** Offload HTTPS record encryption to the Linux kernel or capable NICs, allowing eligible object GETs to use `sendfile(2)` and skip the copy through user space. Enabled by default for HTTPS targets in v5.2, with automatic fallback to user-space TLS. See [kTLS transmit offload](/docs/https.md#ktls-transmit-offload).
 * ✅ **Monitoring:** Comprehensive observability with integrated Prometheus metrics, Grafana dashboards, detailed logs with configurable verbosity, and CLI-based performance tracking for complete cluster visibility and troubleshooting. See [AIStore Observability](/docs/monitoring-overview.md) for details.
 * ✅ **Chunked Objects:** High-performance chunked object representation, with independently retrievable chunks and checksum-protected manifests. Supports rechunking, parallel reads, and seamless integration with [Get-Batch](/docs/get_batch.md), [blob-downloader](/docs/blob_downloader.md), and multipart uploads to supported cloud backends.
-* ✅ **JWT Authentication and Authorization:** [Validates request JWTs](/docs/auth_validation.md) to provide cluster- and bucket-level access control using static keys or dynamic OIDC issuer JWKS lookup.
-* ✅ **Intra-Cluster Request Signing:** Per-node Ed25519 identities sign and verify intra-cluster requests, signed redirects, and transport streams, with verifying keys distributed through the cluster map (v5.1+, when `auth.intra_cluster.request_auth` is enabled; see [authentication boundaries](/docs/auth_validation.md#authentication-boundaries)).
+* ✅ **JWT Authentication and Authorization:** [Validates request JWTs](/docs/auth.md#ii-client-authentication-and-authorization) to provide cluster- and bucket-level access control using static keys or dynamic OIDC issuer JWKS lookup.
+* ✅ **Intra-Cluster Request Signing:** Per-node Ed25519 identities sign and verify intra-cluster requests, signed redirects, and transport streams, with verifying keys distributed through the cluster map (v5.1+, when `auth.intra_cluster.request_auth` is enabled; see [authentication boundaries](/docs/auth.md#authentication-boundaries)).
 * ✅ **Load-Aware Throttling:** Dynamic request throttling based on a multi-dimensional load vector (CPU, memory, disk, file descriptors, goroutines) to protect AIS clusters under stress.
 * ✅ **Unified Namespace:** Attach AIS clusters together to provide unified access to datasets across independent clusters, allowing users to reference shared buckets with cluster-specific identifiers.
 * ✅ **Turn-key Cache:** Per-bucket configurable LRU-based cache with eviction thresholds and storage capacity watermarks.
@@ -51,7 +51,7 @@ NAME:
 ...
 ```
 
-> The feature set continues to grow and also includes: [shard index](/docs/shard_index.md); [placement weights](/docs/placement.md) (experimental); [native bucket inventory (NBI)](/docs/nbi.md); [blob-downloader](/docs/blob_downloader.md); [AuthN - authentication and authorization server](/docs/authn.md); runtime management of [TLS certificates](/docs/cli/x509.md); full support for [adding/removing nodes at runtime](/docs/lifecycle_node.md); adaptive [rate limiting](/docs/rate_limit.md); and more.
+> The feature set continues to grow and also includes: [shard index](/docs/shard_index.md); [placement weights](/docs/placement.md) (experimental); [native bucket inventory (NBI)](/docs/nbi.md); [blob-downloader](/docs/blob_downloader.md); [AuthN - authentication and authorization server](/docs/auth.md#iv-authn-service); runtime management of [TLS certificates](/docs/cli/x509.md); full support for [adding/removing nodes at runtime](/docs/lifecycle_node.md); adaptive [rate limiting](/docs/rate_limit.md); and more.
 
 > For the original **white paper** and design philosophy, please see [AIStore Overview](/docs/overview.md), which also includes high-level block diagram, terminology, APIs, CLI, and more.
 > For our 2024 KubeCon presentation, please see [AIStore: Enhancing petascale Deep Learning across Cloud backends](https://www.youtube.com/watch?v=N-d9cbROndg).
@@ -154,7 +154,7 @@ Let others know your project is powered by high-performance AI storage:
 * [Performance](/docs/performance.md) and [CLI: performance](/docs/cli/performance.md)
 * [Host Tuning Playbooks](https://github.com/NVIDIA/ais-k8s/tree/main/playbooks/host-config)
 * [CLI Reference](/docs/cli.md)
-* [Authentication](/docs/authn.md)
+* [Authentication and Authorization](/docs/auth.md)
 * [Production Deployment: Kubernetes Operator, Ansible Playbooks, Helm Charts, Monitoring](https://github.com/NVIDIA/ais-k8s)
 
 ### How to find information

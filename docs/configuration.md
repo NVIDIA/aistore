@@ -531,7 +531,7 @@ The `net` section requires a restart to take effect (see [Changing configuration
 | **Networking** | Configure distinct public and intra-cluster listeners (required as of v5.0); use separate physical networks or VLANs where the workload justifies it. See [Networking](/docs/networking.md). |
 | **Storage** | Use one local filesystem per mountpath and verify extended-attribute support. See [Getting started: prerequisites](/docs/getting_started.md#prerequisites). |
 | **Filesystem health** | Keep FSHC enabled unless you have a specific reason not to; tune its thresholds for the storage environment. See [FSHC](/docs/fshc.md). |
-| **TLS and authentication** | Configure public and intra-cluster TLS deliberately; configure token validation when authentication is enabled. See [HTTPS](/docs/https.md) and [Token validation](/docs/auth_validation.md). |
+| **TLS and authentication** | Configure public and intra-cluster TLS deliberately; configure token validation when authentication is enabled. See [HTTPS](/docs/https.md) and [Token validation](/docs/auth.md#ii-client-authentication-and-authorization). |
 | **Backends** | Enable only the providers you need; manage credentials through the environment's secret mechanism. See [Backend providers](/docs/providers.md). |
 | **Slow clients and backends** | Covered GET paths enforce write and read deadlines in both directions: a minimum transfer rate of 64 KiB/s per window by default. Raise the window (`timeout.send_file_time`) for legitimate slow transfers and pauses. See [Minimum transfer rate](#minimum-transfer-rate). |
 | **Memory** | Size `memsys` for the actual node. Never copy its settings between a development box and a production target. |
@@ -791,7 +791,7 @@ Coverage for any configuration change should include:
 - [AIStore HTTP API](/docs/http_api.md)
 - [AIStore Networking Model](/docs/networking.md)
 - [HTTPS and TLS](/docs/https.md)
-- [Authentication and token validation](/docs/auth_validation.md)
+- [Authentication and token validation](/docs/auth.md#ii-client-authentication-and-authorization)
 - [Mountpaths and storage CLI](/docs/cli/storage.md#mountpath-and-disk-management)
 - [Filesystem Health Checker](/docs/fshc.md)
 - [Backend providers](/docs/providers.md)

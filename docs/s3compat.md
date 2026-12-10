@@ -186,7 +186,7 @@ In terms of tradeoffs:
 
 CopyObject uses the destination bucket and object in the request path and the URL-encoded source in `x-amz-copy-source`, in the form `[/]bucket/object`. Preserve the source header when following the redirect.
 
-The proxy checks GET access to the source bucket and PUT access to the destination bucket. With `auth.intra_cluster.request_auth` enabled, the redirect signature also binds the source bucket. See [Authentication Boundaries](/docs/auth_validation.md#authentication-boundaries) for configuration and [Upgrade Notes](/docs/relnotes/5.2.md#signed-s3-copyobject-redirects) for rolling-upgrade compatibility.
+The proxy checks GET access to the source bucket and PUT access to the destination bucket. With `auth.intra_cluster.request_auth` enabled, the redirect signature also binds the source bucket. See [Authentication Boundaries](/docs/auth.md#authentication-boundaries) for configuration and [Upgrade Notes](/docs/relnotes/5.2.md#signed-s3-copyobject-redirects) for rolling-upgrade compatibility.
 
 Version-specific copies (`?versionId=...` in the source header) are unsupported and return HTTP 501 (`NotImplemented`). Empty version IDs, unsupported source-header query parameters, and consecutive slashes in the source return HTTP 400 (`InvalidArgument`).
 
@@ -674,6 +674,6 @@ Boto3 can request parallel (blob) download of large cold objects by adding the `
 
 * [Backend Providers](/docs/terminology.md#backend-provider)
 * [AIS CLI reference](/docs/cli.md)
-* [Auth & ACL](/docs/authn.md)
+* [Auth & ACL](/docs/auth.md)
 * [Python SDK](https://github.com/NVIDIA/aistore/tree/main/python/aistore)
 * [Boto3 compatibility](https://docs.nvidia.com/aistore/api-reference/python/aistore/botocore_patch)

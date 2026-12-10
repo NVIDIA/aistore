@@ -933,7 +933,7 @@ ais evict s3://bucket --template "temp-{0..999}.dat"
 
 Bucket access is controlled by a 64-bit `access` property. Bits map to operations:
 
-> **Note**: When [enabled](/docs/authn.md), access permissions are enforced by AIS and apply to both local and backend operations; misconfiguration can block cold GETs or deletes. See [version 4.1 release notes](https://github.com/NVIDIA/aistore/releases/tag/v1.4.1#authentication-and-security) for additional pointers on the topics of authentication and security.
+> **Note**: When [enabled](/docs/auth.md), access permissions are enforced by AIS and apply to both local and backend operations; misconfiguration can block cold GETs or deletes. See [version 4.1 release notes](https://github.com/NVIDIA/aistore/releases/tag/v1.4.1#authentication-and-security) for additional pointers on the topics of authentication and security.
 
 | Operation | Bit | Hex |
 |-----------|-----|-----|
@@ -960,7 +960,7 @@ ais bucket props set ais://data access=0xFFFFFFFFFFFFFFEF
 | `ro` | Read-only (GET + HEAD) |
 | `rw` | Full access (default) |
 
-> See also: [Authentication and Access Control](/docs/authn.md)
+> See also: [Authentication and Access Control](/docs/auth.md)
 
 ---
 
@@ -1218,6 +1218,6 @@ What starts as a logical identifier in `ais create s3://#prod/bucket` ends up as
 * [Configuration](/docs/configuration.md)
 * [CLI: Bucket Commands](/docs/cli/bucket.md)
 * [CLI: AWS Profiles and Endpoints](/docs/cli/aws_profile_endpoint.md)
-* [Authentication](/docs/authn.md)
+* [Authentication](/docs/auth.md)
 * [Out-of-Band Updates](/docs/out_of_band.md)
 * [Troubleshooting AIStore](/docs/troubleshooting.md)

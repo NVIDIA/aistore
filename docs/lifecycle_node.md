@@ -620,5 +620,5 @@ During rebalance, the cluster remains fully operational: users can read and writ
 
 * [CLI: cluster management commands](/docs/cli/cluster.md)
 * [Global Rebalance](/docs/rebalance.md)
-* [AuthN](/docs/authn.md)
+* [AuthN](/docs/auth.md#iv-authn-service)
 * [AIS on Kubernetes deployment: playbooks](https://github.com/NVIDIA/ais-k8s/tree/main/playbooks)

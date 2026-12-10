@@ -141,8 +141,7 @@ Use this page as a quick orientation and navigation map:
 ### Security and protocols
 
 - [Feature flags](/docs/feature_flags.md)
-- [AuthN service and access control](/docs/authn.md)
-- [Authentication validation](/docs/auth_validation.md)
+- [Authentication and Authorization](/docs/auth.md)
 - [MessagePack protocol](/docs/msgp.md)
 - [Idle connections](/docs/idle_connections.md)
 

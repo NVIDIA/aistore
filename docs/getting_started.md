@@ -97,7 +97,7 @@ Use the path that matches what you want to do first:
 | Exercise AIS in local Kubernetes | [Kubernetes deployment chooser](/docs/kubernetes.md) | Use `deploy/dev/k8s` for KinD or Minikube development and testing. |
 | Plan a production Kubernetes deployment | [Kubernetes deployment chooser](/docs/kubernetes.md) | Follow the dedicated ais-k8s operator and prerequisite guides. |
 | Run a small container smoke test | [Minimal Compose deployment](#minimal-compose-deployment) | One proxy and target, no TLS or AuthN; not the primary maintained path or a production deployment. |
-| Connect an application or configure production authentication | [Python first-object guide](/docs/python_sdk.md) and [authentication validation](/docs/auth_validation.md) | Set `AIS_ENDPOINT` for your deployment: `http://localhost:8080` for default local playground or `http://localhost:51080` for default Compose. |
+| Connect an application or configure production authentication | [Python first-object guide](/docs/python_sdk.md) and [authentication validation](/docs/auth.md#ii-client-authentication-and-authorization) | Set `AIS_ENDPOINT` for your deployment: `http://localhost:8080` for default local playground or `http://localhost:51080` for default Compose. |
 
 ## Quick Start
 
@@ -788,7 +788,7 @@ $ TAGS="aws azure gcp debug" make node
 $ TAGS="nethttp debug" make node
 ```
 
-In addition, to build [AuthN](/docs/authn.md), [CLI](/docs/cli.md), and/or [aisloader](/docs/aisloader.md), run:
+In addition, to build [AuthN](/docs/auth.md#iv-authn-service), [CLI](/docs/cli.md), and/or [aisloader](/docs/aisloader.md), run:
 
 * `make authn`
 * `make cli`

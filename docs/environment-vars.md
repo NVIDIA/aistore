@@ -280,7 +280,7 @@ AIStore Authentication Server (**AuthN**) provides secure access control to AISt
 
 A single AuthN service can support multiple AIS clusters, with no fixed limit.
 
-The following variables can be used to configure deployment scripts and [validation of tokens](/docs/auth_validation.md) in AIStore:
+The following variables can be used to configure deployment scripts and [validation of tokens](/docs/auth.md#ii-client-authentication-and-authorization) in AIStore:
 
 | Variable                     | Default Value    | Description                                                                              |
 |------------------------------|------------------|------------------------------------------------------------------------------------------|
@@ -290,7 +290,7 @@ The following variables can be used to configure deployment scripts and [validat
 | `AIS_AUTHN_PUBLIC_KEY`       | `""`             | RSA public key (PEM or base64 DER) for verifying tokens signed by AuthN                  |
 | `AIS_AUTHN_ALLOWED_ISS`      | `""`             | Comma-separated list of allowed OIDC issuer URLs for token validation (deploy scripts)   |
 
-For configuring the AuthN service and clients, see the [AuthN Environment Variables](/docs/authn.md#environment-configuration).
+For configuring the AuthN service and clients, see the [AuthN Environment Variables](/docs/auth.md#environment-configuration).
 
 When AuthN is disabled (i.e., not used), the respective `ais config` command will show something like:
 
@@ -316,8 +316,8 @@ Notice: this command is executed on the AIStore cluster, not AuthN.
 
 See also:
 
-* [AIS token validation](/docs/auth_validation.md)
-* [AIS AuthN server](/docs/authn.md)
+* [AIS token validation](/docs/auth.md#ii-client-authentication-and-authorization)
+* [AIS AuthN server](/docs/auth.md#iv-authn-service)
 * [AIS AuthN server: CLI management](/docs/cli/auth.md)
 
 ## References

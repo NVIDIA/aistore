@@ -79,7 +79,7 @@ For details and background, please see the [downloader's own readme](/docs/downl
 
 ## Permissions
 
-With client authentication enabled, listing jobs, querying status, stopping a job, and removing its record require cluster-wide `ADMIN` access. Bucket read/write permissions alone are insufficient. A non-admin caller may be able to start a download into an authorized destination bucket but cannot monitor or manage that job; CLI options such as `--wait` and `--progress` also query status and therefore require admin access. See [AuthN permissions](/docs/authn.md#permissions).
+With client authentication enabled, listing jobs, querying status, stopping a job, and removing its record require cluster-wide `ADMIN` access. Bucket read/write permissions alone are insufficient. A non-admin caller may be able to start a download into an authorized destination bucket but cannot monitor or manage that job; CLI options such as `--wait` and `--progress` also query status and therefore require admin access. See [AIS permissions](/docs/auth.md#permissions).
 
 ## Start download job
 

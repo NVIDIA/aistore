@@ -1,6 +1,6 @@
 For quick getting-started (local-playground) session _and_ in-depth overview, please refer to:
 
-* [AIS AuthN documentation](/docs/authn.md).
+* [AIS AuthN documentation](/docs/auth.md#iv-authn-service).
 
 > Note: AuthN is currently in beta.
 
@@ -31,7 +31,7 @@ For quick getting-started (local-playground) session _and_ in-depth overview, pl
 
 ## User Account and Access management
 
-[AuthN](/docs/authn.md) is an AIS authorization server that can be deployed to manage user access to one or more AIS clusters.
+[AuthN](/docs/auth.md#iv-authn-service) is an AIS authorization server that can be deployed to manage user access to one or more AIS clusters.
 
 All commands (except `logout`) send requests to AuthN URL defined in the AIS CLI configuration file.
 Configuration can be overridden with environment variable `AIS_AUTHN_URL`, e.g., `AIS_AUTHN_URL=http://10.0.0.20:52001 ais auth add ...`.
@@ -334,7 +334,7 @@ After successful login, the user's token is saved to CLI configuration directory
 
 Subsequent `ais` commands automatically load and use the token for requests to the AIS cluster.
 The saved token can be used by other applications, like `curl`.
-Please see [AuthN documentation](/docs/authn.md) for how to use AuthN API directly.
+Please see [AuthN documentation](/docs/auth.md#iv-authn-service) for how to use AuthN API directly.
 
 By default, the AuthN token expiration is 24 hours.
 Use option `-e` or `--expire` to generate a token with custom expiration time.

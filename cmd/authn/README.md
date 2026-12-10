@@ -7,4 +7,4 @@ Currently supported token signing methods:
 - Asymmetric RSA-256 keys
 
 
-Further details at [AuthN documentation](/docs/authn.md).
+Further details at [AuthN documentation](/docs/auth.md#iv-authn-service).

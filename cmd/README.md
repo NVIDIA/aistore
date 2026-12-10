@@ -17,7 +17,7 @@
 | `cmd/aisnode` | `aisnode` | AIS node (gateway or target) binary | |
 | `cmd/aisnodeprofile` | `aisnode` | ... with profiling enabled | |
 | `cmd/aisinit` | `aisinit` | Kubernetes init container: generates `aisnode` config from pod environment (DNS, hostnames, networking mode) | [aisinit](https://github.com/NVIDIA/aistore/blob/main/cmd/aisinit/README.md) |
-| `cmd/authn` | `authn` | Standalone server providing token-based secure access to AIS clusters | [AuthN](/docs/authn.md) |
+| `cmd/authn` | `authn` | Standalone server providing token-based secure access to AIS clusters | [AuthN](/docs/auth.md#iv-authn-service) |
 | `cmd/xmeta` | `xmeta` | Utility to inspect, extract, format, and (in limited cases) edit internal AIS metadata structures (cluster map, bucket metadata, etc.) | [xmeta](https://github.com/NVIDIA/aistore/blob/main/cmd/xmeta/README.md) |
 
 **NOTE**: installed CLI executable is named `ais`.

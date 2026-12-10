@@ -68,7 +68,7 @@ JWT signatures are validated only by a public key that cannot be used to sign ne
 
 AuthN also now supports encrypting the private key locally with a passphrase so it's never unprotected on disk even within the service.
 
-See [RSA Signing](https://github.com/NVIDIA/aistore/blob/main/docs/authn.md#rsa-signing) in the AuthN docs for more details.
+See [RSA Signing](https://github.com/NVIDIA/aistore/blob/main/docs/auth.md#rsa-signing) in the AuthN docs for more details.
 
 ---
 
@@ -91,7 +91,7 @@ Any AIS cluster deployment would need to inject the generated public key into it
 OIDC issuer lookup solves all of this by validating JWTs with a cached set of keys from trusted issuers. 
 Instead of checking a JWT signature with a static public key, AIS uses the `iss` and `kid` claims from the JWT to look up the associated public key.
 
-AIS itself has supported the concept of [OIDC issuer discovery](https://github.com/NVIDIA/aistore/blob/main/docs/auth_validation.md#oidc-lookup) since version 4.1, but this was restricted to 3rd-party JWT issuers, which needed additional configuration to support the custom JWT format for AIS access.
+AIS itself has supported the concept of [OIDC issuer discovery](https://github.com/NVIDIA/aistore/blob/main/docs/auth.md#oidc-lookup) since version 4.1, but this was restricted to 3rd-party JWT issuers, which needed additional configuration to support the custom JWT format for AIS access.
 
 This update brings that functionality to the native AIStore AuthN service, offering much better security and simplified deployment compared to the previous approach of symmetric, static signing keys.
 
@@ -105,7 +105,7 @@ In the case of AuthN, it represents an encoded RSA public key with some extra me
 
 This JWK set (JWKS) is then cached on the AIStore proxies, where the keys are used to validate JWT signatures.
 
-Below is a diagram showing the full flow; see the [AuthN docs](https://github.com/NVIDIA/aistore/blob/main/docs/authn.md#oidc-issuer) for more implementation details.
+Below is a diagram showing the full flow; see the [AuthN docs](https://github.com/NVIDIA/aistore/blob/main/docs/auth.md#oidc-issuer) for more implementation details.
 
 ![OIDC Issuer flow](/assets/rsa_and_oidc/OIDC_issuer.png)
 
@@ -255,8 +255,8 @@ Follow our progress on the [main AIStore repo](https://github.com/NVIDIA/aistore
 ## References
 
 __AIStore Authentication__
-- [AuthN Documentation](https://github.com/NVIDIA/aistore/blob/main/docs/authn.md)
-- [AIS Auth Validation](https://github.com/NVIDIA/aistore/blob/main/docs/auth_validation.md)
+- [AuthN Documentation](https://github.com/NVIDIA/aistore/blob/main/docs/auth.md#iv-authn-service)
+- [AIS Auth Validation](https://github.com/NVIDIA/aistore/blob/main/docs/auth.md#ii-client-authentication-and-authorization)
 - [AIS Auth CLI](https://github.com/NVIDIA/aistore/blob/main/docs/cli/auth.md)
 - [ais-k8s Local Deployment](https://github.com/NVIDIA/ais-k8s/tree/main/local)
 - [AuthN in K8s docs](https://github.com/NVIDIA/ais-k8s/blob/main/docs/authn.md)

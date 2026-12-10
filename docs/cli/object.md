@@ -1385,7 +1385,7 @@ See above.
 
 Promote reads only from the `/var/lib/ais/promote` directory on targets.
 A system administrator populates that directory.
-See [AuthN documentation](/docs/authn.md#promote) for the associated ACLs.
+See [Promote permissions](/docs/auth.md#promote) for the associated ACLs.
 
 ## Promote a single file
 

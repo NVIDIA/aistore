@@ -207,7 +207,7 @@ For these and similar use cases we have [AIS Downloader](/docs/downloader.md) - 
 
 AIS can also `promote` files and directories to objects.
 Sources must be under `/var/lib/ais/promote` on the target.
-See the [authn documentation](/docs/authn.md#promote) for more details on access restrictions.
+See the [Promote permissions](/docs/auth.md#promote) for more details on access restrictions.
 
 The operation entails synchronous or asynchronous massively-parallel copying from:
 

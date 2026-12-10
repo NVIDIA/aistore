@@ -135,7 +135,7 @@ ais://.sys-inventory
 
 It is created automatically on the first inventory creation request. There is no need to create it manually.
 
-Creating an inventory requires admin permissions. When AIStore is deployed with the [Authentication Server (AuthN)](/docs/authn.md), the operation requires `admin` [permissions](/docs/authn.md#permissions). Clusters without AuthN do not enforce this check.
+When client authentication is enabled, inventory creation is subject to the [AIS permissions](/docs/auth.md#operations-with-additional-requirements), regardless of whether tokens come from AuthN or an external issuer.
 
 ```console
 $ ais ls ais://.sys-inventory

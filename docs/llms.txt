@@ -44,6 +44,6 @@
 - [Blob Downloader](https://aistore.nvidia.com/docs/blob_downloader): Chunked parallel downloads of large remote objects
 - [Get-Batch](https://aistore.nvidia.com/docs/get_batch): Bulk object retrieval for training data pipelines
 - [Networking](https://aistore.nvidia.com/docs/networking): Multi-homing, network separation, IPv6
-- [Authentication](https://aistore.nvidia.com/docs/authn): AuthN server for user/token management
+- [Authentication and Authorization](https://aistore.nvidia.com/docs/auth): Client authentication, intra-cluster signing, node admission, and the optional AuthN service
 - [Environment Variables](https://aistore.nvidia.com/docs/environment-vars): Runtime configuration reference
 - [Troubleshooting](https://aistore.nvidia.com/docs/troubleshooting): Diagnostics and common solutions

@@ -61,11 +61,11 @@ With either setting disabled, the following is expected, documented behavior:
   - nodes accept intra-cluster control requests based on unauthenticated sender headers - cluster metadata (metasync), elections, node configuration, mountpaths
   - intra-cluster networks must be reachable only by cluster nodes
 
-With both settings enabled, protected intra-cluster APIs require requests signed by a cluster member once startup and signing-transition grace periods have elapsed. These temporary exceptions are described in [Authentication Boundaries](docs/auth_validation.md#authentication-boundaries).
+With both settings enabled, protected intra-cluster APIs require requests signed by a cluster member once startup and signing-transition grace periods have elapsed. These temporary exceptions are described in [Authentication Boundaries](docs/auth.md#authentication-boundaries).
 
 In scope, for example: any bypass that works with both settings enabled; resource exhaustion through client-facing APIs; path traversal or injection through client-supplied names and payloads.
 
 See also:
 
-- [Authentication Boundaries](docs/auth_validation.md#authentication-boundaries)
+- [Authentication Boundaries](docs/auth.md#authentication-boundaries)
 - background: [One cluster, two perimeters, three networks](https://docs.nvidia.com/aistore/blog/one-cluster-two-three) - the architecture behind the two settings

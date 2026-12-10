@@ -33,7 +33,7 @@ export AIS_ENDPOINT=http://localhost:51080
 
 Use your cluster's actual proxy URL if it differs from these defaults.
 
-If your cluster requires an authentication token, supply one through `AIS_AUTHN_TOKEN` or the `Client(token=...)` argument; refer to [authentication validation](/docs/auth_validation.md) and the [SDK authentication settings](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/README.md#environment-variables). For HTTPS with a private trusted certificate authority (CA), set `AIS_CLIENT_CA` to its certificate file or pass `Client(ca_cert=...)`; refer to the [SDK HTTPS guidance](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/README.md#https). Use certificate verification, not `skip_verify`, and confirm that skip-verification environment variables are not enabled.
+If your cluster requires an authentication token, supply one through `AIS_AUTHN_TOKEN` or the `Client(token=...)` argument; refer to [authentication validation](/docs/auth.md#ii-client-authentication-and-authorization) and the [SDK authentication settings](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/README.md#environment-variables). For HTTPS with a private trusted certificate authority (CA), set `AIS_CLIENT_CA` to its certificate file or pass `Client(ca_cert=...)`; refer to the [SDK HTTPS guidance](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/README.md#https). Use certificate verification, not `skip_verify`, and confirm that skip-verification environment variables are not enabled.
 
 ## Create, List, and Read an Object
 
