@@ -7,6 +7,7 @@
 package cmn
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"maps"
@@ -26,30 +27,23 @@ import (
 )
 
 // RFC 3986 defines a set of reserved characters that have special meaning
-// within a URI (Uniform Resource Identifier). These include delimiters
-// for different URI components (like '?' for query, '#' for fragment)
-// and sub-delimiters. Additionally, certain characters like space ' '
-// are "unsafe" and must be percent-encoded when appearing in URI components
-// like the path.
-//
-// This function checks for the presence of such special/unsafe characters
-// in a given path string. Its primary use case is to determine if a URL path
-// (which usually contains bucket/object names) can be safely concatenated
-// into a new URL, or if it requires robust URL parsing and re-encoding
-// via `net/url.URL` to ensure correctness (e.g., proper percent-encoding
-// of spaces, ampersands, etc. for the target URL).
-//
-// The characters checked:
+// within a URI (Uniform Resource Identifier):
 // - '%': Indicates percent-encoding (e.g., %20 for space) or a literal percent sign.
 // - '?': Query string delimiter.
 // - '#': Fragment identifier delimiter.
 // - ' ': Space (unsafe, must be %20 encoded).
 // - '+': Often used for space in x-www-form-urlencoded, or literal plus.
+// - control characters (0x00-0x1F, 0x7F): must be percent-encoded.
 // Not checking:
 // - '&': See '?' above
 // - '=': Ditto
 func HasSpecialSymbols(path string) bool {
-	return strings.ContainsAny(path, "%?# +")
+	for i := range len(path) {
+		if specialSymbols[path[i]] {
+			return true
+		}
+	}
+	return false
 }
 
 // PrependProtocol prepends protocol in URL in case it is missing.
@@ -162,11 +156,55 @@ func ReqBodyExceeded(r *http.Request) *ErrReqBodyTooLarge {
 	return ReqBodyErr(err)
 }
 
+// read all; given known size, allocate once
+// - eager allocation is bounded by MaxReqBodySize: size may come from untrusted Content-Length
+// - see also: ReadAllLarge
+func ReadAllN(r io.Reader, size int64) ([]byte, error) { return readAllN(r, size, MaxReqBodySize) }
+
+// same as ReadAllN, with eager allocation bounded by MaxLargeReqBodySize
+// - only for sizes from intra-cluster peers (e.g., cluster metadata, HeadBatch)
+func ReadAllLarge(r io.Reader, size int64) ([]byte, error) {
+	return readAllN(r, size, MaxLargeReqBodySize)
+}
+
+func readAllN(r io.Reader, size, maxEager int64) (b []byte, err error) {
+	if size == 0 {
+		debug.Func(func() {
+			n, _ := io.Copy(io.Discard, r)
+			debug.Assert(n == 0, "expected zero, got ", n)
+		})
+		return nil, nil
+	}
+	buf := &bytes.Buffer{}
+	if size > 0 {
+		buf.Grow(int(min(size, maxEager)) + bytes.MinRead) // (+ MinRead: detect EOF without regrowing)
+	}
+
+	// io.Copy may return EOF (or even wrapped EOF) after copying all remaining bytes
+	// if that's the case and ContentLengthUnknown, we treat EOF as ok
+	_, err = io.Copy(buf, r)
+	if err != nil && size == cos.ContentLengthUnknown && cos.IsOkEOF(err) {
+		err = nil
+	}
+
+	debug.Func(func() {
+		if err == nil && size != cos.ContentLengthUnknown {
+			debug.Assert(buf.Len() == int(size), buf.Len(), " vs ", size)
+		}
+	})
+	return buf.Bytes(), err
+}
+
 // read the request body and close it
-func ReadBytes(r *http.Request) (b []byte, err error) {
+func ReadBytes(r *http.Request) ([]byte, error) { return readBytes(r, MaxReqBodySize) }
+
+// (see ReadAllLarge)
+func ReadBytesLarge(r *http.Request) ([]byte, error) { return readBytes(r, MaxLargeReqBodySize) }
+
+func readBytes(r *http.Request, maxEager int64) (b []byte, err error) {
 	var e error
 
-	b, e = cos.ReadAllN(r.Body, r.ContentLength)
+	b, e = readAllN(r.Body, r.ContentLength, maxEager)
 	if e != nil {
 		if ebody := ReqBodyErr(e); ebody != nil {
 			cos.Close(r.Body)
@@ -252,7 +290,7 @@ func CheckResp(resp *http.Response, method, path string) error {
 		}
 	}
 
-	b, _ := cos.ReadAllN(resp.Body, resp.ContentLength)
+	b, _ := ReadAllN(resp.Body, resp.ContentLength)
 	if len(b) == 0 {
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			msg := fmt.Sprintf("[%s]: starting up, please try again later...", http.StatusText(http.StatusServiceUnavailable))

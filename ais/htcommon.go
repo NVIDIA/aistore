@@ -272,8 +272,13 @@ func freeBcastRes(results sliceResults) {
 // callResult //
 ////////////////
 
-func (res *callResult) read(body io.Reader, size int64) {
-	res.bytes, res.err = cos.ReadAllN(body, size)
+// intra: size comes from a cluster peer (see htrun.call)
+func (res *callResult) read(body io.Reader, size int64, intra bool) {
+	if intra {
+		res.bytes, res.err = cmn.ReadAllLarge(body, size)
+	} else {
+		res.bytes, res.err = cmn.ReadAllN(body, size)
+	}
 }
 
 func (res *callResult) jread(body io.Reader) {

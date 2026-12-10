@@ -146,7 +146,7 @@ func (pts *PresignedReq) Do(client *http.Client) (*PresignedResp, error) {
 		return resp, err
 	}
 
-	output, errN := cos.ReadAllN(resp.BodyR, resp.Size)
+	output, errN := cmn.ReadAllN(resp.BodyR, resp.Size)
 	errClose := resp.BodyR.Close()
 	if errN != nil {
 		return &PresignedResp{StatusCode: http.StatusBadRequest}, fmt.Errorf("failed to read response: %w", errN)

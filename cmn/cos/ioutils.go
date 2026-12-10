@@ -22,36 +22,6 @@ import (
 )
 
 // instead of os.ReadAll
-func ReadAllN(r io.Reader, size int64) (b []byte, err error) {
-	if size == 0 {
-		debug.Func(func() {
-			n, _ := io.Copy(io.Discard, r)
-			debug.Assert(n == 0, "expected zero, got ", n)
-		})
-		return nil, nil
-	}
-	buf := &bytes.Buffer{}
-	if size > 0 {
-		// allocate once: size + bytes.MinRead (512 - to detect EOF without regrowing)
-		// - cap eager allocation: size may come from untrusted Content-Length
-		buf.Grow(int(min(size, MiB)) + bytes.MinRead)
-	}
-
-	// io.Copy may return EOF (or even wrapped EOF) after copying all remaining bytes
-	// if that's the case and ContentLengthUnknown, we treat EOF as ok
-	_, err = io.Copy(buf, r)
-	if err != nil && size == ContentLengthUnknown && IsOkEOF(err) {
-		err = nil
-	}
-
-	debug.Func(func() {
-		if err == nil && size != ContentLengthUnknown {
-			debug.Assert(buf.Len() == int(size), buf.Len(), " vs ", size)
-		}
-	})
-	return buf.Bytes(), err
-}
-
 func ReadAll(r io.Reader) ([]byte, error) {
 	buf := &bytes.Buffer{}
 	_, err := io.Copy(buf, r)

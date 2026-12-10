@@ -3728,7 +3728,15 @@ func (p *proxy) readReqBody(w http.ResponseWriter, r *http.Request, maxSize int6
 	if err := p.limitReqBody(w, r, maxSize); err != nil {
 		return nil, err
 	}
-	body, err := cmn.ReadBytes(r)
+	var (
+		body []byte
+		err  error
+	)
+	if maxSize > cmn.MaxReqBodySize && reqIsIntraCtrl(r) {
+		body, err = cmn.ReadBytesLarge(r) // (e.g., cluster metadata)
+	} else {
+		body, err = cmn.ReadBytes(r)
+	}
 	if err != nil {
 		p.writeErr(w, r, err)
 	}

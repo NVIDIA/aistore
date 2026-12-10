@@ -10,6 +10,7 @@ import (
 	"net/url"
 
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
@@ -127,7 +128,7 @@ func GetAnyStats(bp BaseParams, sid, what string) (out []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err = cos.ReadAllN(resp.Body, resp.ContentLength)
+	out, err = cmn.ReadAllN(resp.Body, resp.ContentLength)
 	cos.DrainReader(resp.Body)
 	resp.Body.Close()
 	FreeRp(reqParams)

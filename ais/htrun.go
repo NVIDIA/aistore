@@ -914,7 +914,7 @@ func (h *htrun) call(args *callArgs, smap *smapX) (res *callResult) {
 		return res
 	}
 
-	_doResp(args, req, resp, res)
+	_doResp(args, req, resp, res, isIntra)
 	resp.Body.Close()
 	cmn.HreqFree(req)
 
@@ -1027,7 +1027,7 @@ func _isPlainHealth(r *http.Request) bool {
 	return r.Method == http.MethodGet && r.URL.Path == apc.URLPathHealth.S
 }
 
-func _doResp(args *callArgs, req *http.Request, resp *http.Response, res *callResult) {
+func _doResp(args *callArgs, req *http.Request, resp *http.Response, res *callResult, isIntra bool) {
 	res.status = resp.StatusCode
 	res.header = resp.Header
 
@@ -1052,7 +1052,7 @@ func _doResp(args *callArgs, req *http.Request, resp *http.Response, res *callRe
 		res.v = args.cresv.newV()
 		args.cresv.read(res, resp.Body)
 	} else if args.req.Method != http.MethodHead { // ref: "response to a HEAD method should not have a body"
-		res.read(resp.Body, resp.ContentLength)
+		res.read(resp.Body, resp.ContentLength, isIntra)
 	}
 }
 

@@ -75,7 +75,7 @@ func LoadMetadata(fqn string) (*Metadata, error) {
 }
 
 func MetaFromReader(reader io.Reader, size int64) (*Metadata, error) {
-	b, err := cos.ReadAllN(reader, size)
+	b, err := cmn.ReadAllN(reader, size)
 	if err != nil {
 		return nil, err
 	}

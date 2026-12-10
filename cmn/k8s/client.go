@@ -207,7 +207,10 @@ func (c *defaultClient) Logs(podName string) (b []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err = cos.ReadAllN(logStream, cos.ContentLengthUnknown)
+	b, err = cos.ReadAll(logStream)
+	if err != nil && cos.IsOkEOF(err) {
+		err = nil
+	}
 	e := logStream.Close()
 	if err == nil {
 		err = e

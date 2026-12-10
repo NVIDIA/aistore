@@ -21,10 +21,32 @@ var (
 	errLog struct {
 		nbusy atomic.Int64
 	}
+
+	// RFC 3986: a set of reserved characters that have special meaning
+	// within a URI (Uniform Resource Identifier).
+	specialSymbols [256]bool
 )
 
 func init() {
 	_initGCO()
+	_initSpecialSymbols()
+}
+
+func _initSpecialSymbols() {
+	// control characters (0x00–0x1F) and DEL
+	for i := range 0x20 {
+		specialSymbols[i] = true
+	}
+	specialSymbols[0x7f] = true
+
+	// '%': Indicates percent-encoding (e.g., %20 for space) or a literal percent sign.
+	// '?': Query string delimiter.
+	// '#': Fragment identifier delimiter.
+	// ' ': Space (unsafe, must be %20 encoded).
+	// '+': Often used for space in x-www-form-urlencoded, or literal plus.
+	for _, b := range []byte("%?# +") {
+		specialSymbols[b] = true
+	}
 }
 
 func Init(thisName string, cleanPath func(error), signVerify func(enabled bool)) {

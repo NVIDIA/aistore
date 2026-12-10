@@ -557,7 +557,7 @@ func (t *target) adminJoin(w http.ResponseWriter, r *http.Request) {
 		nlog.Infof("%s: transitioning standby => join", t)
 	}
 	t.keepalive.ctrl(kaResumeMsg)
-	body, err := cmn.ReadBytes(r)
+	body, err := cmn.ReadBytesLarge(r) // (cluster metadata; intra-control only)
 	if err != nil {
 		t.writeErr(w, r, err)
 		return

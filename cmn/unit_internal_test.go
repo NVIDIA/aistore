@@ -6,10 +6,14 @@
 package cmn
 
 import (
+	"errors"
+	"io"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -580,4 +584,27 @@ func validateOmittable(t *testing.T, c *ClusterConfig) {
 			t.Fatalf("%s: %v", sf.Name, err)
 		}
 	})
+}
+
+func TestReadAllNBoundedPrealloc(t *testing.T) {
+	for _, read := range []func(io.Reader, int64) ([]byte, error){ReadAllN, ReadAllLarge} {
+		reader := io.MultiReader(strings.NewReader("x"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		body, err := read(reader, math.MaxInt64)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || string(body) != "x" {
+			t.Fatalf("expected (%q, %v), got (%q, %v)", "x", io.ErrUnexpectedEOF, body, err)
+		}
+	}
+}
+
+func TestHasSpecialSymbols(t *testing.T) {
+	for c := range 256 {
+		s := "obj" + string([]byte{byte(c)}) + "name"
+		exp := c < 0x20 || c == 0x7f || strings.IndexByte("%?# +", byte(c)) >= 0
+		if HasSpecialSymbols(s) != exp {
+			t.Fatalf("0x%02x: expected %t", c, exp)
+		}
+	}
+	if HasSpecialSymbols("/v1/objects/bck/train/n01440764_10026.JPEG") {
+		t.Fatal("false positive")
+	}
 }
