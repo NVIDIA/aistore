@@ -18,6 +18,7 @@ For an example of setting up Keycloak with AIS in Kubernetes, refer to the [ais-
     - [OIDC Lookup](#oidc-lookup)
 - [Authentication Boundaries](#authentication-boundaries)
   - [Proxy mediation is not data-plane authentication](#proxy-mediation-is-not-data-plane-authentication)
+  - [Intra-cluster networks without request signing](#intra-cluster-networks-without-request-signing)
   - [Signed request coverage](#signed-request-coverage)
 
 ## General Purpose Auth Support
@@ -228,6 +229,31 @@ enforce freshness. See [signed-request expiry during upgrades](relnotes/5.3.md#s
 In v5.1, nodes use per-node Ed25519 keys distributed through cluster metadata to
 sign and verify protected intra-cluster requests. Node-join authentication is
 also enforced only when `auth.intra_cluster.node_join_secret_path` is nonempty.
+
+### Intra-cluster networks without request signing
+
+Client authentication does not extend to the intra-cluster networks. Without
+`auth.intra_cluster.request_auth`, a node identifies the sender of an intra-cluster
+request by its sender headers (ID, name, and cluster map version), and nothing
+authenticates those headers. Any host that can reach a node's intra-control listener
+can therefore act as a cluster member, for instance:
+
+- distribute cluster metadata (cluster map, bucket metadata, cluster configuration)
+- initiate or vote in primary elections
+- change node configuration and attach or detach mountpaths
+
+Likewise, transport streams on the intra-data network are not authenticated at
+connection time.
+
+Without request signing, the intra-control and intra-data networks must be reachable
+only by cluster nodes. In Kubernetes, where the pod network is reachable from any pod
+by default, restrict these ports with NetworkPolicy or equivalent.
+
+With `auth.intra_cluster.request_auth` enabled, intra-cluster control requests and
+transport connections are signed. Once startup and signing-transition grace periods
+have elapsed, signatures are required for protected requests and connections, and a
+sender that is not in the cluster map is rejected. Admission of new nodes is governed
+separately by `auth.intra_cluster.node_join_secret_path`.
 
 ### Signed request coverage
 
