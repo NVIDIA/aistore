@@ -298,6 +298,10 @@ func Start(version, buildtime string) (err error) {
 			// other namegetters require listing, which is skipped in dry-run
 			rt.NameGetter = apc.Ptr(randomGetterLabel)
 		}
+		if runParams.statsOutputObjName != "" {
+			rt.StatsBucket = runParams.statsBck.Cname("")
+			rt.StatsObjectName = runParams.statsOutputObjName
+		}
 		return printDryRun(f, runParams, rt, custom)
 	}
 

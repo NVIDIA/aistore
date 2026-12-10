@@ -21,10 +21,12 @@ import (
 
 // dryRunRuntime is the runtime configuration for a workload derived from the parameters
 type dryRunRuntime struct {
-	Proxy       string  `json:"proxy"`
-	BckExists   *bool   `json:"bckExists"`
-	NameGetter  *string `json:"nameGetter"`
-	DurationSet bool    `json:"durationSet"`
+	Proxy           string  `json:"proxy"`
+	BckExists       *bool   `json:"bckExists"`
+	NameGetter      *string `json:"nameGetter"`
+	DurationSet     bool    `json:"durationSet"`
+	StatsBucket     string  `json:"statsBucket"`
+	StatsObjectName string  `json:"statsObjectName"`
 }
 
 func customSettings(f *flag.FlagSet) string {

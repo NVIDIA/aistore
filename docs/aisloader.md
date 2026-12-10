@@ -106,8 +106,20 @@ Values follow CLI parsing rules, whether quoted or unquoted. See the [complete s
 
 Add `-dry-run` to preview the settings and exit before the workload starts. For a named AIS bucket, `aisloader` checks whether it exists but skips bucket creation, property changes, and object listing. Dry-run checks are read-only and do not modify the cluster.
 
+Standard output contains the resolved configuration as a JSON object, with the effective settings, including defaults and CLI overrides. Its `runtime` field contains a JSON object with derived setup details. For example:
 
-Standard output contains the resolved configuration as a JSON object with the effective settings, including defaults and CLI overrides. Its `runtime` field contains a JSON object with derived setup details, such as the proxy URL and whether the benchmark bucket exists.
+```json
+{
+  "runtime": {
+    "proxy": "http://localhost:8080",
+    "bckExists": true,
+    "nameGetter": null,
+    "durationSet": true,
+    "statsBucket": "ais://stats",
+    "statsObjectName": "run-1/stats-0.json"
+  }
+}
+```
 
 On standard error, `aisloader` prints the `Custom:` summary followed by the `Resolved Configuration:` heading. The summary lists settings from flags or the config file that differ from their defaults. Warnings and errors also go to standard error.
 
