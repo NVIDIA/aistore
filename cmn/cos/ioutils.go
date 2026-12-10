@@ -31,6 +31,11 @@ func ReadAllN(r io.Reader, size int64) (b []byte, err error) {
 		return nil, nil
 	}
 	buf := &bytes.Buffer{}
+	if size > 0 {
+		// allocate once: size + bytes.MinRead (512 - to detect EOF without regrowing)
+		// - cap eager allocation: size may come from untrusted Content-Length
+		buf.Grow(int(min(size, MiB)) + bytes.MinRead)
+	}
 
 	// io.Copy may return EOF (or even wrapped EOF) after copying all remaining bytes
 	// if that's the case and ContentLengthUnknown, we treat EOF as ok

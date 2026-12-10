@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -131,6 +132,59 @@ func (p *proxy) relayAction(w http.ResponseWriter, r *http.Request, bck *meta.Bc
 		nlog.Infoln(msg.Action, bck.Cname(objName), "=>", si.StringEx())
 	}
 
-	restoreReqBody(r, cos.MustMarshal(msg))
-	p.reverseNodeRequest(w, r, smap, si)
+	var (
+		hdr     http.Header
+		timeout = apc.LongTimeout // (may involve remote backend)
+	)
+	switch msg.Action {
+	case apc.ActRenameObject, apc.ActCheckLock:
+		timeout = apc.DefaultTimeout
+	case apc.ActMptUpload:
+		// native user metadata (see api.MptArgs and target CustomMDFromHeader)
+		if vs, ok := r.Header[apc.HdrObjCustomMD]; ok {
+			hdr = http.Header{apc.HdrObjCustomMD: vs}
+		}
+	}
+	p.relayObj(w, r, smap, si, cos.MustMarshal(msg), hdr, timeout)
+}
+
+// relay validated object request to its target via intra-control call
+// - body: validated (and size-limited) action message
+// - hdr: client headers to forward, if any
+func (p *proxy) relayObj(w http.ResponseWriter, r *http.Request, smap *smapX, tsi *meta.Snode, body []byte, hdr http.Header, timeout time.Duration) {
+	// keep object name intact (see also redurl)
+	path := r.URL.Path
+	if cmn.HasSpecialSymbols(path) {
+		path = r.URL.EscapedPath()
+	}
+	cargs := allocCargs()
+	{
+		cargs.si = tsi
+		cargs.req = cmn.HreqArgs{Method: r.Method, Path: path, RawQuery: r.URL.RawQuery, Header: hdr, Body: body}
+		cargs.timeout = timeout
+	}
+	res := p.call(cargs, smap)
+	freeCargs(cargs)
+
+	switch {
+	case res.err == nil:
+		if l := len(res.bytes); l > 0 {
+			w.Header().Set(cos.HdrContentLength, strconv.Itoa(l))
+			w.WriteHeader(res.status)
+			w.Write(res.bytes)
+		} else {
+			w.WriteHeader(res.status)
+		}
+	case res.status == http.StatusLocked:
+		// check-lock: write-locked (see api.CheckObjectLock)
+		w.WriteHeader(res.status)
+	default:
+		// no target status (e.g., connection refused) or failed to read successful response
+		ecode := res.status
+		if ecode < http.StatusBadRequest {
+			ecode = http.StatusBadGateway
+		}
+		p.writeErr(w, r, res.toErr(), ecode)
+	}
+	freeCR(res)
 }

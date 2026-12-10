@@ -1137,11 +1137,17 @@ func (p *proxy) httpobjdelete(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln("DELETE", bck.Cname(objName), "=>", tsi.StringEx())
 	}
-	if p.prepareReqBody(w, r) != nil {
-		return
+	if r.ContentLength == 0 {
+		// no action message (e.g., api.DeleteObject) - nothing to validate
+		redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraControl, "")
+		http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	} else {
+		body, err := p.readReqBody(w, r, cmn.MaxReqBodySize)
+		if err != nil {
+			return
+		}
+		p.relayObj(w, r, smap, tsi, body, nil, apc.LongTimeout)
 	}
-	p.reverseNodeRequest(w, r, smap, tsi)
-
 	p.statsT.IncBck(stats.DeleteCount, bck.Bucket())
 }
 
@@ -2669,10 +2675,11 @@ func (p *proxy) httpobjpatch(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", si.StringEx())
 	}
-	if p.prepareReqBody(w, r) != nil {
+	body, err := p.readReqBody(w, r, cmn.MaxReqBodySize)
+	if err != nil {
 		return
 	}
-	p.reverseNodeRequest(w, r, smap, si)
+	p.relayObj(w, r, smap, si, body, nil, apc.DefaultTimeout)
 }
 
 func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
@@ -3723,9 +3730,6 @@ func (p *proxy) readReqBody(w http.ResponseWriter, r *http.Request, maxSize int6
 	}
 	body, err := cmn.ReadBytes(r)
 	if err != nil {
-		if ebody := cmn.ReqBodyErr(err); ebody != nil {
-			err = ebody
-		}
 		p.writeErr(w, r, err)
 	}
 	return body, err

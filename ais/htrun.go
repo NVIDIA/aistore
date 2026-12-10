@@ -3067,6 +3067,10 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	if err == nil || err == io.EOF {
 		return nil
 	}
+	if ebody := cmn.ReqBodyExceeded(r); ebody != nil {
+		cmn.WriteErr(w, r, ebody)
+		return ebody
+	}
 	return cmn.WriteErrJSON(w, r, out, err)
 }
 

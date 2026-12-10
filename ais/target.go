@@ -1226,6 +1226,12 @@ func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom
 
 // DELETE [ { action } ] /v1/objects/bucket-name/object-name
 func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
+	// - redirected DELETE carries no body; a client may still replay it with one (chunked: signed as zero length)
+	// - relayed DELETE: body already limited by the proxy
+	if err := cmn.LimitReqBody(w, r, cmn.MaxReqBodySize); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
 	var msg actMsgExt
 	if err := readJSON(w, r, &msg); err != nil {
 		return

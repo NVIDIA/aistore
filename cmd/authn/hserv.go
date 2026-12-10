@@ -6,10 +6,8 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -99,20 +97,6 @@ func (h *hserv) registerHandler(path string, handler func(http.ResponseWriter, *
 		if err := cmn.LimitReqBody(w, r, cmn.MaxReqBodySize); err != nil {
 			cmn.WriteErr(w, r, err)
 			return
-		}
-		if r.ContentLength < 0 {
-			body, err := cmn.ReadBytes(r)
-			if err != nil {
-				if ebody := cmn.ReqBodyErr(err); ebody != nil {
-					err = ebody
-				}
-				cmn.WriteErr(w, r, err)
-				return
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			r.ContentLength = int64(len(body))
-			r.TransferEncoding = nil
-			r.Trailer = nil
 		}
 		handler(w, r)
 	}
@@ -259,9 +243,7 @@ func (h *hserv) httpUserPut(w http.ResponseWriter, r *http.Request) {
 		userID    = apiItems[0]
 		updateReq = &authn.User{}
 	)
-	err = jsoniter.NewDecoder(r.Body).Decode(updateReq)
-	if err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err = cmn.ReadJSON(w, r, updateReq); err != nil {
 		return
 	}
 	if err = h.validateUpdatePerms(w, r, userID, updateReq); err != nil {
@@ -598,9 +580,7 @@ func (h *hserv) httpRolePut(w http.ResponseWriter, r *http.Request) {
 
 	role := apiItems[0]
 	updateReq := &authn.Role{}
-	err = jsoniter.NewDecoder(r.Body).Decode(updateReq)
-	if err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err = cmn.ReadJSON(w, r, updateReq); err != nil {
 		return
 	}
 	if h.mgr.cm.IsVerbose() {
@@ -623,8 +603,7 @@ func (h *hserv) httpConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updateCfg := &authn.ConfigToUpdate{}
-	if err := jsoniter.NewDecoder(r.Body).Decode(updateCfg); err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err := cmn.ReadJSON(w, r, updateCfg); err != nil {
 		return
 	}
 

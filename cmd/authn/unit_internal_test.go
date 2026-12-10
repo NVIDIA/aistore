@@ -2386,7 +2386,9 @@ func TestRequestBodyLimit(t *testing.T) {
 				w := httptest.NewRecorder()
 				h.mux.ServeHTTP(w, r)
 				if large {
-					tassert.Fatalf(t, !called && w.Code == http.StatusRequestEntityTooLarge, "oversized request reached handler: %t, %d", called, w.Code)
+					// known size: rejected before the handler; chunked: the handler's (limited) read fails
+					tassert.Fatalf(t, w.Code == http.StatusRequestEntityTooLarge && (chunked || !called),
+						"oversized request: status %d, reached handler: %t", w.Code, called)
 				} else {
 					tassert.Fatalf(t, called && w.Code == http.StatusNoContent, "valid request rejected: %d", w.Code)
 				}

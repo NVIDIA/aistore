@@ -246,14 +246,27 @@ func (p *proxy) fastKaliveVer(r *http.Request, si *meta.Snode, smap *smapX) bool
 // clupost //
 /////////////
 
+// keepalive and self-join: cluster metadata
+func (c *clupost) readBody(isPub bool) ([]byte, error) {
+	p, w, r := c.p, c.w, c.r
+	if isPub {
+		// limit the body when it arrives via pub-net
+		return p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
+	}
+	body, err := cmn.ReadBytes(r)
+	if err != nil {
+		p.writeErr(w, r, err)
+	}
+	return body, err
+}
+
 // decode the request body and resolve nsi (per operation)
 func (c *clupost) decode(isPub bool) (stop bool) {
 	p, w, r := c.p, c.w, c.r
 	switch c.apiOp {
 	case apc.Keepalive:
-		body, err := cmn.ReadBytes(r)
+		body, err := c.readBody(isPub)
 		if err != nil {
-			p.writeErr(w, r, err)
 			return true
 		}
 		c.body = body
@@ -281,7 +294,7 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		// NOTE: node ID and 3-networks configuration is obtained from the node itself
 		*c.nsi = *si
 	case apc.SelfJoin: // (auto-join at node startup)
-		body, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
+		body, err := c.readBody(isPub)
 		if err != nil {
 			return true
 		}

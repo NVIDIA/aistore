@@ -154,12 +154,24 @@ func LimitReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
 	return nil
 }
 
+// return non-nil when a limited (see LimitReqBody) request body was exceeded
+// - http.MaxBytesReader keeps returning its error, including for zero-length reads
+// - jsoniter does not preserve reader errors; probe the body instead
+func ReqBodyExceeded(r *http.Request) *ErrReqBodyTooLarge {
+	_, err := r.Body.Read(nil)
+	return ReqBodyErr(err)
+}
+
 // read the request body and close it
 func ReadBytes(r *http.Request) (b []byte, err error) {
 	var e error
 
 	b, e = cos.ReadAllN(r.Body, r.ContentLength)
 	if e != nil {
+		if ebody := ReqBodyErr(e); ebody != nil {
+			cos.Close(r.Body)
+			return nil, ebody
+		}
 		err = fmt.Errorf("failed to read %s request, err: %w", r.Method, e)
 		if e == io.EOF {
 			trailer := r.Trailer.Get("Error")
@@ -180,6 +192,10 @@ func ReadJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	cos.Close(r.Body)
 	if err == nil {
 		return
+	}
+	if ebody := ReqBodyExceeded(r); ebody != nil {
+		WriteErr(w, r, ebody)
+		return ebody
 	}
 	return WriteErrJSON(w, r, out, err)
 }
