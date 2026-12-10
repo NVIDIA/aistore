@@ -138,9 +138,8 @@ func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// body
-	body, errB := cmn.ReadBytes(r)
+	body, errB := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
 	if errB != nil {
-		p.writeErr(w, r, errB)
 		return
 	}
 
@@ -335,6 +334,9 @@ func (t *target) mlHandler(w http.ResponseWriter, r *http.Request) {
 		if err := t.mossparse(w, r, &ctx, dpq); err != nil {
 			return
 		}
+		if err := t.mossread(w, r, &ctx); err != nil {
+			return
+		}
 		ctx.t = t
 
 		nat := smap.CountActiveTs()
@@ -388,7 +390,21 @@ func (t *target) mlHandler(w http.ResponseWriter, r *http.Request) {
 		// return xid via response header, which is consistent across codebase
 		w.Header().Set(apc.HdrXactionID, xmoss.ID())
 
-		if err := xmoss.Assemble(ctx.req, w, ctx.wid); err != nil {
+		// phase 1 installed the proxy-validated request; drain (do not decode) the client replay
+		if err := cmn.LimitReqBody(w, r, cmn.MaxLargeReqBodySize); err != nil {
+			t.writeErr(w, r, err)
+			return
+		}
+		err := cos.DrainReader(r.Body)
+		cos.Close(r.Body)
+		if err != nil {
+			if ebody := cmn.ReqBodyErr(err); ebody != nil {
+				err = ebody
+			}
+			t.writeErr(w, r, err)
+			return
+		}
+		if err := xmoss.Assemble(w, ctx.wid); err != nil {
 			// NOTE: not aborting x-moss on a single wid failure
 			switch {
 			case err == cmn.ErrGetTxBenign:
@@ -588,6 +604,14 @@ func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx,
 		}
 	}
 
+	if cmn.Rom.V(5, cos.ModAIS) {
+		nlog.Infoln(t.String(), "mossparse", "ctx [", ctx.bck, ctx.tid, ctx.xid, ctx.wid, "]")
+	}
+	return nil
+}
+
+// decode the proxy's phase-1 or phase-3 request
+func (t *target) mossread(w http.ResponseWriter, r *http.Request, ctx *mossCtx) error {
 	ctx.req = &apc.MossReq{}
 	if err := cmn.ReadJSON(w, r, ctx.req); err != nil {
 		return err
@@ -605,9 +629,6 @@ func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx,
 			return err
 		}
 		ctx.req.OutputFormat = f
-	}
-	if cmn.Rom.V(5, cos.ModAIS) {
-		nlog.Infoln(t.String(), "mossparse", "ctx [", ctx.bck, ctx.tid, ctx.xid, ctx.wid, "]")
 	}
 	return nil
 }

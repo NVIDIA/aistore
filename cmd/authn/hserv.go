@@ -6,8 +6,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -92,9 +94,31 @@ func (h *hserv) Run() error {
 }
 
 func (h *hserv) registerHandler(path string, handler func(http.ResponseWriter, *http.Request)) {
-	h.mux.HandleFunc(path, handler)
+	// limit request bodies (all AuthN requests are client requests)
+	limited := func(w http.ResponseWriter, r *http.Request) {
+		if err := cmn.LimitReqBody(w, r, cmn.MaxReqBodySize); err != nil {
+			cmn.WriteErr(w, r, err)
+			return
+		}
+		if r.ContentLength < 0 {
+			body, err := cmn.ReadBytes(r)
+			if err != nil {
+				if ebody := cmn.ReqBodyErr(err); ebody != nil {
+					err = ebody
+				}
+				cmn.WriteErr(w, r, err)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.ContentLength = int64(len(body))
+			r.TransferEncoding = nil
+			r.Trailer = nil
+		}
+		handler(w, r)
+	}
+	h.mux.HandleFunc(path, limited)
 	if !cos.IsLastB(path, '/') {
-		h.mux.HandleFunc(path+"/", handler)
+		h.mux.HandleFunc(path+"/", limited)
 	}
 }
 

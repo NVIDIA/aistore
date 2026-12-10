@@ -309,7 +309,8 @@ func (p *proxy) delToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	revokeList := &tokenList{}
-	if err := cmn.ReadJSON(w, r, revokeList); err != nil {
+	// AuthN syncs the entire (non-expired) revoked list in a single request (see authn syncRevokedTokens)
+	if err := p.readJSON(w, r, revokeList, cmn.MaxLargeReqBodySize); err != nil {
 		return
 	}
 	// Ignore client-supplied version

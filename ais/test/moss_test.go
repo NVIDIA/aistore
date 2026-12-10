@@ -11,6 +11,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"strconv"
@@ -1720,4 +1721,42 @@ func TestMossMissingNoContinueOnErr(t *testing.T) {
 		tassert.Errorf(t, !cmn.IsErrHTTPNotFound(err), "corrupt peer archive reported as missing: %v", err)
 		tassert.Errorf(t, strings.Contains(err.Error(), gzip.ErrHeader.Error()), "unexpected archive error: %v", err)
 	})
+}
+
+// phase two must use the proxy-validated request, not decode a second client payload
+func TestMossRedirectBody(t *testing.T) {
+	bp := tools.BaseAPIParams()
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+	const objName = "original"
+	data := bytes.Repeat([]byte("stored-data"), 1024)
+	_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: objName, Reader: readers.NewBytes(data)})
+	tassert.CheckFatal(t, err)
+
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
+			client := *bp.Client
+			redirected := false
+			client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+				redirected = true
+				body := strings.Repeat("x", int(req.ContentLength)) // preserve signed length, invalidate JSON
+				req.Body = io.NopCloser(strings.NewReader(body))
+				return nil
+			}
+			params := bp
+			params.Client = &client
+			req := &apc.MossReq{In: []apc.MossIn{{ObjName: objName}}, StreamingGet: streaming}
+			var output bytes.Buffer
+			_, err := api.GetBatch(params, bck, req, &output)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, redirected, "get-batch was not redirected")
+			tr := tar.NewReader(&output)
+			hdr, err := tr.Next()
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, hdr.Name == bck.Name+"/"+objName, "unexpected archive entry %q", hdr.Name)
+			got, err := io.ReadAll(tr)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, bytes.Equal(got, data), "stored data changed")
+		})
+	}
 }

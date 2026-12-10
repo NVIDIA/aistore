@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/NVIDIA/aistore/ais/s3"
@@ -1486,4 +1487,118 @@ func TestSetIntraHdrs_ClearsRelayedSenderHdrs(t *testing.T) {
 	hp.setIntraHdrs(reqp, hp.owner.smap.get(), true /*peer present*/)
 	got := reqp.Header.Get(apc.HdrSenderIsPrimary)
 	tassert.Errorf(t, got == "true", "%s: got %q, expected %q", apc.HdrSenderIsPrimary, got, "true")
+}
+
+func TestProxyReqBodyLimit(t *testing.T) {
+	p := &proxy{}
+	for _, test := range []struct {
+		name        string
+		size, limit int
+		status      int
+	}{
+		{"default-exact", cmn.MaxReqBodySize, cmn.MaxReqBodySize, http.StatusOK},
+		{"default-over", cmn.MaxReqBodySize + 1, cmn.MaxReqBodySize, http.StatusRequestEntityTooLarge},
+		{"large-allowed", 2 * cos.MiB, cmn.MaxLargeReqBodySize, http.StatusOK},
+	} {
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/chunked=%t", test.name, chunked), func(t *testing.T) {
+				const envelope = `{"action":""}`
+				body := `{"action":"` + strings.Repeat("x", test.size-len(envelope)) + `"}`
+				r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, strings.NewReader(body))
+				if chunked {
+					r.ContentLength = -1
+				}
+				r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+				w := httptest.NewRecorder()
+				msg, err := p.readActionMsg(w, r, int64(test.limit))
+				tassert.Fatalf(t, w.Code == test.status, "expected %d, got %d: %v", test.status, w.Code, err)
+				if test.status == http.StatusOK {
+					tassert.CheckFatal(t, err)
+					tassert.Fatalf(t, len(msg.Action) == test.size-len(envelope), "truncated action")
+				} else {
+					tassert.Fatalf(t, cmn.IsErrReqBodyTooLarge(err), "lost body limit error: %v", err)
+				}
+			})
+		}
+	}
+	t.Run("known-large-over", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, http.NoBody)
+		r.ContentLength = cmn.MaxLargeReqBodySize + 1
+		r.Body = io.NopCloser(iotest.ErrReader(errors.New("must not read")))
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+		w := httptest.NewRecorder()
+		_, err := p.readActionMsg(w, r, cmn.MaxLargeReqBodySize)
+		tassert.Fatalf(t, w.Code == http.StatusRequestEntityTooLarge && cmn.IsErrReqBodyTooLarge(err), "expected early rejection: %d, %v", w.Code, err)
+	})
+	t.Run("intra-unlimited", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, strings.NewReader(`{"action":"trusted"}`))
+		r.ContentLength = -1
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetCtrl))
+		msg, err := p.readActionMsg(httptest.NewRecorder(), r, 1)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, msg.Action == "trusted", "unexpected intra-cluster request")
+	})
+}
+
+func TestProxyPrepareReqBody(t *testing.T) {
+	p := &proxy{}
+	t.Run("known-no-read", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPatch, "/v1/objects/bck/obj", http.NoBody)
+		r.ContentLength = 10
+		r.Body = io.NopCloser(iotest.ErrReader(errors.New("must not read")))
+		tassert.CheckFatal(t, p.prepareReqBody(httptest.NewRecorder(), r))
+	})
+	t.Run("chunked-replay", func(t *testing.T) {
+		const body = `{"action":"set-custom","value":{"key":"value"}}`
+		r := httptest.NewRequest(http.MethodPatch, "/v1/objects/bck/obj", strings.NewReader(body))
+		r.ContentLength = -1
+		r.TransferEncoding = []string{"chunked"}
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+		tassert.CheckFatal(t, p.prepareReqBody(httptest.NewRecorder(), r))
+		tassert.Fatalf(t, r.ContentLength == int64(len(body)) && len(r.TransferEncoding) == 0, "incorrect relay framing")
+		got, err := io.ReadAll(r.Body)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, string(got) == body, "relay changed the control body")
+	})
+}
+
+func TestReversePubBodyLimit(t *testing.T) {
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	tsi := newTestSnode(t)
+	smap := p.owner.smap.get().clone()
+	smap.Tmap = meta.NodeMap{tsi.ID(): tsi}
+	p.owner.smap.put(smap)
+	rt := &revRecorder{}
+	u, err := url.Parse(tsi.URL(cmn.NetIntraControl))
+	tassert.CheckFatal(t, err)
+	rproxy := httputil.NewSingleHostReverseProxy(u)
+	rproxy.Transport = rt
+	p.rproxy.nodes.Store(tsi.ID(), &singleRProxy{rp: rproxy, u: u.String()})
+
+	for _, chunked := range []bool{false, true} {
+		for _, large := range []bool{false, true} {
+			t.Run(fmt.Sprintf("chunked=%t/large=%t", chunked, large), func(t *testing.T) {
+				body := `{"key":"value"}`
+				if large {
+					body = strings.Repeat("x", cmn.MaxReqBodySize+1)
+				}
+				r := httptest.NewRequest(http.MethodPut, apc.URLPathReverseDae.Join(apc.ActSetConfig), strings.NewReader(body))
+				if chunked {
+					r.ContentLength = -1
+					r.TransferEncoding = []string{"chunked"}
+				}
+				r.Header.Set(apc.HdrNodeID, tsi.ID())
+				r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+				w := httptest.NewRecorder()
+				rt.reset()
+				p.revPubHandler(w, r)
+				reached, got := rt.get()
+				if large {
+					tassert.Fatalf(t, w.Code == http.StatusRequestEntityTooLarge && !reached, "oversized request relayed: status=%d", w.Code)
+				} else {
+					tassert.Fatalf(t, w.Code == http.StatusOK && reached && string(got) == body, "control body not relayed intact: status=%d", w.Code)
+				}
+			})
+		}
+	}
 }

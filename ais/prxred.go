@@ -119,8 +119,8 @@ func _preparse(nodeURL string, r *http.Request) (scheme, host string, q url.Valu
 	return scheme, host, r.URL.Query()
 }
 
-// http-redirect(with-json-message)
-func (p *proxy) redirectAction(w http.ResponseWriter, r *http.Request, bck *meta.Bck, objName string, msg *apc.ActMsg) {
+// relay an object action; its body was already validated at the proxy
+func (p *proxy) relayAction(w http.ResponseWriter, r *http.Request, bck *meta.Bck, objName string, msg *apc.ActMsg) {
 	smap := p.owner.smap.get()
 	si, err := smap.HrwObjName2T(bck, objName)
 	if err != nil {
@@ -131,6 +131,6 @@ func (p *proxy) redirectAction(w http.ResponseWriter, r *http.Request, bck *meta
 		nlog.Infoln(msg.Action, bck.Cname(objName), "=>", si.StringEx())
 	}
 
-	redurl := p.redurl(r, si, smap.Version, cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	restoreReqBody(r, cos.MustMarshal(msg))
+	p.reverseNodeRequest(w, r, smap, si)
 }

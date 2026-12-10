@@ -629,7 +629,7 @@ func (*XactMoss) StatusFlags() xact.StatusFlags { return 0 }
 // a note on error handling:
 // - buffered mode: full error propagation, real HTTP status, client sees the error
 // - streaming: truncated TAR on the wire, user sees the error via CLI 'ais show job' ex post facto
-func (r *XactMoss) Assemble(req *apc.MossReq, w http.ResponseWriter, wid string) error {
+func (r *XactMoss) Assemble(w http.ResponseWriter, wid string) error {
 	a, loaded := r.pending.Load(wid)
 	if !loaded {
 		if err := r.AbortErr(); err != nil {
@@ -664,6 +664,7 @@ func (r *XactMoss) Assemble(req *apc.MossReq, w http.ResponseWriter, wid string)
 	}
 
 	debug.Assert(wid == wi.wid)
+	req := wi.req // installed by the proxy's phase-1 request
 	err := r.asm(req, w, wi)
 	if err != nil {
 		if r.shouldBcastAbortWI(wi) {

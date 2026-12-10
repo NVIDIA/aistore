@@ -2358,3 +2358,39 @@ func TestValidatePassphrase(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestBodyLimit(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		for _, large := range []bool{false, true} {
+			t.Run(fmt.Sprintf("chunked=%t/large=%t", chunked, large), func(t *testing.T) {
+				h := &hserv{mux: http.NewServeMux()}
+				called := false
+				h.registerHandler("/test", func(w http.ResponseWriter, r *http.Request) {
+					called = true
+					var msg apc.ActMsg
+					if err := cmn.ReadJSON(w, r, &msg); err != nil {
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				})
+				size := cmn.MaxReqBodySize
+				if large {
+					size++
+				}
+				const envelope = `{"action":""}`
+				body := `{"action":"` + strings.Repeat("x", size-len(envelope)) + `"}`
+				r := httptest.NewRequest(http.MethodPost, "/test/", strings.NewReader(body))
+				if chunked {
+					r.ContentLength = -1
+				}
+				w := httptest.NewRecorder()
+				h.mux.ServeHTTP(w, r)
+				if large {
+					tassert.Fatalf(t, !called && w.Code == http.StatusRequestEntityTooLarge, "oversized request reached handler: %t, %d", called, w.Code)
+				} else {
+					tassert.Fatalf(t, called && w.Code == http.StatusNoContent, "valid request rejected: %d", w.Code)
+				}
+			})
+		}
+	}
+}

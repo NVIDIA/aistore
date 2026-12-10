@@ -310,6 +310,12 @@ type (
 		tout      time.Duration
 		renewSize int64
 	}
+
+	// client request body exceeds MaxReqBodySize or MaxLargeReqBodySize
+	ErrReqBodyTooLarge struct {
+		size  int64 // -1: chunked (unknown size)
+		limit int64
+	}
 )
 
 var (
@@ -1506,6 +1512,8 @@ func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[
 			status = http.StatusConflict
 		case IsErrTooManyRequests(err), IsErrXactAdmission(err):
 			status = http.StatusTooManyRequests
+		case IsErrReqBodyTooLarge(err):
+			status = http.StatusRequestEntityTooLarge
 		}
 	}
 
@@ -1599,4 +1607,26 @@ func (e *ErrSlowReadingClient) Unwrap() error { return e.err }
 func IsErrSlowReadingClient(err error) bool {
 	_, ok := errors.AsType[*ErrSlowReadingClient](err)
 	return ok
+}
+
+// ErrReqBodyTooLarge (413)
+
+func (e *ErrReqBodyTooLarge) Error() string {
+	if e.size < 0 {
+		return fmt.Sprintf("request body exceeds %s limit", cos.IEC(e.limit, 0))
+	}
+	return fmt.Sprintf("request body size %s exceeds %s limit", cos.IEC(e.size, 0), cos.IEC(e.limit, 0))
+}
+
+func IsErrReqBodyTooLarge(err error) bool {
+	_, ok := errors.AsType[*ErrReqBodyTooLarge](err)
+	return ok
+}
+
+// convert http.MaxBytesError (chunked body, see LimitReqBody); otherwise, return nil
+func ReqBodyErr(err error) *ErrReqBodyTooLarge {
+	if e, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return &ErrReqBodyTooLarge{size: -1, limit: e.Limit}
+	}
+	return nil
 }

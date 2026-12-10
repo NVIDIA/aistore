@@ -123,6 +123,9 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 		if err := p.checkAccess(w, r, nil, ace); err != nil {
 			return
 		}
+		if p.prepareReqBody(w, r) != nil {
+			return
+		}
 		if ecode, err := p.revPubAllowed(r, apiEndpoint); err != nil {
 			p.writeErr(w, r, err, ecode)
 			return

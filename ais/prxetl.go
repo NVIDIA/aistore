@@ -136,12 +136,10 @@ func (p *proxy) httpetlput(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TODO: introduce 2PC and move all these parsing/validation logics to the begin phase
-	b, err := cos.ReadAll(r.Body)
+	b, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
 	if err != nil {
-		p.writeErr(w, r, err)
 		return
 	}
-	r.Body.Close()
 
 	initMsg, err := etl.UnmarshalInitMsg(b)
 	if err != nil {

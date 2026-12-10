@@ -267,7 +267,7 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
 			return true
 		}
-		if cmn.ReadJSON(w, r, &c.regReq.SI) != nil {
+		if p.readJSON(w, r, &c.regReq.SI, cmn.MaxReqBodySize) != nil {
 			return true
 		}
 		c.nsi = c.regReq.SI
@@ -281,9 +281,8 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		// NOTE: node ID and 3-networks configuration is obtained from the node itself
 		*c.nsi = *si
 	case apc.SelfJoin: // (auto-join at node startup)
-		body, err := cmn.ReadBytes(r)
+		body, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
 		if err != nil {
-			p.writeErr(w, r, err)
 			return true
 		}
 		c.body = body

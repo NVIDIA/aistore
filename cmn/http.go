@@ -135,6 +135,25 @@ func ParseURL(path string, itemsPresent []string, itemsAfter int, splitAfter boo
 	return apiItems, nil
 }
 
+// client request body limits:
+// - apply to requests arriving via public network (intra-cluster requests are not limited)
+// - compare w/ per-request limits in ais/s3 (s3.ReadBody)
+const (
+	MaxReqBodySize      = cos.MiB
+	MaxLargeReqBodySize = 64 * cos.MiB // explicit lists: object names, get-batch entries, multipart parts, etc.
+)
+
+// reject known size over the limit; bound chunked (unknown size) reads
+func LimitReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
+	switch {
+	case r.ContentLength > maxSize:
+		return &ErrReqBodyTooLarge{size: r.ContentLength, limit: maxSize}
+	case r.ContentLength < 0:
+		r.Body = http.MaxBytesReader(w, r.Body, maxSize)
+	}
+	return nil
+}
+
 // read the request body and close it
 func ReadBytes(r *http.Request) (b []byte, err error) {
 	var e error

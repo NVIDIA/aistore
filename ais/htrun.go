@@ -3070,20 +3070,6 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	return cmn.WriteErrJSON(w, r, out, err)
 }
 
-func (h *htrun) readActionMsgRaw(w http.ResponseWriter, r *http.Request) (am actMsgRaw, err error) {
-	am.body, err = cos.ReadAllN(r.Body, r.ContentLength)
-	cos.Close(r.Body)
-	if err != nil {
-		h.writeErr(w, r, err)
-		return am, err
-	}
-	am.msg = &apc.ActMsg{}
-	if err = jsoniter.Unmarshal(am.body, am.msg); err != nil {
-		return am, cmn.WriteErrJSON(w, r, am.msg, err)
-	}
-	return am, nil
-}
-
 // (via apc.WhatNodeStatsAndStatus)
 func (h *htrun) _status(smap *smapX) (daeStatus string) {
 	self := smap.GetNode(h.si.ID()) // updated flags
