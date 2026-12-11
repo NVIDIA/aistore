@@ -71,8 +71,6 @@ import (
 // 7. large-cluster bench
 // 8. reuse pagecache for A-flow (!); update relnotes on mixed versions (see 5.3 NBI notes)
 
-const pgcAutoPage = apc.MaxPageSizeAIS // when lsmsg.PageSize == 0
-
 var errPgcReplaced = errors.New("replaced while listing")
 
 // cache policy; byte limits and timers are derived at init

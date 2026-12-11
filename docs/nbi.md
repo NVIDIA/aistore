@@ -295,7 +295,7 @@ In the Python SDK, the corresponding flag is [`ListObjectFlag.NBI`](https://gith
 
 ### Pagination
 
-The owner proxy returns the requested number of entries per page, except when fewer entries remain. Native API `PageSize=0` selects `MaxPageSizeAIS` (10K); S3 clients retain their normal `max-keys` defaults.
+The owner proxy returns the requested number of entries per page, except when fewer entries remain. For the native API, `MaxPageSizeAIS` (10,000) is the default when `PageSize=0` and the maximum for larger requests. Use the continuation token to retrieve remaining entries. S3 clients use the usual `max-keys` rules.
 
 Target page sizes are independent of the client page size. Targets read pages sized by the proxy from inventory chunks, and the proxy retains unused entries across client pages. A client page can therefore be served entirely from the proxy cache.
 

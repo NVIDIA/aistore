@@ -212,6 +212,9 @@ func (c *lsoCtx) lsPage() (*cmn.LsoRes, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !c.listRemote && (lsmsg.PageSize == 0 || lsmsg.PageSize > apc.MaxPageSizeAIS) {
+		lsmsg.PageSize = apc.MaxPageSizeAIS
+	}
 	if lsmsg.IsFlagSet(apc.LsNBI) {
 		return c.lsNBI() // (owner proxy cache)
 	}
@@ -451,9 +454,6 @@ func (c *lsoCtx) lsObjsA() (allEntries *cmn.LsoRes, err error) {
 		results   sliceResults
 	)
 	debug.Assert(!lsmsg.IsFlagSet(apc.LsNBI))
-	if lsmsg.PageSize == 0 {
-		lsmsg.PageSize = apc.MaxPageSizeAIS
-	}
 
 	actMsgExt = p.newAmsgActVal(apc.ActList, &lsmsg)
 	args = allocBcArgs()
@@ -766,9 +766,6 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 		want    = int(lsmsg.PageSize)
 		invName = c.r.Header.Get(apc.HdrInvName)
 	)
-	if want == 0 {
-		want = pgcAutoPage
-	}
 
 	cached.mu.Lock()
 	defer func() {
@@ -867,7 +864,7 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 // hit when no target was called
 func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, bool, error) {
 	cached := c.cached
-	out := make(cmn.LsoEntries, 0, min(want, pgcAutoPage))
+	out := make(cmn.LsoEntries, 0, want)
 	cached.working = int64(cap(out)) * pgcPtrSize
 	defer func() { cached.working = 0 }()
 	hit := true

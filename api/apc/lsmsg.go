@@ -96,8 +96,8 @@ const (
 
 	// instead of (remote) bucket: list native bucket inventory (NBI) snapshot
 	// NOTE on pagination:
-	// owner proxy caches per-target pages and returns exactly PageSize entries (except the last page);
-	// PageSize=0 => MaxPageSizeAIS
+	// owner proxy caches per-target pages and returns the requested number of entries, up to MaxPageSizeAIS;
+	// PageSize=0 => MaxPageSizeAIS, and the last page may contain fewer entries
 	LsNBI
 
 	// list only the files in archives: no archives, no other objects, no virtual directories
@@ -242,7 +242,8 @@ type (
 		// `LsNameOnly`, `LsNameSize`, `LsNoRecursion`).
 		Flags uint64 `json:"flags,string"` // +gen:optional
 		// Maximum entries returned in a single page. `0` selects the
-		// server-side default.
+		// server-side default. Local listings (including LsCached) and
+		// NBI cap the page size at MaxPageSizeAIS.
 		PageSize int64 `json:"pagesize"` // +gen:optional
 	}
 )

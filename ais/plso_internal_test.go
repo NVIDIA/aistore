@@ -656,19 +656,19 @@ func TestNbiEOFReplay(t *testing.T) {
 		t.Run("after-"+token, func(t *testing.T) {
 			c, calls := newTestNbiContext(t)
 			c.lsmsg.ContinuationToken, c.lsmsg.PageSize = token, 0
-			first, err := c.lsNBI()
+			first, err := c.lsPage()
 			tassert.CheckFatal(t, err)
 			tassert.Fatalf(t, first.ContinuationToken == "" && first.Flags == 1, "expected EOF")
 			cached := c.p.pagecache.m[c.lsmsg.UUID]
 			tassert.Fatalf(t, cached != nil && cached.prev.valid, "EOF reply was not retained")
 			n := calls.Load()
 			// an equal effective size must replay before membership checks
-			c.lsmsg.PageSize = pgcAutoPage
+			c.lsmsg.PageSize = apc.MaxPageSizeAIS + 1
 			next := newSmap()
 			next.Version, next.Primary = c.smap.Version+1, c.smap.Primary
 			c.p.owner.smap.smap.Store(next)
 			c.smap = next
-			replay, err := c.lsNBI()
+			replay, err := c.lsPage()
 			tassert.CheckFatal(t, err)
 			tassert.Fatalf(t, calls.Load() == n && reflect.DeepEqual(first, replay), "EOF retry changed the retained reply")
 		})
@@ -969,7 +969,7 @@ func TestPageCacheMerge(t *testing.T) {
 		}
 	}
 
-	for _, want := range []int{1, 10, 999, pgcAutoPage} {
+	for _, want := range []int{1, 10, 999, apc.MaxPageSizeAIS} {
 		var (
 			cached = &pgcXact{}
 			calls  = make([]int, ntgts)
