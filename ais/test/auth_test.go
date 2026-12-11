@@ -6,7 +6,9 @@
 package integration_test
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -568,6 +570,78 @@ func TestAuthNoTokenTcode(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) { expectNoTokenTcode(t, test.run()) })
 	}
+}
+
+// targets reject direct (not proxy-mediated) access before reading the request body
+func TestAuthTargetVerifyBeforeBody(t *testing.T) {
+	if config := tools.GetClusterConfig(t); !config.Auth.RequiresProxyMediation() {
+		t.Skip("requires proxy mediation")
+	}
+
+	var (
+		bp    = tools.BaseAPIParams()
+		bck   = cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+		large = int64(cmn.MaxReqBodySize + 1)
+	)
+	smap, err := api.GetClusterMap(bp)
+	tassert.CheckFatal(t, err)
+	tsi, err := smap.GetRandTarget()
+	tassert.CheckFatal(t, err)
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+
+	var (
+		bckPath = apc.URLPathBuckets.Join(bck.Name)
+		objPath = apc.URLPathObjects.Join(bck.Name, "obj")
+		tgtURL  = tsi.URL(cmn.NetPublic)
+	)
+	for _, test := range []struct {
+		name, method, path string
+		size               int64
+	}{
+		{"bucket-delete", http.MethodDelete, bckPath, large},
+		{"bucket-delete-chunked", http.MethodDelete, bckPath, -1},
+		{"bucket-post", http.MethodPost, bckPath, large},
+		{"bucket-post-chunked", http.MethodPost, bckPath, -1},
+		{"object-delete", http.MethodDelete, objPath, large},
+		{"object-delete-chunked", http.MethodDelete, objPath, -1},
+		{"object-post", http.MethodPost, objPath, large},
+		{"object-post-chunked", http.MethodPost, objPath, -1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			body := &stallBody{head: []byte(`{"action":"` + trand.String(100)), done: ctx.Done()}
+
+			req, err := http.NewRequestWithContext(ctx, test.method, tgtURL+test.path, body)
+			tassert.CheckFatal(t, err)
+			req.ContentLength = test.size
+			// avoid net/http draining the stalled body before replying
+			req.Close = true
+			req.Header.Set(cos.HdrContentType, cos.ContentJSON)
+			resp, err := bp.Client.Do(req)
+			tassert.CheckFatal(t, err)
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			tassert.Fatalf(t, resp.StatusCode == http.StatusForbidden,
+				"expected status %d, got %d: %s", http.StatusForbidden, resp.StatusCode, cos.BHead(b))
+		})
+	}
+}
+
+// send a short prefix, then stall until done
+type stallBody struct {
+	head []byte
+	done <-chan struct{}
+}
+
+func (s *stallBody) Read(p []byte) (int, error) {
+	if len(s.head) > 0 {
+		n := copy(p, s.head)
+		s.head = s.head[n:]
+		return n, nil
+	}
+	<-s.done
+	return 0, io.ErrUnexpectedEOF
 }
 
 func TestAuthRequireNoTokenTcode(t *testing.T) {

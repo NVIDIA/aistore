@@ -1226,6 +1226,12 @@ func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom
 
 // DELETE [ { action } ] /v1/objects/bucket-name/object-name
 func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
+	if err := t.parseReq(w, r, apireq); err != nil {
+		return
+	}
+	if !t.verifyObjVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
 	// - redirected DELETE carries no body; a client may still replay it with one (chunked: signed as zero length)
 	// - relayed DELETE: body already limited by the proxy
 	if err := cmn.LimitReqBody(w, r, cmn.MaxReqBodySize); err != nil {
@@ -1234,12 +1240,6 @@ func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *a
 	}
 	var msg actMsgExt
 	if err := readJSON(w, r, &msg); err != nil {
-		return
-	}
-	if err := t.parseReq(w, r, apireq); err != nil {
-		return
-	}
-	if !t.verifyObjVerb(w, r, apireq.dpq) {
 		return
 	}
 
@@ -1284,10 +1284,30 @@ func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *a
 	core.FreeLOM(lom)
 }
 
+// parseReq without (re)parsing the query (see httpobjpost)
+func (t *target) parseObjPost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) (err error) {
+	apireq.items, err = t.parseURL(w, r, apireq.prefix, apireq.after, false)
+	if err != nil {
+		return err
+	}
+	bckName := apireq.items[apireq.bckIdx]
+	if apireq.bck, err = newBckFromQ(bckName, nil, apireq.dpq); err != nil {
+		t.writeErr(w, r, err)
+	}
+	return err
+}
+
 // POST /v1/objects/bucket-name/object-name
 func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
 	if r.URL.Path == apc.URLPathObjects.S { // head-batch: no bucket in the URL
 		t.httpobjhdb(w, r, apireq.dpq)
+		return
+	}
+	if err := apireq.dpq.parse(r.URL.RawQuery); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
+	if !t.verifyObjVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
 		return
 	}
 	msg, err := t.readActionMsg(w, r)
@@ -1297,10 +1317,7 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 	if msg.Action == apc.ActBlobDl {
 		apireq.after = 1
 	}
-	if t.parseReq(w, r, apireq) != nil {
-		return
-	}
-	if !t.verifyObjVerb(w, r, apireq.dpq) {
+	if t.parseObjPost(w, r, apireq) != nil {
 		return
 	}
 	if err := validateObjPostName(msg, apireq); err != nil {
