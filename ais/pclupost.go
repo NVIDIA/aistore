@@ -251,7 +251,7 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 	p, w, r := c.p, c.w, c.r
 	switch c.apiOp {
 	case apc.Keepalive:
-		body, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize) // (cluster metadata)
+		body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 		if err != nil {
 			return true
 		}
@@ -266,7 +266,7 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
 			return true
 		}
-		if p.readJSON(w, r, &c.regReq.SI, cmn.MaxReqBodySize) != nil {
+		if p.readCtrlJSON(w, r, &c.regReq.SI, cmn.MaxCtrlBodySize) != nil {
 			return true
 		}
 		c.nsi = c.regReq.SI
@@ -280,7 +280,7 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		// NOTE: node ID and 3-networks configuration is obtained from the node itself
 		*c.nsi = *si
 	case apc.SelfJoin: // (auto-join at node startup)
-		body, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize) // (cluster metadata)
+		body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 		if err != nil {
 			return true
 		}

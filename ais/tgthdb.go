@@ -122,7 +122,7 @@ func (t *target) objHeadBatch(w http.ResponseWriter, r *http.Request) (ecode int
 		cause := fmt.Errorf("%s: %s rejected due to resource pressure", t, apc.HdbTag)
 		return http.StatusTooManyRequests, cmn.NewErrTooManyRequests(cause, http.StatusTooManyRequests)
 	}
-	body, err := cmn.ReadAllLarge(r.Body, r.ContentLength)
+	body, err := cmn.ReadAllIntra(r.Body, r.ContentLength)
 	cos.Close(r.Body)
 	if err != nil {
 		return http.StatusBadRequest, err

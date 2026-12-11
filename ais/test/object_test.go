@@ -3679,7 +3679,7 @@ func TestProxyControlBodies(t *testing.T) {
 			}
 
 			request(http.MethodPatch, apc.ActMsg{Value: cos.StrKVs{"key": "value"}}, http.StatusOK)
-			oversized := apc.ActMsg{Value: cos.StrKVs{"key": strings.Repeat("x", cmn.MaxReqBodySize)}}
+			oversized := apc.ActMsg{Value: cos.StrKVs{"key": strings.Repeat("x", cmn.MaxCtrlBodySize)}}
 			request(http.MethodPatch, oversized, http.StatusRequestEntityTooLarge)
 			request(http.MethodDelete, oversized, http.StatusRequestEntityTooLarge)
 			// POST actions have the larger budget and carry no object data

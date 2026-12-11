@@ -148,6 +148,20 @@ func (h *htrun) parseReq(w http.ResponseWriter, r *http.Request, apireq *apiRequ
 	return err
 }
 
+// same as parseReq, with the query already parsed (e.g., to verify the caller before reading the body)
+func (h *htrun) parseReqNoQuery(w http.ResponseWriter, r *http.Request, apireq *apiRequest) (err error) {
+	debug.Assert(apireq.dpq != nil)
+	apireq.items, err = h.parseURL(w, r, apireq.prefix, apireq.after, false)
+	if err != nil {
+		return err
+	}
+	bckName := apireq.items[apireq.bckIdx]
+	if apireq.bck, err = newBckFromQ(bckName, nil, apireq.dpq); err != nil {
+		h.writeErr(w, r, err)
+	}
+	return err
+}
+
 func (h *htrun) cluMeta(opts cmetaFillOpt) (*cluMeta, error) {
 	cm := &cluMeta{SI: h.si}
 	if voteInProgress() != nil {
@@ -3053,7 +3067,7 @@ func (h *htrun) newAmsg(amsg *apc.ActMsg, bmd *bucketMD, uuid ...string) *actMsg
 }
 
 // apc.ActMsg c-tor and reader
-// (compare w/ readActionMsgRaw)
+// (compare w/ proxy readCtrlMsg and readCtrlMsgRaw)
 func (*htrun) readActionMsg(w http.ResponseWriter, r *http.Request) (msg *apc.ActMsg, err error) {
 	msg = &apc.ActMsg{}
 	err = cmn.ReadJSON(w, r, msg)
@@ -3067,7 +3081,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	if err == nil || err == io.EOF {
 		return nil
 	}
-	if ebody := cmn.ReqBodyExceeded(r); ebody != nil {
+	if ebody := cmn.CtrlBodyExceeded(r); ebody != nil {
 		cmn.WriteErr(w, r, ebody)
 		return ebody
 	}

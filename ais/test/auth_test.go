@@ -581,7 +581,7 @@ func TestAuthTargetVerifyBeforeBody(t *testing.T) {
 	var (
 		bp    = tools.BaseAPIParams()
 		bck   = cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
-		large = int64(cmn.MaxReqBodySize + 1)
+		large = int64(cmn.MaxCtrlBodySize + 1)
 	)
 	smap, err := api.GetClusterMap(bp)
 	tassert.CheckFatal(t, err)

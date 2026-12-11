@@ -129,16 +129,17 @@ func ParseURL(path string, itemsPresent []string, itemsAfter int, splitAfter boo
 	return apiItems, nil
 }
 
-// client request body limits:
+// control request body limits:
 // - apply to requests arriving via public network (intra-cluster requests are not limited)
 // - compare w/ per-request limits in ais/s3 (s3.ReadBody)
 const (
-	MaxReqBodySize      = cos.MiB
-	MaxLargeReqBodySize = 64 * cos.MiB // explicit lists: object names, get-batch entries, multipart parts, etc.
+	MaxCtrlBodySize      = cos.MiB
+	MaxLargeCtrlBodySize = 64 * cos.MiB // explicit lists: object names, get-batch entries, multipart parts, etc.
+	MaxIntraEagerAlloc   = 64 * cos.MiB // not a limit: eager allocation for sizes from intra-cluster peers (see ReadAllIntra)
 )
 
 // reject known size over the limit; bound chunked (unknown size) reads
-func LimitReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
+func LimitCtrlBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
 	switch {
 	case r.ContentLength > maxSize:
 		return &ErrReqBodyTooLarge{size: r.ContentLength, limit: maxSize}
@@ -148,23 +149,36 @@ func LimitReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
 	return nil
 }
 
-// return non-nil when a limited (see LimitReqBody) request body was exceeded
+// return non-nil when a limited (see LimitCtrlBody) control body was exceeded
 // - http.MaxBytesReader keeps returning its error, including for zero-length reads
 // - jsoniter does not preserve reader errors; probe the body instead
-func ReqBodyExceeded(r *http.Request) *ErrReqBodyTooLarge {
+func CtrlBodyExceeded(r *http.Request) *ErrReqBodyTooLarge {
 	_, err := r.Body.Read(nil)
-	return ReqBodyErr(err)
+	return reqBodyErr(err)
+}
+
+// limit, drain, and close a control body that is not to be decoded
+func DrainCtrlBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
+	if err := LimitCtrlBody(w, r, maxSize); err != nil {
+		return err
+	}
+	err := cos.DrainReader(r.Body)
+	cos.Close(r.Body)
+	if ebody := reqBodyErr(err); ebody != nil {
+		return ebody
+	}
+	return err
 }
 
 // read all; given known size, allocate once
-// - eager allocation is bounded by MaxReqBodySize: size may come from untrusted Content-Length
-// - see also: ReadAllLarge
-func ReadAllN(r io.Reader, size int64) ([]byte, error) { return readAllN(r, size, MaxReqBodySize) }
+// - eager allocation is bounded by MaxCtrlBodySize: size may come from untrusted Content-Length
+// - see also: ReadAllIntra
+func ReadAllN(r io.Reader, size int64) ([]byte, error) { return readAllN(r, size, MaxCtrlBodySize) }
 
-// same as ReadAllN, with eager allocation bounded by MaxLargeReqBodySize
+// same as ReadAllN, with eager allocation bounded by MaxIntraEagerAlloc
 // - only for sizes from intra-cluster peers (e.g., cluster metadata, HeadBatch)
-func ReadAllLarge(r io.Reader, size int64) ([]byte, error) {
-	return readAllN(r, size, MaxLargeReqBodySize)
+func ReadAllIntra(r io.Reader, size int64) ([]byte, error) {
+	return readAllN(r, size, MaxIntraEagerAlloc)
 }
 
 func readAllN(r io.Reader, size, maxEager int64) (b []byte, err error) {
@@ -196,17 +210,17 @@ func readAllN(r io.Reader, size, maxEager int64) (b []byte, err error) {
 }
 
 // read the request body and close it
-func ReadBytes(r *http.Request) ([]byte, error) { return readBytes(r, MaxReqBodySize) }
+func ReadBytes(r *http.Request) ([]byte, error) { return readBytes(r, MaxCtrlBodySize) }
 
-// (see ReadAllLarge)
-func ReadBytesLarge(r *http.Request) ([]byte, error) { return readBytes(r, MaxLargeReqBodySize) }
+// (see ReadAllIntra)
+func ReadBytesIntra(r *http.Request) ([]byte, error) { return readBytes(r, MaxIntraEagerAlloc) }
 
 func readBytes(r *http.Request, maxEager int64) (b []byte, err error) {
 	var e error
 
 	b, e = readAllN(r.Body, r.ContentLength, maxEager)
 	if e != nil {
-		if ebody := ReqBodyErr(e); ebody != nil {
+		if ebody := reqBodyErr(e); ebody != nil {
 			cos.Close(r.Body)
 			return nil, ebody
 		}
@@ -231,7 +245,7 @@ func ReadJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	if err == nil {
 		return
 	}
-	if ebody := ReqBodyExceeded(r); ebody != nil {
+	if ebody := CtrlBodyExceeded(r); ebody != nil {
 		WriteErr(w, r, ebody)
 		return ebody
 	}

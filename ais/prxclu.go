@@ -154,7 +154,7 @@ func (p *proxy) xquery(w http.ResponseWriter, r *http.Request, what string, quer
 		return
 	}
 	var xactMsg xact.QueryMsg
-	if err := p.readJSON(w, r, &xactMsg, cmn.MaxReqBodySize); err != nil {
+	if err := p.readCtrlJSON(w, r, &xactMsg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	xactMsg.Kind, _ = xact.GetKindName(xactMsg.Kind) // convert display name => kind
@@ -212,7 +212,7 @@ func (p *proxy) xquery(w http.ResponseWriter, r *http.Request, what string, quer
 // apc.WhatAllRunningXacts
 func (p *proxy) xgetRunning(w http.ResponseWriter, r *http.Request, what string, query url.Values) {
 	var xactMsg xact.QueryMsg
-	if err := p.readJSON(w, r, &xactMsg, cmn.MaxReqBodySize); err != nil {
+	if err := p.readCtrlJSON(w, r, &xactMsg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	xactMsg.Kind, _ = xact.GetKindName(xactMsg.Kind) // convert display name => kind
@@ -323,7 +323,7 @@ func (p *proxy) _queryTs(w http.ResponseWriter, r *http.Request, query url.Value
 		body []byte
 	)
 	if r.Body != nil {
-		body, err = p.readReqBody(w, r, cmn.MaxReqBodySize)
+		body, err = p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
 		if err != nil {
 			return nil, true
 		}
@@ -458,7 +458,7 @@ func (p *proxy) httpcluput(w http.ResponseWriter, r *http.Request, isPub bool) {
 }
 
 func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
-	msg, err := p.readActionMsg(w, r, cmn.MaxReqBodySize)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
 		return
 	}

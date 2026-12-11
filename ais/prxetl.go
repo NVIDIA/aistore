@@ -136,7 +136,7 @@ func (p *proxy) httpetlput(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TODO: introduce 2PC and move all these parsing/validation logics to the begin phase
-	b, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
+	b, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
 		return
 	}

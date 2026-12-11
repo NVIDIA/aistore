@@ -2373,7 +2373,7 @@ func TestRequestBodyLimit(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNoContent)
 				})
-				size := cmn.MaxReqBodySize
+				size := cmn.MaxCtrlBodySize
 				if large {
 					size++
 				}

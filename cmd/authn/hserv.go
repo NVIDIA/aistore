@@ -94,7 +94,7 @@ func (h *hserv) Run() error {
 func (h *hserv) registerHandler(path string, handler func(http.ResponseWriter, *http.Request)) {
 	// limit request bodies (all AuthN requests are client requests)
 	limited := func(w http.ResponseWriter, r *http.Request) {
-		if err := cmn.LimitReqBody(w, r, cmn.MaxReqBodySize); err != nil {
+		if err := cmn.LimitCtrlBody(w, r, cmn.MaxCtrlBodySize); err != nil {
 			cmn.WriteErr(w, r, err)
 			return
 		}

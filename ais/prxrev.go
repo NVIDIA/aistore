@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,10 @@ import (
 //     See TODO below.
 //  3. reverseRemAis: client request => remote AIS cluster. Public/remote relay,
 //     unstamped: different cluster, no shared node identity or signing keys.
+//  4. relayAction, relayObj: validated object control request => its target via
+//     intra-control call (htrun.call). Unlike (1), not streamed: the proxy sends
+//     the size-limited body and returns the target's response. See relay helpers
+//     at the bottom of this source.
 //
 // TODO (forwardCP => intra-control):
 //  - In production, pub-net routing may often entail going out of the server rack
@@ -123,7 +128,7 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 		if err := p.checkAccess(w, r, nil, ace); err != nil {
 			return
 		}
-		if p.prepareReqBody(w, r) != nil {
+		if p.limitRelayBody(w, r) != nil {
 			return
 		}
 		if ecode, err := p.revPubAllowed(r, apiEndpoint); err != nil {
@@ -248,7 +253,7 @@ func (p *proxy) revPubAllowed(r *http.Request, endpoint string) (int, error) {
 		if err != nil {
 			return http.StatusBadRequest, fmt.Errorf(cmn.FmtErrUnmarshal, p, "action message", cos.BHead(body), err)
 		}
-		restoreReqBody(r, body)
+		setBufferedBody(r, body)
 		if slices.Contains(revPubAction[:], word) {
 			return 0, nil
 		}
@@ -519,4 +524,103 @@ func (rp *reverseProxy) loadOrStore(uuid, rawURL string, newTr func(*cmn.Config)
 	// The last store wins, but correctness is unaffected: every entry is valid for its `uuid` and URL
 	rp.nodes.Store(uuid, &singleRProxy{rproxy, rawURL})
 	return rproxy
+}
+
+//
+// relay helpers (below):
+// - relayAction, relayObj: path 4 (see above)
+// - limitRelayBody, setBufferedBody: public control bodies relayed via path 1
+//
+
+// relay an object action; its body was already validated at the proxy
+func (p *proxy) relayAction(w http.ResponseWriter, r *http.Request, bck *meta.Bck, objName string, msg *apc.ActMsg) {
+	smap := p.owner.smap.get()
+	si, err := smap.HrwObjName2T(bck, objName)
+	if err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+	if cmn.Rom.V(5, cos.ModAIS) {
+		nlog.Infoln(msg.Action, bck.Cname(objName), "=>", si.StringEx())
+	}
+
+	var (
+		hdr     http.Header
+		timeout = apc.LongTimeout // (may involve remote backend)
+	)
+	switch msg.Action {
+	case apc.ActRenameObject, apc.ActCheckLock:
+		timeout = apc.DefaultTimeout
+	case apc.ActMptUpload:
+		// native user metadata (see api.MptArgs and target CustomMDFromHeader)
+		if vs, ok := r.Header[apc.HdrObjCustomMD]; ok {
+			hdr = http.Header{apc.HdrObjCustomMD: vs}
+		}
+	}
+	p.relayObj(w, r, smap, si, cos.MustMarshal(msg), hdr, timeout)
+}
+
+// relay validated object request to its target via intra-control call
+// - body: validated (and size-limited) action message
+// - hdr: client headers to forward, if any
+func (p *proxy) relayObj(w http.ResponseWriter, r *http.Request, smap *smapX, tsi *meta.Snode, body []byte, hdr http.Header, timeout time.Duration) {
+	// keep object name intact (see also redurl)
+	path := r.URL.Path
+	if cmn.HasSpecialSymbols(path) {
+		path = r.URL.EscapedPath()
+	}
+	cargs := allocCargs()
+	{
+		cargs.si = tsi
+		cargs.req = cmn.HreqArgs{Method: r.Method, Path: path, RawQuery: r.URL.RawQuery, Header: hdr, Body: body}
+		cargs.timeout = timeout
+	}
+	res := p.call(cargs, smap)
+	freeCargs(cargs)
+
+	switch {
+	case res.err == nil:
+		if l := len(res.bytes); l > 0 {
+			w.Header().Set(cos.HdrContentLength, strconv.Itoa(l))
+			w.WriteHeader(res.status)
+			w.Write(res.bytes)
+		} else {
+			w.WriteHeader(res.status)
+		}
+	case res.status == http.StatusLocked:
+		// check-lock: write-locked (see api.CheckObjectLock)
+		w.WriteHeader(res.status)
+	default:
+		// no target status (e.g., connection refused) or failed to read successful response
+		ecode := res.status
+		if ecode < http.StatusBadRequest {
+			ecode = http.StatusBadGateway
+		}
+		p.writeErr(w, r, res.toErr(), ecode)
+	}
+	freeCR(res)
+}
+
+// bound public control bodies before relaying; buffer only unknown sizes
+// (signed relay carries the exact length - see setIntraHdrs)
+func (p *proxy) limitRelayBody(w http.ResponseWriter, r *http.Request) error {
+	if r.ContentLength >= 0 {
+		return p.limitPubBody(w, r, cmn.MaxCtrlBodySize)
+	}
+	body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
+	if err != nil {
+		return err
+	}
+	setBufferedBody(r, body)
+	return nil
+}
+
+// install a buffered body with its exact length (no chunked transfer encoding)
+func setBufferedBody(r *http.Request, body []byte) {
+	r.Body = http.NoBody
+	if len(body) != 0 {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
 }

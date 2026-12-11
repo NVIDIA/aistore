@@ -1489,16 +1489,16 @@ func TestSetIntraHdrs_ClearsRelayedSenderHdrs(t *testing.T) {
 	tassert.Errorf(t, got == "true", "%s: got %q, expected %q", apc.HdrSenderIsPrimary, got, "true")
 }
 
-func TestProxyReqBodyLimit(t *testing.T) {
+func TestProxyCtrlBodyLimit(t *testing.T) {
 	p := &proxy{}
 	for _, test := range []struct {
 		name        string
 		size, limit int
 		status      int
 	}{
-		{"default-exact", cmn.MaxReqBodySize, cmn.MaxReqBodySize, http.StatusOK},
-		{"default-over", cmn.MaxReqBodySize + 1, cmn.MaxReqBodySize, http.StatusRequestEntityTooLarge},
-		{"large-allowed", 2 * cos.MiB, cmn.MaxLargeReqBodySize, http.StatusOK},
+		{"default-exact", cmn.MaxCtrlBodySize, cmn.MaxCtrlBodySize, http.StatusOK},
+		{"default-over", cmn.MaxCtrlBodySize + 1, cmn.MaxCtrlBodySize, http.StatusRequestEntityTooLarge},
+		{"large-allowed", 2 * cos.MiB, cmn.MaxLargeCtrlBodySize, http.StatusOK},
 	} {
 		for _, chunked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/chunked=%t", test.name, chunked), func(t *testing.T) {
@@ -1510,7 +1510,7 @@ func TestProxyReqBodyLimit(t *testing.T) {
 				}
 				r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
 				w := httptest.NewRecorder()
-				msg, err := p.readActionMsg(w, r, int64(test.limit))
+				msg, err := p.readCtrlMsg(w, r, int64(test.limit))
 				tassert.Fatalf(t, w.Code == test.status, "expected %d, got %d: %v", test.status, w.Code, err)
 				if test.status == http.StatusOK {
 					tassert.CheckFatal(t, err)
@@ -1523,30 +1523,30 @@ func TestProxyReqBodyLimit(t *testing.T) {
 	}
 	t.Run("known-large-over", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, http.NoBody)
-		r.ContentLength = cmn.MaxLargeReqBodySize + 1
+		r.ContentLength = cmn.MaxLargeCtrlBodySize + 1
 		r.Body = io.NopCloser(iotest.ErrReader(errors.New("must not read")))
 		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
 		w := httptest.NewRecorder()
-		_, err := p.readActionMsg(w, r, cmn.MaxLargeReqBodySize)
+		_, err := p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize)
 		tassert.Fatalf(t, w.Code == http.StatusRequestEntityTooLarge && cmn.IsErrReqBodyTooLarge(err), "expected early rejection: %d, %v", w.Code, err)
 	})
 	t.Run("intra-unlimited", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, strings.NewReader(`{"action":"trusted"}`))
 		r.ContentLength = -1
 		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetCtrl))
-		msg, err := p.readActionMsg(httptest.NewRecorder(), r, 1)
+		msg, err := p.readCtrlMsg(httptest.NewRecorder(), r, 1)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, msg.Action == "trusted", "unexpected intra-cluster request")
 	})
 }
 
-func TestProxyPrepareReqBody(t *testing.T) {
+func TestProxyLimitRelayBody(t *testing.T) {
 	p := &proxy{}
 	t.Run("known-no-read", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPatch, "/v1/objects/bck/obj", http.NoBody)
 		r.ContentLength = 10
 		r.Body = io.NopCloser(iotest.ErrReader(errors.New("must not read")))
-		tassert.CheckFatal(t, p.prepareReqBody(httptest.NewRecorder(), r))
+		tassert.CheckFatal(t, p.limitRelayBody(httptest.NewRecorder(), r))
 	})
 	t.Run("chunked-replay", func(t *testing.T) {
 		const body = `{"action":"set-custom","value":{"key":"value"}}`
@@ -1554,7 +1554,7 @@ func TestProxyPrepareReqBody(t *testing.T) {
 		r.ContentLength = -1
 		r.TransferEncoding = []string{"chunked"}
 		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
-		tassert.CheckFatal(t, p.prepareReqBody(httptest.NewRecorder(), r))
+		tassert.CheckFatal(t, p.limitRelayBody(httptest.NewRecorder(), r))
 		tassert.Fatalf(t, r.ContentLength == int64(len(body)) && len(r.TransferEncoding) == 0, "incorrect relay framing")
 		got, err := io.ReadAll(r.Body)
 		tassert.CheckFatal(t, err)
@@ -1580,7 +1580,7 @@ func TestReversePubBodyLimit(t *testing.T) {
 			t.Run(fmt.Sprintf("chunked=%t/large=%t", chunked, large), func(t *testing.T) {
 				body := `{"key":"value"}`
 				if large {
-					body = strings.Repeat("x", cmn.MaxReqBodySize+1)
+					body = strings.Repeat("x", cmn.MaxCtrlBodySize+1)
 				}
 				r := httptest.NewRequest(http.MethodPut, apc.URLPathReverseDae.Join(apc.ActSetConfig), strings.NewReader(body))
 				if chunked {

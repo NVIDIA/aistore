@@ -275,7 +275,7 @@ func freeBcastRes(results sliceResults) {
 // intra: size comes from a cluster peer (see htrun.call)
 func (res *callResult) read(body io.Reader, size int64, intra bool) {
 	if intra {
-		res.bytes, res.err = cmn.ReadAllLarge(body, size)
+		res.bytes, res.err = cmn.ReadAllIntra(body, size)
 	} else {
 		res.bytes, res.err = cmn.ReadAllN(body, size)
 	}

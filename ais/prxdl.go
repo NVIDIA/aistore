@@ -56,7 +56,7 @@ func (p *proxy) httpdladm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg := &dload.AdminBody{}
-	if err := p.readJSON(w, r, &msg, cmn.MaxReqBodySize); err != nil {
+	if err := p.readCtrlJSON(w, r, &msg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	if err := msg.Validate(r.Method == http.MethodDelete); err != nil {
@@ -97,7 +97,7 @@ func (p *proxy) httpdlpost(w http.ResponseWriter, r *http.Request) {
 
 	jobID := xact.PrefixDnlID + cos.GenUUID() // prefix to visually differentiate vs. xaction IDs
 
-	body, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
+	body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
 		return
 	}

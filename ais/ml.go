@@ -138,7 +138,7 @@ func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// body
-	body, errB := p.readReqBody(w, r, cmn.MaxLargeReqBodySize)
+	body, errB := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize)
 	if errB != nil {
 		return
 	}
@@ -391,16 +391,7 @@ func (t *target) mlHandler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(apc.HdrXactionID, xmoss.ID())
 
 		// phase 1 installed the proxy-validated request; drain (do not decode) the client replay
-		if err := cmn.LimitReqBody(w, r, cmn.MaxLargeReqBodySize); err != nil {
-			t.writeErr(w, r, err)
-			return
-		}
-		err := cos.DrainReader(r.Body)
-		cos.Close(r.Body)
-		if err != nil {
-			if ebody := cmn.ReqBodyErr(err); ebody != nil {
-				err = ebody
-			}
+		if err := cmn.DrainCtrlBody(w, r, cmn.MaxLargeCtrlBodySize); err != nil {
 			t.writeErr(w, r, err)
 			return
 		}

@@ -8,10 +8,8 @@
 package ais
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,8 +39,6 @@ import (
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
-
-	jsoniter "github.com/json-iterator/go"
 )
 
 const (
@@ -717,7 +713,7 @@ func (p *proxy) httpbckget(w http.ResponseWriter, r *http.Request, dpq *dpq) {
 			msg = &apc.ActMsg{Action: apc.ActList, Value: &apc.LsoMsg{}}
 		}
 	} else {
-		msg, err = p.readActionMsg(w, r, cmn.MaxReqBodySize)
+		msg, err = p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 		if err != nil {
 			return
 		}
@@ -1142,7 +1138,7 @@ func (p *proxy) httpobjdelete(w http.ResponseWriter, r *http.Request) {
 		redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraControl, "")
 		http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
 	} else {
-		body, err := p.readReqBody(w, r, cmn.MaxReqBodySize)
+		body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
 		if err != nil {
 			return
 		}
@@ -1165,7 +1161,7 @@ func (p *proxy) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *ap
 	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	am, err := p.readActionMsgRaw(w, r, cmn.MaxLargeReqBodySize) // (using user message as is w/ no "BMD fixup" on the target side)
+	am, err := p.readCtrlMsgRaw(w, r, cmn.MaxLargeCtrlBodySize) // (using user message as is w/ no "BMD fixup" on the target side)
 	if err != nil {
 		return
 	}
@@ -1597,7 +1593,7 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 		p.writeErr(w, r, err)
 		return
 	}
-	if msg, err = p.readActionMsg(w, r, cmn.MaxLargeReqBodySize); err != nil { // (archive: explicit list)
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize); err != nil { // (archive: explicit list)
 		return
 	}
 	bckArgs := allocBctx()
@@ -1697,7 +1693,7 @@ func (p *proxy) httpbckpost(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if msg, err = p.readActionMsg(w, r, cmn.MaxLargeReqBodySize); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize); err != nil {
 		return
 	}
 	bucket := apiItems[0]
@@ -2247,7 +2243,7 @@ func crerrStatus(err error) (ecode int) {
 // +gen:payload apc.ActBlobDl={"action": "blob-download", "value": {"chunk-size": 10485760, "num-workers": 4}}
 // Perform actions on objects (rename, promote, blob download, check lock)
 func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	msg, err := p.readActionMsg(w, r, cmn.MaxLargeReqBodySize)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -2528,7 +2524,7 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if msg, err = p.readActionMsg(w, r, cmn.MaxReqBodySize); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	if err := cos.MorphMarshal(msg.Value, &propsToUpdate); err != nil {
@@ -2675,7 +2671,7 @@ func (p *proxy) httpobjpatch(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", si.StringEx())
 	}
-	body, err := p.readReqBody(w, r, cmn.MaxReqBodySize)
+	body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -3154,7 +3150,7 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 
 	// action-message
 	query := r.URL.Query()
-	msg, err := p.readActionMsg(w, r, cmn.MaxReqBodySize)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -3278,7 +3274,7 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 		nlog.Warningf("%s: keepalive is already active - proceeding to resume (and reset) anyway", p)
 	}
 	p.keepalive.ctrl(kaResumeMsg)
-	body, err := p.readReqBody(w, r, cmn.MaxLargeReqBodySize) // (cluster metadata)
+	body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 	if err != nil {
 		return
 	}
@@ -3706,98 +3702,4 @@ func (p *proxy) ratelimit(bck *meta.Bck, verb string, smap *smapX) (ecode int, e
 		return http.StatusTooManyRequests, cmn.NewErrRateLimitFrontend()
 	}
 	return 0, nil
-}
-
-// limit public control requests; intra-cluster requests are trusted
-func (p *proxy) limitReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) error {
-	if r.ContentLength >= 0 && r.ContentLength <= maxSize {
-		return nil
-	}
-	if !reqIsPub(r) {
-		return nil
-	}
-	if err := cmn.LimitReqBody(w, r, maxSize); err != nil {
-		p.writeErr(w, r, err)
-		return err
-	}
-	return nil
-}
-
-// read a control body before decoding; jsoniter does not preserve reader errors
-// maxSize:
-// - public network: hard limit (413 on overflow)
-// - intra-control: not a limit; selects the eager-allocation bound (see cmn.ReadBytesLarge)
-func (p *proxy) readReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) ([]byte, error) {
-	if err := p.limitReqBody(w, r, maxSize); err != nil {
-		return nil, err
-	}
-	var (
-		body []byte
-		err  error
-	)
-	if maxSize > cmn.MaxReqBodySize && reqIsIntraCtrl(r) {
-		body, err = cmn.ReadBytesLarge(r) // (e.g., cluster metadata)
-	} else {
-		body, err = cmn.ReadBytes(r)
-	}
-	if err != nil {
-		p.writeErr(w, r, err)
-	}
-	return body, err
-}
-
-func (p *proxy) readJSON(w http.ResponseWriter, r *http.Request, out any, maxSize int64) error {
-	body, err := p.readReqBody(w, r, maxSize)
-	if err != nil {
-		return err
-	}
-	if err := jsoniter.Unmarshal(body, out); err != nil {
-		return cmn.WriteErrJSON(w, r, out, err)
-	}
-	return nil
-}
-
-func (p *proxy) readActionMsg(w http.ResponseWriter, r *http.Request, maxSize int64) (msg *apc.ActMsg, err error) {
-	if !reqIsPub(r) {
-		return p.htrun.readActionMsg(w, r)
-	}
-	msg = &apc.ActMsg{}
-	err = p.readJSON(w, r, msg, maxSize)
-	return
-}
-
-func (p *proxy) readActionMsgRaw(w http.ResponseWriter, r *http.Request, maxSize int64) (am actMsgRaw, err error) {
-	am.body, err = p.readReqBody(w, r, maxSize)
-	if err != nil {
-		return am, err
-	}
-	am.msg = &apc.ActMsg{}
-	if err = jsoniter.Unmarshal(am.body, am.msg); err != nil {
-		return am, cmn.WriteErrJSON(w, r, am.msg, err)
-	}
-	return am, nil
-}
-
-// bound control bodies before relaying; buffer only unknown sizes
-func (p *proxy) prepareReqBody(w http.ResponseWriter, r *http.Request) error {
-	if r.ContentLength >= 0 {
-		return p.limitReqBody(w, r, cmn.MaxReqBodySize)
-	}
-	body, err := p.readReqBody(w, r, cmn.MaxReqBodySize)
-	if err != nil {
-		return err
-	}
-	restoreReqBody(r, body)
-	return nil
-}
-
-// replay a buffered control body with its actual wire length
-func restoreReqBody(r *http.Request, body []byte) {
-	r.Body = http.NoBody
-	if len(body) != 0 {
-		r.Body = io.NopCloser(bytes.NewReader(body))
-	}
-	r.ContentLength = int64(len(body))
-	r.TransferEncoding = nil
-	r.Trailer = nil
 }

@@ -587,7 +587,7 @@ func validateOmittable(t *testing.T, c *ClusterConfig) {
 }
 
 func TestReadAllNBoundedPrealloc(t *testing.T) {
-	for _, read := range []func(io.Reader, int64) ([]byte, error){ReadAllN, ReadAllLarge} {
+	for _, read := range []func(io.Reader, int64) ([]byte, error){ReadAllN, ReadAllIntra} {
 		reader := io.MultiReader(strings.NewReader("x"), iotest.ErrReader(io.ErrUnexpectedEOF))
 		body, err := read(reader, math.MaxInt64)
 		if !errors.Is(err, io.ErrUnexpectedEOF) || string(body) != "x" {

@@ -311,7 +311,7 @@ type (
 		renewSize int64
 	}
 
-	// client request body exceeds MaxReqBodySize or MaxLargeReqBodySize
+	// control request body exceeds MaxCtrlBodySize or MaxLargeCtrlBodySize
 	ErrReqBodyTooLarge struct {
 		size  int64 // -1: chunked (unknown size)
 		limit int64
@@ -1623,8 +1623,8 @@ func IsErrReqBodyTooLarge(err error) bool {
 	return ok
 }
 
-// convert http.MaxBytesError (chunked body, see LimitReqBody); otherwise, return nil
-func ReqBodyErr(err error) *ErrReqBodyTooLarge {
+// convert http.MaxBytesError (chunked body, see LimitCtrlBody); otherwise, return nil
+func reqBodyErr(err error) *ErrReqBodyTooLarge {
 	if e, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return &ErrReqBodyTooLarge{size: -1, limit: e.Limit}
 	}
