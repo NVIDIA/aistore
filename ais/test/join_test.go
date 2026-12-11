@@ -497,37 +497,10 @@ func disableJoinRebalance(bp api.BaseParams, result chan<- error) {
 func TestPodDerivedRejoin(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
 
-	config := tools.GetClusterConfig(t)
-	config.Version, config.UUID = 0, ""
+	config, host, primaryURL, ports := privatePodCluster(t, 10, "ais-rejoin-test")
 	config.Rebalance.Enabled = true
 	config.Keepalive.Proxy.Interval = cos.Duration(45 * time.Second)
 	config.Keepalive.Proxy.Factor = 2
-	host, scheme := "127.0.0.1", "http"
-	if config.Net.UseIPv6 {
-		host = "::1"
-	}
-	if config.Net.HTTP.UseHTTPS {
-		scheme = "https"
-	}
-
-	// reserve distinct ports for the private cluster and its replacements
-	var listeners [10]net.Listener
-	var ports [len(listeners)]int
-	for i := range listeners {
-		listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-		tassert.CheckFatal(t, err)
-		t.Cleanup(func() { _ = listener.Close() })
-		listeners[i] = listener
-		ports[i] = listener.Addr().(*net.TCPAddr).Port
-	}
-	for _, listener := range listeners {
-		tassert.CheckFatal(t, listener.Close())
-	}
-	primaryURL := cmn.ProtoEndpoint(scheme, net.JoinHostPort(host, strconv.Itoa(ports[0])))
-	config.Proxy.PrimaryURL, config.Proxy.OriginalURL, config.Proxy.DiscoveryURL = primaryURL, primaryURL, primaryURL
-	t.Setenv(env.AisPrimaryEP, primaryURL)
-	t.Setenv(env.AisK8sNamespace, "ais-rejoin-test")
-	t.Setenv("AIS_DAEMON_ID", "")
 
 	start := func(role, pod string, public, control int, args ...string) func() {
 		t.Helper()
@@ -649,6 +622,39 @@ func TestPodDerivedRejoin(t *testing.T) {
 	checkRejoin(apc.Proxy, "ais-proxy-1", ports[7], ports[9], stopProxy, nil)
 }
 
+// privatePodCluster reserves nports distinct ports and points the config and the environment
+// at a private primary that listens on ports[0].
+func privatePodCluster(t *testing.T, nports int, namespace string) (config *cmn.Config, host, primaryURL string, ports []int) {
+	t.Helper()
+	config = tools.GetClusterConfig(t)
+	config.Version, config.UUID = 0, ""
+	host, scheme := "127.0.0.1", "http"
+	if config.Net.UseIPv6 {
+		host = "::1"
+	}
+	if config.Net.HTTP.UseHTTPS {
+		scheme = "https"
+	}
+	listeners := make([]net.Listener, nports)
+	ports = make([]int, nports)
+	for i := range listeners {
+		listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		tassert.CheckFatal(t, err)
+		t.Cleanup(func() { _ = listener.Close() })
+		listeners[i] = listener
+		ports[i] = listener.Addr().(*net.TCPAddr).Port
+	}
+	for _, listener := range listeners {
+		tassert.CheckFatal(t, listener.Close())
+	}
+	primaryURL = cmn.ProtoEndpoint(scheme, net.JoinHostPort(host, strconv.Itoa(ports[0])))
+	config.Proxy.PrimaryURL, config.Proxy.OriginalURL, config.Proxy.DiscoveryURL = primaryURL, primaryURL, primaryURL
+	t.Setenv(env.AisPrimaryEP, primaryURL)
+	t.Setenv(env.AisK8sNamespace, namespace)
+	t.Setenv("AIS_DAEMON_ID", "")
+	return config, host, primaryURL, ports
+}
+
 func TestPodDerivedRestartBadVMD(t *testing.T) {
 	testPodDerivedRestart(t, false /*missing*/)
 }
@@ -660,33 +666,7 @@ func TestPodDerivedRestartMissingMountpath(t *testing.T) {
 func testPodDerivedRestart(t *testing.T, missing bool) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
 
-	config := tools.GetClusterConfig(t)
-	config.Version, config.UUID = 0, ""
-	host, scheme := "127.0.0.1", "http"
-	if config.Net.UseIPv6 {
-		host = "::1"
-	}
-	if config.Net.HTTP.UseHTTPS {
-		scheme = "https"
-	}
-	// reserve distinct ports for the private cluster
-	var listeners [4]net.Listener
-	var ports [len(listeners)]int
-	for i := range listeners {
-		listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-		tassert.CheckFatal(t, err)
-		t.Cleanup(func() { _ = listener.Close() })
-		listeners[i] = listener
-		ports[i] = listener.Addr().(*net.TCPAddr).Port
-	}
-	for _, listener := range listeners {
-		tassert.CheckFatal(t, listener.Close())
-	}
-	primaryURL := cmn.ProtoEndpoint(scheme, net.JoinHostPort(host, strconv.Itoa(ports[0])))
-	config.Proxy.PrimaryURL, config.Proxy.OriginalURL, config.Proxy.DiscoveryURL = primaryURL, primaryURL, primaryURL
-	t.Setenv(env.AisPrimaryEP, primaryURL)
-	t.Setenv(env.AisK8sNamespace, "ais-vmd-test")
-	t.Setenv("AIS_DAEMON_ID", "")
+	config, host, primaryURL, ports := privatePodCluster(t, 4, "ais-vmd-test")
 
 	fspRoot := t.TempDir()
 	mpaths := []string{filepath.Join(fspRoot, "mp1"), filepath.Join(fspRoot, "mp2")}
@@ -801,33 +781,7 @@ func testPodDerivedRestart(t *testing.T, missing bool) {
 func TestPodDerivedPersistedPrecedence(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
 
-	config := tools.GetClusterConfig(t)
-	config.Version, config.UUID = 0, ""
-	host, scheme := "127.0.0.1", "http"
-	if config.Net.UseIPv6 {
-		host = "::1"
-	}
-	if config.Net.HTTP.UseHTTPS {
-		scheme = "https"
-	}
-	// reserve distinct ports for the private cluster
-	var listeners [4]net.Listener
-	var ports [len(listeners)]int
-	for i := range listeners {
-		listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-		tassert.CheckFatal(t, err)
-		t.Cleanup(func() { _ = listener.Close() })
-		listeners[i] = listener
-		ports[i] = listener.Addr().(*net.TCPAddr).Port
-	}
-	for _, listener := range listeners {
-		tassert.CheckFatal(t, listener.Close())
-	}
-	primaryURL := cmn.ProtoEndpoint(scheme, net.JoinHostPort(host, strconv.Itoa(ports[0])))
-	config.Proxy.PrimaryURL, config.Proxy.OriginalURL, config.Proxy.DiscoveryURL = primaryURL, primaryURL, primaryURL
-	t.Setenv(env.AisPrimaryEP, primaryURL)
-	t.Setenv(env.AisK8sNamespace, "ais-upgrade-test")
-	t.Setenv("AIS_DAEMON_ID", "")
+	config, host, primaryURL, ports := privatePodCluster(t, 4, "ais-upgrade-test")
 	t.Setenv("AIS_DAEMON_ID_SOURCE", "")
 
 	fspRoot := t.TempDir()
