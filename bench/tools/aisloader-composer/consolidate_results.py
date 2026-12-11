@@ -43,9 +43,13 @@ def nanoseconds_to_milliseconds(ns):
     return int(ns) / 1_000_000
 
 
-def bytes_per_second_to_gib_per_second(bps):
-    """Convert bytes per second to GiB per second."""
-    return int(bps) / (1024**3)
+def format_bytes(value):
+    """Format a byte count using binary units."""
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if round(value, 3) < 1024:
+            return f"{int(value)} B" if unit == "B" else f"{value:.3f} {unit}"
+        value /= 1024
+    return f"{value:.3f} TiB"
 
 
 # List files in the folder
@@ -104,9 +108,6 @@ for file_name in file_list:
                     print(f"Warning: No operations in {file_name}, skipping...")
                 continue
 
-            # Convert to appropriate units
-            throughput_gib_s = bytes_per_second_to_gib_per_second(throughput_bps)
-
             totals = STATS_BY_OP.setdefault(
                 op_name,
                 {
@@ -134,13 +135,13 @@ for file_name in file_list:
                 totals["sum_avg_latency"] += nanoseconds_to_milliseconds(avg_latency_ns)
                 totals["latency_count"] += 1
 
-            totals["sum_throughput"] += throughput_gib_s
+            totals["sum_throughput"] += throughput_bps
             totals["sum_errors"] += errors
             totals["sum_count"] += count
             totals["sum_bytes"] += bytes_transferred
             totals["file_count"] += 1
 
-            line = f"✓ {file_name}: {count:,} ops, {throughput_gib_s:.2f} GiB/s, {errors} errors"
+            line = f"✓ {file_name}: {count:,} ops, {format_bytes(throughput_bps)}/s, {errors} errors"
             if OPERATION == "auto":
                 totals["lines"].append(line)
             else:
@@ -167,7 +168,6 @@ for op_name, totals in STATS_BY_OP.items():
 
     # Calculate averages
     avg_throughput = totals["sum_throughput"] / totals["file_count"]
-    total_gib = totals["sum_bytes"] / (1024**3)
     if totals["latency_count"] > 0:
         min_lat = f"{totals['min_latency']:.3f} ms"
         avg_lat = f"{totals['sum_avg_latency'] / totals['latency_count']:.3f} ms"
@@ -186,11 +186,13 @@ for op_name, totals in STATS_BY_OP.items():
     print("=" * 80)
     print(f"Files Processed:                 {totals['file_count']}")
     print(f"Total Operations:                {totals['sum_count']:,}")
-    print(f"Total Data Transferred:          {total_gib:.2f} GiB")
+    print(f"Total Data Transferred:          {format_bytes(totals['sum_bytes'])}")
     print(f"Minimum Latency:                 {min_lat}")
     print(f"Average of Average Latencies:    {avg_lat}")
     print(f"Maximum Latency:                 {max_lat}")
-    print(f"Average Throughput:              {avg_throughput:.2f} GiB/s")
-    print(f"Summation of all Throughputs:    {totals['sum_throughput']:.2f} GiB/s")
+    print(f"Average Throughput:              {format_bytes(avg_throughput)}/s")
+    print(
+        f"Summation of all Throughputs:    {format_bytes(totals['sum_throughput'])}/s"
+    )
     print(f"Total Errors:                    {totals['sum_errors']}")
     print("=" * 80)
