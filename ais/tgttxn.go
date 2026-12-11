@@ -385,7 +385,7 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 		if nprops, err = t.validateNprops(c.bck, c.msg); err != nil {
 			return "", err
 		}
-		if !c.bck.Props.Chunks.EqualLayout(&nprops.Chunks) {
+		if nprops.Chunks.NeedsRechunk(&c.bck.Props.Chunks) {
 			// TODO: prepare and register rechunk here (as TCB does), store it on txnSetBucketProps,
 			// and abort it with the transaction. Commit currently creates the xaction after BMD becomes
 			// authoritative, so a failure can leave updated props without a queryable job.
@@ -450,7 +450,7 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 				xid = "" // not supporting multiple..
 			}
 		}
-		if !bprops.Chunks.EqualLayout(&nprops.Chunks) {
+		if nprops.Chunks.NeedsRechunk(&bprops.Chunks) {
 			return t.runRechunk(c.uuid, c.bck, &apc.RechunkMsg{ContinueOnError: true})
 		}
 		return xid, nil

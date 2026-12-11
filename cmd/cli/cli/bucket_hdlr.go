@@ -208,7 +208,7 @@ const setBpropsUsage = "Update bucket properties; the command accepts both JSON-
 	indent1 + "\t* ais bucket props set s3://mmm extra.aws.endpoint=\"\"\n" +
 	indent1 + "\t* ais bucket props set ais://nnn '{\"mirror\":{\"enabled\":true,\"copies\":2}}'\n" +
 	indent1 + "\tNotes:\n" +
-	indent1 + "\t* changing the bucket's 'chunks' layout properties automatically starts rechunk\n" +
+	indent1 + "\t* changing the bucket's 'chunks' layout properties starts rechunk only when 'chunks.rechunk=true' (default: true)\n" +
 	indent1 + "\t* for details and many more examples, see docs/cli/bucket.md\n" +
 	indent1 + "\t* to show bucket properties (names and current values), use 'ais bucket show'\n" +
 	indent1 + "\t* 'extra.custom' is an opaque string (up to 128 characters) for per-bucket user-defined metadata\n" +
