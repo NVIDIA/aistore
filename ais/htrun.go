@@ -57,6 +57,12 @@ const (
 	tagCM      = "recv-clumeta"
 )
 
+// cluster integrity error numbers (see ciError)
+const (
+	cieSmapUUIDRecv = 50
+	cieSmapUUIDJoin = 80
+)
+
 // extra or extended state - currently, target only
 type htext interface {
 	interruptedRestarted() (bool, bool)
@@ -2091,7 +2097,7 @@ func (h *htrun) extractSmap(payload msPayload, sender string, skipValidation boo
 		return newSmap, msg, nil
 	}
 
-	if err := smap.validateUUID(h.si, newSmap, sender, 50 /* ciError */); err != nil {
+	if err := smap.validateUUID(h.si, newSmap, sender, cieSmapUUIDRecv); err != nil {
 		return newSmap, msg, err // FATAL: cluster integrity error
 	}
 
@@ -2348,28 +2354,7 @@ func (h *htrun) join(htext htext, contactURLs []string) (*callResult, error) {
 		return nil, fmt.Errorf("%s (self) - not joining, am primary [%q]", h, primaryURL) // (unlikely)
 	}
 
-	var (
-		candidates               = make([]string, 0, 4+len(contactURLs))
-		selfPublicURL, pubValid  = cos.ParseURL(h.si.URL(cmn.NetPublic))
-		selfIntraURL, intraValid = cos.ParseURL(h.si.URL(cmn.NetIntraControl))
-	)
-	debug.Assertf(pubValid && intraValid, "%q (%t), %q (%t)", selfPublicURL, pubValid, selfIntraURL, intraValid)
-
-	// env first
-	if daemon.EP != "" {
-		candidates = _addCan(daemon.EP, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
-
-	candidates = _addCan(primaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	if psi != nil {
-		candidates = _addCan(psi.URL(cmn.NetPublic), selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
-	candidates = _addCan(config.Proxy.PrimaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	candidates = _addCan(config.Proxy.DiscoveryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	candidates = _addCan(config.Proxy.OriginalURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	for _, u := range contactURLs {
-		candidates = _addCan(u, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
+	candidates := h.primaryCandidates(config, primaryURL, psi, contactURLs)
 
 	// only the startup join waits for an unresolved hostname; later (re)joins may hold locks
 	var (
@@ -2429,6 +2414,33 @@ func (h *htrun) join(htext htext, contactURLs []string) (*callResult, error) {
 	err := res.err
 	freeCR(res)
 	return res, err
+}
+
+// URLs at which the primary may be reached, in the order of preference
+func (h *htrun) primaryCandidates(config *cmn.Config, primaryURL string, psi *meta.Snode, contactURLs []string) []string {
+	var (
+		candidates               = make([]string, 0, 4+len(contactURLs))
+		selfPublicURL, pubValid  = cos.ParseURL(h.si.URL(cmn.NetPublic))
+		selfIntraURL, intraValid = cos.ParseURL(h.si.URL(cmn.NetIntraControl))
+	)
+	debug.Assertf(pubValid && intraValid, "%q (%t), %q (%t)", selfPublicURL, pubValid, selfIntraURL, intraValid)
+
+	// env first
+	if daemon.EP != "" {
+		candidates = _addCan(daemon.EP, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
+
+	candidates = _addCan(primaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	if psi != nil {
+		candidates = _addCan(psi.URL(cmn.NetPublic), selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
+	candidates = _addCan(config.Proxy.PrimaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	candidates = _addCan(config.Proxy.DiscoveryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	candidates = _addCan(config.Proxy.OriginalURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	for _, u := range contactURLs {
+		candidates = _addCan(u, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
+	return candidates
 }
 
 // joinAttempt carries the fixed inputs of one join

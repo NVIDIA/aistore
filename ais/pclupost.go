@@ -850,7 +850,7 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 			return false, false, nil
 		}
 	}
-	if err := c.smap.validateUUID(p.si, c.regReq.Smap, c.nsi.StringEx(), 80 /* ciError */); err != nil {
+	if err := c.smap.validateUUID(p.si, c.regReq.Smap, c.nsi.StringEx(), cieSmapUUIDJoin); err != nil {
 		return false, false, err
 	}
 	if c.apiOp == apc.Keepalive {
