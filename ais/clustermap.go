@@ -259,8 +259,8 @@ func (m *smapX) isValid() bool {
 		return false
 	}
 	if m.isPresent(m.Primary) {
-		cos.Assert(m.Primary.ID() != "")
-		return true
+		debug.Assert(m.Primary.ID() != "")
+		return m.Primary.ID() != ""
 	}
 	return false
 }
@@ -278,10 +278,12 @@ func (m *smapX) validate() error {
 	if m.Primary == nil {
 		return errors.New(clusterMap + ": primary <nil>")
 	}
+	if m.Primary.ID() == "" { // (received Smap may be malformed - see clupost.verify)
+		return errors.New(clusterMap + ": primary with empty ID")
+	}
 	if !m.isPresent(m.Primary) {
 		return errors.New(clusterMap + ": primary not present")
 	}
-	cos.Assert(m.Primary.ID() != "")
 	if !cos.IsValidUUID(m.UUID) {
 		return fmt.Errorf(clusterMap+": invalid UUID %q", m.UUID)
 	}

@@ -329,6 +329,80 @@ func TestSelfJoinResponseSigning(t *testing.T) {
 	tassert.Errorf(t, rec.Body.Len() > 0 && rec.Header().Get(apc.HdrJoinSig) == "", "unexpected unsigned response")
 }
 
+// send the map when an existing member cannot accept the new primary's metasync
+func TestSelfJoinNeedsSmap(t *testing.T) {
+	var (
+		p    = plTestProxy()
+		smap = placementTestSmap()
+		oldp = newSnode("p-old", apc.Proxy)
+	)
+	p.si = smap.Primary
+	key, _, err := cos.GenerateNodeKeyPair()
+	tassert.CheckFatal(t, err)
+	p.si.VerifyingKey = key
+
+	known := smap.clone()
+	known.addProxy(oldp)
+	known.Primary = oldp
+	unknown := known.clone()
+	unknown.delProxy(p.SID())
+	oldKey := known.clone()
+	oldKey.GetProxy(p.SID()).VerifyingKey = nil
+	other := unknown.clone()
+	other.UUID = cos.GenUUID()
+	// saved map names this primary (same ID) - restarted primary has a new key
+	samePrimary := known.clone()
+	samePrimary.Primary = samePrimary.GetProxy(p.SID())
+	restarted := samePrimary.clone()
+	restarted.GetProxy(p.SID()).VerifyingKey = nil
+
+	psi := newSnode("p-member", apc.Proxy)
+	smap.addProxy(psi)
+	smap.Version = unknown.Version + 1
+	sameVersion := unknown.clone()
+	sameVersion.Version = smap.Version
+
+	member, stranger := smap.Tmap[plT1], newSnode("t-stranger", apc.Target)
+	for _, test := range []struct {
+		name    string
+		reqSmap *smapX
+		nsi     *meta.Snode
+		started bool
+		auth    bool
+		want    bool
+	}{
+		{name: "unknown primary", reqSmap: unknown, nsi: member, started: true, want: true},
+		{name: "known primary", reqSmap: known, nsi: member, started: true, auth: true},
+		{name: "same primary", reqSmap: samePrimary, nsi: member, started: true, auth: true},
+		{name: "restarted primary, same ID", reqSmap: restarted, nsi: member, started: true, auth: true, want: true},
+		{name: "restarted primary w/o request auth", reqSmap: restarted, nsi: member, started: true},
+		{name: "stale key", reqSmap: oldKey, nsi: member, started: true, auth: true, want: true},
+		{name: "stale key without request auth", reqSmap: oldKey, nsi: member, started: true},
+		{name: "target w/o Smap", nsi: member, started: true},
+		{name: "other cluster", reqSmap: other, nsi: member, started: true},
+		{name: "same version", reqSmap: sameVersion, nsi: member, started: true},
+		{name: "not a member", reqSmap: unknown, nsi: stranger, started: true},
+		{name: "primary starting up", reqSmap: unknown, nsi: member},
+		{name: "proxy w/o Smap", nsi: psi, started: true},
+		{name: "proxy, unknown primary", reqSmap: unknown, nsi: psi, started: true, want: true},
+		{name: "proxy, known primary", reqSmap: known, nsi: psi, started: true, auth: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p.startup.cluster.Store(0)
+			if test.started {
+				p.startup.cluster.Store(mono.NanoTime())
+			}
+			c := &clupost{
+				p: p, smap: smap, nsi: test.nsi, config: &cmn.Config{},
+			}
+			c.config.Auth.IntraCluster = &cmn.IntraClusterConf{RequestAuth: test.auth}
+			c.regReq.Smap = test.reqSmap
+			got := c.rejoinSmap()
+			tassert.Errorf(t, (got != nil) == test.want, "rejoin Smap: expected map=%t, got %v", test.want, got)
+		})
+	}
+}
+
 //
 // join retries
 //

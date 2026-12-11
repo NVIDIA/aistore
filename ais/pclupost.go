@@ -148,7 +148,7 @@ func (p *proxy) httpclupost(w http.ResponseWriter, r *http.Request, isPub bool) 
 
 	// fast path: quick admission during cluster startup/restart
 	p.owner.smap.mu.Lock()
-	msync, _, err := c.joinKalive()
+	update, _, err := c.joinKalive()
 	if err == nil && (c.apiOp == apc.SelfJoin || c.apiOp == apc.AdminJoin) && !p.ClusterStarted() {
 		// retain peer metadata together with its Smap entry for primary startup
 		primary := p.primary()
@@ -170,7 +170,7 @@ func (p *proxy) httpclupost(w http.ResponseWriter, r *http.Request, isPub bool) 
 		p.writeErr(w, r, err)
 		return
 	}
-	c.dispatch(msync)
+	c.dispatch(update)
 }
 
 // respond to fastKalive from nodes
@@ -301,10 +301,16 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 func (c *clupost) verify() error {
 	switch c.apiOp {
 	case apc.SelfJoin: // TODO: support admin-join as well
-		return c.verifyJoinSecret()
+		if err := c.verifyJoinSecret(); err != nil {
+			return err
+		}
 	case apc.Keepalive:
 		// keepalives do not carry rebalance markers (see htrun.regTo)
 		c.regReq.Flags = c.regReq.Flags.Clear(rebMarkerFlags)
+	}
+	// (authenticated, if configured) ignore invalid Smap (see htrun.regTo)
+	if c.regReq.Smap != nil && c.regReq.Smap.validate() != nil {
+		c.regReq.Smap = nil
 	}
 	return nil
 }
@@ -520,68 +526,112 @@ func (c *clupost) resumeReb() {
 	}
 }
 
-// respond to the admitted (or not-updated) node and, when joining, broadcast the new Smap
-func (c *clupost) dispatch(msync bool) {
+// update means the admission path left the membership change for dispatch to commit
+func (c *clupost) dispatch(update bool) {
+	if update {
+		nlog.Infof("%s: %s(%q) %s (%s)", c.p, c.apiOp, c.action, c.nsi.StringEx(), c.regReq.Smap)
+	}
+	switch c.apiOp {
+	case apc.AdminJoin:
+		c.dispatchAdminJoin(update)
+	case apc.SelfJoin:
+		c.dispatchSelfJoin(update)
+	case apc.Keepalive:
+		if update {
+			c.mcastJoinedAsync()
+		}
+	}
+}
+
+func (c *clupost) dispatchAdminJoin(update bool) {
 	p, w, r := c.p, c.w, c.r
-	if !msync {
-		switch c.apiOp {
-		case apc.SelfJoin:
-			if len(c.p.joinSecret) > 0 {
-				c.signJoinResponse(nil)
-			}
-		case apc.AdminJoin:
-			// TODO: respond !updated (NOP)
-			p.writeJSON(w, r, apc.JoinNodeResult{DaemonID: c.nsi.ID()}, "")
+	result := apc.JoinNodeResult{DaemonID: c.nsi.ID()}
+	if !update {
+		// TODO: respond !updated (nop)
+		p.writeJSON(w, r, result, "")
+		return
+	}
+
+	// serialize admin-join with other membership changes
+	if err := p.beginMembership(c.msg.Action); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+	defer p.endMembership()
+
+	rebID, err := c.mcastJoined()
+	if err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+	result.RebalanceID = rebID
+	p.writeJSON(w, r, result, "")
+}
+
+func (c *clupost) dispatchSelfJoin(update bool) {
+	p, w, r := c.p, c.w, c.r
+	replySmap := c.rejoinSmap()
+	if !update && replySmap == nil {
+		if len(p.joinSecret) > 0 {
+			c.signJoinResponse(nil)
 		}
 		return
 	}
 
-	// go ahead to join
-	nlog.Infof("%s: %s(%q) %s (%s)", p, c.apiOp, c.action, c.nsi.StringEx(), c.regReq.Smap)
-
-	if c.apiOp == apc.AdminJoin {
-		// disallow admin-join when membership change is in progress, and vice versa
-		if err := p.beginMembership(c.msg.Action); err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		defer p.endMembership()
-
-		rebID, err := c.mcastJoined()
-		if err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		p.writeJSON(w, r, apc.JoinNodeResult{DaemonID: c.nsi.ID(), RebalanceID: rebID}, "")
+	md, err := p.cluMeta(cmetaFillOpt{skipSmap: true})
+	if err != nil {
+		p.writeErr(w, r, err)
 		return
 	}
+	md.Smap = replySmap
 
-	if c.apiOp == apc.SelfJoin {
-		// ordinary self-joins receive the updated Smap via metasync
-		md, err := p.cluMeta(cmetaFillOpt{skipSmap: true})
-		if err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		var (
-			ctx   *smapModifier
-			clone *smapX
-		)
-		if c.regReq.Flags.IsSet(cos.FastRejoin) {
-			ctx, clone = c.fastRejoin(md)
-		}
-		c.setVerHdr()
-		p.writeJoinJSON(w, r, md, path.Join(c.msg.Action, c.nsi.ID()), nodeJoinResponseHMACDomain)
-		if clone != nil {
-			// committed: metasync after responding (compare with mcastJoined)
-			c._joinedFinal(ctx, clone)
-			return
-		}
+	// fast rejoin commits before replying and includes the committed Smap and RMD
+	var (
+		ctx   *smapModifier
+		clone *smapX
+	)
+	if update && c.regReq.Flags.IsSet(cos.FastRejoin) {
+		ctx, clone = c.fastRejoin(md)
+	}
+	c.setVerHdr()
+	p.writeJoinJSON(w, r, md, path.Join(c.msg.Action, c.nsi.ID()), nodeJoinResponseHMACDomain)
+
+	// publish after replying; a retry may only need the Smap in the reply
+	switch {
+	case clone != nil:
+		c._joinedFinal(ctx, clone)
+	case update:
+		c.mcastJoinedAsync()
+	}
+}
+
+// use the admission Smap to bootstrap metasync for an existing member (target or proxy)
+// - no Smap: the node accepts metasync from any primary until cluster startup (see checkIntra)
+func (c *clupost) rejoinSmap() *smapX {
+	saved, current := c.regReq.Smap, c.smap
+	if saved == nil || !c.p.ClusterStarted() || current.GetNode(c.nsi.ID()) == nil {
+		return nil
 	}
 
+	// recover a changed or restarted primary only when the member can install this map
+	primary := c.p.si
+	if saved.UUID != current.UUID || saved.Version >= current.Version {
+		return nil
+	}
+
+	// metasync can update a stale map if the member knows the sender and can verify it
+	// (including restarted primary with the same ID and a new verifying key)
+	sender := saved.GetProxy(primary.ID())
+	if sender == nil || (c.config.Auth.IntraRequestAuthConfigured() && !sender.SameIncarnation(primary)) {
+		return current
+	}
+	return nil
+}
+
+func (c *clupost) mcastJoinedAsync() {
 	go func() {
 		if _, err := c.mcastJoined(); err != nil {
-			nlog.Errorf("%s: failed to join %s: %v", p, c.nsi.StringEx(), err)
+			nlog.Errorf("%s: failed to join %s: %v", c.p, c.nsi.StringEx(), err)
 		}
 	}()
 }

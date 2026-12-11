@@ -2329,12 +2329,23 @@ func (h *htrun) joinCluster(htext htext, primaryURLs []string) (*cluMeta, int, e
 		return nil, 0, err
 	}
 
-	// not being sent at cluster startup and keepalive
+	// startup admission and no-op retries can return an empty body
 	if len(res.bytes) == 0 {
 		return nil, 0, nil
 	}
 	cm, err := h.recvCluMeta(res.bytes)
-	return cm, 0, err
+	if err != nil {
+		return nil, 0, err
+	}
+	// check cluster identity before the caller applies any reply metadata
+	var sender string
+	if cm.SI != nil {
+		sender = cm.SI.StringEx() // (responding primary)
+	}
+	if err := h.owner.smap.get().validateUUID(h.si, cm.Smap, sender, cieSmapUUIDRecv); err != nil {
+		return nil, 0, err
+	}
+	return cm, 0, nil
 }
 
 func (h *htrun) join(htext htext, contactURLs []string) (*callResult, error) {
@@ -2687,8 +2698,8 @@ func (h *htrun) regTo(url string, psi *meta.Snode, tout time.Duration, htext hte
 		skipPrxKalive = h.si.IsProxy() || keepalive
 		opts          = cmetaFillOpt{
 			htext:      htext,
-			skipSmap:   skipPrxKalive, // when targets self- or admin-join
-			skipBMD:    skipPrxKalive, // ditto
+			skipSmap:   keepalive,     // when nodes self- or admin-join (see rejoinSmap)
+			skipBMD:    skipPrxKalive, // when targets self- or admin-join
 			skipRMD:    true,          // NOTE: not used yet
 			skipConfig: true,          // ditto
 			skipEtlMD:  true,          // ditto
@@ -2702,6 +2713,10 @@ func (h *htrun) regTo(url string, psi *meta.Snode, tout time.Duration, htext hte
 		res := allocCR()
 		res.err = err
 		return res
+	}
+	// send valid Smap only (e.g., not the startup Smap w/ zeroed-out primary - see secondaryStartup)
+	if cm.Smap != nil && cm.Smap.validate() != nil {
+		cm.Smap = nil
 	}
 	if h.si.IsTarget() {
 		if placement := cmn.GCO.Get().Placement; placement != nil {
