@@ -277,6 +277,11 @@ type (
 	}
 
 	ChunksConf struct {
+		// Automatically rechunk existing objects when the bucket's chunk layout changes.
+		// Defaults to true for an entirely zero section, like rebalance.enabled.
+		// In a partially specified initial section, set Rechunk explicitly.
+		Rechunk bool `json:"rechunk"`
+
 		// ObjSizeLimit is the object size threshold that triggers auto-chunking.
 		//  0   : never auto-chunk;
 		//  > 0 : auto-chunk using the configured ChunkSize if object size >= limit.
@@ -321,6 +326,8 @@ type (
 
 	// ChunksConfToSet is the partial-update counterpart of ChunksConf.
 	ChunksConfToSet struct {
+		// Automatically rechunk existing objects on chunk layout changes.
+		Rechunk *bool `json:"rechunk,omitempty"` // +gen:optional
 		// Object-size threshold (bytes) that triggers auto-chunking:
 		//   - `0`: Never auto-chunk.
 		//   - `>0`: Auto-chunk using `chunk_size` when object size is
@@ -2176,6 +2183,11 @@ func (c *ChunksConf) EqualLayout(other *ChunksConf) bool {
 		c.MaxMonolithicSize == other.MaxMonolithicSize
 }
 
+// NeedsRechunk reports whether applying c to the previous configuration starts rechunk.
+func (c *ChunksConf) NeedsRechunk(previous *ChunksConf) bool {
+	return c.Rechunk && !c.EqualLayout(previous)
+}
+
 // ChunkSizeFor returns the configured chunk size when the object must be chunked, zero otherwise.
 func (c *ChunksConf) ChunkSizeFor(size int64) int64 {
 	if size > int64(c.MaxMonolithicSize) || c.AutoEnabled() && size >= int64(c.ObjSizeLimit) {
@@ -2185,6 +2197,9 @@ func (c *ChunksConf) ChunkSizeFor(size int64) int64 {
 }
 
 func (c *ChunksConf) Validate() error {
+	if *c == (ChunksConf{}) {
+		c.Rechunk = true
+	}
 	switch {
 	case c.MaxMonolithicSize < 0:
 		return fmt.Errorf("invalid %s: %d (expecting a non-negative integer)", chunksmms, c.MaxMonolithicSize)

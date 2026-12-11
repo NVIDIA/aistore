@@ -124,12 +124,14 @@ func startRechunk(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objSizeL
 
 func setRechunkProps(bp api.BaseParams, bck cmn.Bck, objSizeLimit, chunkSize int64) (string, error) {
 	return setBucketChunks(bp, bck, &cmn.ChunksConfToSet{
+		Rechunk:      apc.Ptr(true),
 		ObjSizeLimit: apc.Ptr(cos.SizeIEC(objSizeLimit)), ChunkSize: apc.Ptr(cos.SizeIEC(chunkSize)),
 	})
 }
 
 func setRechunkPropsAndWait(bp api.BaseParams, bck cmn.Bck, objSizeLimit, chunkSize int64) error {
 	return setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{
+		Rechunk:      apc.Ptr(true),
 		ObjSizeLimit: apc.Ptr(cos.SizeIEC(objSizeLimit)), ChunkSize: apc.Ptr(cos.SizeIEC(chunkSize)),
 	})
 }
@@ -165,6 +167,7 @@ func testRechunkScenario(t *testing.T, bckMeta *meta.Bck, smallSize, largeSize, 
 	t.Cleanup(func() {
 		err := setBucketChunksAndWait(baseParams, bck, &cmn.ChunksConfToSet{
 			ObjSizeLimit: apc.Ptr(origChunks.ObjSizeLimit),
+			Rechunk:      apc.Ptr(origChunks.Rechunk),
 			ChunkSize:    apc.Ptr(origChunks.ChunkSize),
 		})
 		tassert.CheckError(t, err)
@@ -255,6 +258,7 @@ func TestRechunkAbort(t *testing.T) {
 	t.Cleanup(func() {
 		err := setBucketChunksAndWait(baseParams, bck, &cmn.ChunksConfToSet{
 			ObjSizeLimit: apc.Ptr(p.Chunks.ObjSizeLimit),
+			Rechunk:      apc.Ptr(p.Chunks.Rechunk),
 			ChunkSize:    apc.Ptr(p.Chunks.ChunkSize),
 		})
 		tassert.CheckError(t, err)
@@ -438,6 +442,7 @@ func testRechunkTwiceScenario(t *testing.T, firstProps, secondProps chunkProps, 
 	t.Cleanup(func() {
 		err := setBucketChunksAndWait(baseParams, bck, &cmn.ChunksConfToSet{
 			ObjSizeLimit: apc.Ptr(p.Chunks.ObjSizeLimit), ChunkSize: apc.Ptr(p.Chunks.ChunkSize),
+			Rechunk: apc.Ptr(p.Chunks.Rechunk),
 		})
 		tassert.CheckError(t, err)
 	})
@@ -539,6 +544,7 @@ func TestRechunkWhenRebRes(t *testing.T) {
 	t.Cleanup(func() {
 		err := setBucketChunksAndWait(baseParams, m.bck, &cmn.ChunksConfToSet{
 			ObjSizeLimit: apc.Ptr(p.Chunks.ObjSizeLimit),
+			Rechunk:      apc.Ptr(p.Chunks.Rechunk),
 			ChunkSize:    apc.Ptr(p.Chunks.ChunkSize),
 		})
 		tassert.CheckError(t, err)
@@ -623,6 +629,7 @@ func TestRechunkPrefix(t *testing.T) {
 	t.Cleanup(func() {
 		err := setBucketChunksAndWait(baseParams, bck, &cmn.ChunksConfToSet{
 			ObjSizeLimit: apc.Ptr(p.Chunks.ObjSizeLimit),
+			Rechunk:      apc.Ptr(p.Chunks.Rechunk),
 			ChunkSize:    apc.Ptr(p.Chunks.ChunkSize),
 		})
 		tassert.CheckError(t, err)
@@ -755,6 +762,7 @@ func TestRechunkIdempotent(t *testing.T) {
 	t.Cleanup(func() {
 		err := setBucketChunksAndWait(baseParams, bck, &cmn.ChunksConfToSet{
 			ObjSizeLimit: apc.Ptr(p.Chunks.ObjSizeLimit),
+			Rechunk:      apc.Ptr(p.Chunks.Rechunk),
 			ChunkSize:    apc.Ptr(p.Chunks.ChunkSize),
 		})
 		tassert.CheckError(t, err)
@@ -1072,6 +1080,7 @@ func testRechunkSyncRemote(t *testing.T, bck *meta.Bck) {
 
 func restoreRechunkChunks(t *testing.T, bp api.BaseParams, bck cmn.Bck, chunks *cmn.ChunksConf) {
 	err := setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{
+		Rechunk:      apc.Ptr(chunks.Rechunk),
 		ObjSizeLimit: apc.Ptr(chunks.ObjSizeLimit), ChunkSize: apc.Ptr(chunks.ChunkSize),
 	})
 	tassert.CheckError(t, err)

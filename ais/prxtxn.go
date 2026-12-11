@@ -577,7 +577,7 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	ctx.needReMirror = _reMirror(bprops, ctx.setProps)
 	smap := p.owner.smap.get()
 	targetCnt, ctx.needReEC = _reEC(bprops, ctx.setProps, bck, smap)
-	ctx.needReChunks = !bprops.Chunks.EqualLayout(&ctx.setProps.Chunks)
+	ctx.needReChunks = ctx.setProps.Chunks.NeedsRechunk(&bprops.Chunks)
 	replace := _rePlacement(bprops, ctx.setProps, smap)
 	switch {
 	case ctx.needReMirror && (ctx.needReEC || ctx.needReChunks || replace),
@@ -1253,7 +1253,7 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 		smap            = p.owner.smap.get()
 		remirror        = _reMirror(bprops, nprops)
 		targetCnt, reec = _reEC(bprops, nprops, bck, smap)
-		rechunk         = !bprops.Chunks.EqualLayout(&nprops.Chunks)
+		rechunk         = nprops.Chunks.NeedsRechunk(&bprops.Chunks)
 		replace         = _rePlacement(bprops, nprops, smap)
 	)
 	// this is an update
