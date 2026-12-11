@@ -2409,6 +2409,154 @@ func (h *htrun) join(htext htext, contactURLs []string) (*callResult, error) {
 	return res, err
 }
 
+// Find an existing cluster via the given URLs and confirm its primary directly.
+// - return the primary's node state and the number of URLs that reported the cluster; nil if inconclusive
+func (h *htrun) confirmPrimary(urls []string, config *cmn.Config) (out *cos.NodeStateInfo, confirmed int) {
+	if len(urls) == 0 {
+		return nil, 0
+	}
+	timeout := config.Timeout.CplaneOperation.D()
+
+	// (I) discover
+	for _, u := range urls {
+		query := url.Values{apc.QparamClusterInfo: []string{"true"}}
+		nsti := h._tryReqHealth(u, timeout, config, query)
+		if nsti == nil {
+			continue
+		}
+		// peer reports self as primary: stale Smap on their side - inconclusive,
+		// do not count as a confirmation
+		if nsti.Smap.Primary.ID == h.SID() {
+			nlog.Warningf("%s: node at %q reports stale Smap with self as primary - skipping", h, u)
+			continue
+		}
+
+		confirmed++
+		if out == nil {
+			out = nsti
+			continue
+		}
+		if out.Smap.UUID != nsti.Smap.UUID {
+			nlog.Errorf("%s: encountered two different clusters %+v vs %+v - aborting all further attempts", h, out, nsti)
+			return nil, 0
+		}
+		if out.Smap.Version < nsti.Smap.Version {
+			out = nsti // more recent
+		}
+	}
+
+	if out == nil || confirmed == 0 {
+		nlog.Infoln(h.String(), "no existing cluster confirmed")
+		return nil, 0
+	}
+
+	// (II) confirm directly
+	var (
+		primaryURL = out.Smap.Primary.PubURL
+		query      = url.Values{apc.QparamPrimaryCii: []string{"true"}} // with query that combines the two
+	)
+
+	direct := h._tryReqHealth(primaryURL, timeout, config, query)
+	switch {
+	case direct == nil:
+		nlog.Warningf("%s: alleged primary %s at %q did not respond - inconclusive",
+			h, out.Smap.Primary.ID, primaryURL)
+		return nil, 0
+	case direct.Smap.UUID != out.Smap.UUID:
+		nlog.Warningf("%s: UUID mismatch on direct confirmation [%s != %s] - inconclusive",
+			h, direct.Smap.UUID, out.Smap.UUID)
+		return nil, 0
+	case direct.Smap.Primary.ID == h.SID():
+		// alleged primary believes we are primary - cluster never re-elected;
+		// inconclusive for "join as secondary", let primary startup handle it
+		nlog.Warningln(h.String(), "alleged primary at", primaryURL, "self-reports self-as-primary == us - inconclusive")
+		return nil, 0
+	case direct.Smap.Primary.ID != out.Smap.Primary.ID:
+		nlog.Warningf("%s: alleged primary %s self-reports different primary %s - inconclusive",
+			h, out.Smap.Primary.ID, direct.Smap.Primary.ID)
+		return nil, 0
+	case direct.Smap.Version < out.Smap.Version:
+		nlog.Warningf("%s: alleged primary %s reports older Smap v%d than indirect v%d - inconclusive",
+			h, out.Smap.Primary.ID, direct.Smap.Version, out.Smap.Version)
+		return nil, 0
+	}
+
+	out = direct
+
+	debug.Func(func() {
+		_, ok := cos.ParseURL(out.Smap.Primary.PubURL)
+		debug.Assert(ok, "invalid PubURL after direct confirmation: ", out.Smap.Primary.PubURL)
+	})
+	return out, confirmed
+}
+
+// anonymous GET /v1/health (compare with htrun.reqHealth)
+func (h *htrun) _tryReqHealth(u string, timeout time.Duration, config *cmn.Config, q url.Values) *cos.NodeStateInfo {
+	_, valid := cos.ParseURL(u)
+	if !valid {
+		nlog.Warningf("%s: invalid URL %q", h, u)
+		return nil
+	}
+
+	var (
+		empty smapX
+		cargs = allocCargs()
+	)
+	cargs.si = nil
+	cargs.req = cmn.HreqArgs{
+		Method: http.MethodGet,
+		Base:   u,
+		Path:   apc.URLPathHealth.S,
+		Query:  q,
+	}
+	cargs.timeout = timeout
+
+	res := h.call(cargs, &empty)
+	body, status, err := res.bytes, res.status, res.err
+	freeCR(res)
+	freeCargs(cargs)
+
+	if err != nil {
+		if cos.IsErrRetriableConn(err) {
+			nlog.Warningf("%s: node at %q is likely starting up", h, u)
+		} else {
+			nlog.Warningf("%s: node at %q failed health-check: %v(%d)", h, u, err, status)
+		}
+		return nil
+	}
+
+	nsti := &cos.NodeStateInfo{}
+	if e := jsoniter.Unmarshal(body, nsti); e != nil {
+		if len(body) == 0 {
+			nlog.Warningf("%s: empty node-state-info from %s", h, u)
+		} else {
+			ee := fmt.Errorf(cmn.FmtErrUnmarshal+" from %s", h, "node-state-info", cos.BHead(body), e, u)
+			nlog.Warningln(ee)
+		}
+		return nil
+	}
+
+	// structural validation
+	rsmap := &nsti.Smap
+	if !cos.IsValidUUID(rsmap.UUID) || cos.ValidateDaemonID(rsmap.Primary.ID) != nil || rsmap.Version == 0 {
+		nlog.Warningf("%s: node at %q fails validity checks: [uuid %q, pid %q, v%d]",
+			h, u, rsmap.UUID, rsmap.Primary.ID, rsmap.Version)
+		return nil
+	}
+	if cos.IsValidUUID(config.UUID) && rsmap.UUID != config.UUID {
+		nlog.Warningf("%s: skipping node at %q - it's a different cluster: [%q != %q]",
+			h, u, config.UUID, rsmap.UUID)
+		return nil
+	}
+	if rver := nsti.Config.Version; config.Version > rver {
+		nlog.Warningf("%s: skipping node at %q - cannot trust its config [%d > %d]",
+			h, u, config.Version, rver)
+		return nil
+	}
+
+	return nsti
+}
+
 // URLs at which the primary may be reached, in the order of preference
 func (h *htrun) primaryCandidates(config *cmn.Config, primaryURL string, psi *meta.Snode, contactURLs []string) []string {
 	var (
