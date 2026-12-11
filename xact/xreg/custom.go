@@ -40,6 +40,10 @@ type (
 		Tag    string
 		Copies int
 	}
+	BsummArgs struct {
+		Msg    *apc.BsummCtrlMsg
+		System bool
+	}
 	LsoArgs struct {
 		Msg *apc.LsoMsg
 		Hdr http.Header

@@ -30,11 +30,12 @@ type summCtx[T any] struct {
 	amsg *apc.ActMsg
 	uuid string
 
-	smap *smapX
-	nat  int
+	smap   *smapX
+	nat    int
+	system bool
 }
 
-func (p *proxy) bsummAct(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, actMsg *apc.ActMsg, msg *apc.BsummCtrlMsg) {
+func (p *proxy) bsummAct(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, actMsg *apc.ActMsg, msg *apc.BsummCtrlMsg, system bool) {
 	// proxy-only: never forward to targets (pre-5.2 nodes reject unknown fields)
 	perTarget := msg.PerTarget
 	msg.PerTarget = false
@@ -51,6 +52,7 @@ func (p *proxy) bsummAct(w http.ResponseWriter, r *http.Request, qbck *cmn.Query
 		actMsg.Value = msg
 		ctx, err := newSummCtx[cmn.AllBsummResults](p, qbck, actMsg, msg.UUID)
 		if err == nil {
+			ctx.system = system
 			err = ctx.summNew()
 		}
 		if err != nil {
@@ -74,11 +76,22 @@ func (p *proxy) bsummAct(w http.ResponseWriter, r *http.Request, qbck *cmn.Query
 		p.writeErr(w, r, err)
 		return
 	}
-	// set presence (compare w/ binfo via bsummHead)
+	// authorize actual results as well: jobs are looked up by UUID
 	if len(summaries) > 0 {
 		bmd := p.owner.bmd.get()
 		for _, summ := range summaries {
-			_, summ.IsBckPresent = bmd.Get(meta.CloneBck(&summ.Bck))
+			bck := meta.CloneBck(&summ.Bck)
+			bck.Props, summ.IsBckPresent = bmd.Get(bck)
+			if !summ.IsBckPresent && qbck.IsBucket() && qbck.Equal(&summ.Bck) {
+				bck.Props = qbck.Props // includes named remote buckets with dont-add
+			}
+			if bck.Props == nil {
+				p.writeErr(w, r, cmn.NewErrBckNotFound(bck.Bucket()))
+				return
+			}
+			if err := p.checkAccess(w, r, bck, apc.AceBckHEAD); err != nil {
+				return
+			}
 			for _, tres := range summ.Targets {
 				tres.IsBckPresent = summ.IsBckPresent
 			}
@@ -143,6 +156,9 @@ func (p *proxy) bsummHead(bck *meta.Bck, msg *apc.BsummCtrlMsg) (info *cmn.Bsumm
 	if err == nil && (status == http.StatusOK || status == http.StatusPartialContent) {
 		debug.Func(func() { debug.Assert(len(summaries) != 0, bck.Cname(msg.Prefix)) })
 		if len(summaries) != 0 {
+			if len(summaries) != 1 || !bck.Bucket().Equal(&summaries[0].Bck) {
+				return nil, 0, fmt.Errorf("bucket-summary %s does not match %s", msg.UUID, bck)
+			}
 			info = summaries[0]
 		}
 	}
@@ -173,6 +189,9 @@ func newSummCtx[T any](p *proxy, qbck *cmn.QueryBcks, amsg *apc.ActMsg, uuid str
 func (c *summCtx[T]) summNew() (err error) {
 	q := make(url.Values, 1)
 	c.qbck.SetQuery(q)
+	if c.system {
+		q.Set(apc.QparamSystem, "true")
+	}
 
 	actMsgExt := c.p.newAmsg(c.amsg, nil)
 

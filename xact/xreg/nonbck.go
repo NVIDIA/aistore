@@ -52,8 +52,9 @@ func RenewETL(msg any, xid string) RenewRes {
 	return dreg.renew(e, nil)
 }
 
-func RenewBckSummary(bck *meta.Bck, msg *apc.BsummCtrlMsg) RenewRes {
-	e := dreg.nonbckXacts[apc.ActSummaryBck].New(Args{UUID: msg.UUID, Custom: msg}, bck)
+func RenewBckSummary(bck *meta.Bck, msg *apc.BsummCtrlMsg, system bool) RenewRes {
+	args := &BsummArgs{Msg: msg, System: system}
+	e := dreg.nonbckXacts[apc.ActSummaryBck].New(Args{UUID: msg.UUID, Custom: args}, bck)
 	return dreg.renew(e, bck)
 }
 

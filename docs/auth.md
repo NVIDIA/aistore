@@ -362,10 +362,14 @@ Most operations require the single permission their name suggests. The following
 | Build shard indexes | `ro` on the bucket, and `ADMIN` (indexes are stored in a system bucket)<sup>1</sup> |
 | Create bucket inventory | `LIST-OBJECTS` on the bucket, and `ADMIN` (inventories are stored in a system bucket)<sup>1</sup> |
 | Show inventories across multiple buckets | `LIST-BUCKETS` |
+| Summarize a named bucket | `HEAD-BUCKET` on the bucket |
+| Summarize all buckets, or all buckets of a provider | `LIST-BUCKETS` and `HEAD-BUCKET` on every summarized bucket; system-bucket queries additionally require `ADMIN` |
 | S3 CopyObject | `GET` on the source bucket and `PUT` on the destination bucket |
 | List, query, stop, or remove download jobs | `ADMIN` (see [Downloader CLI permissions](/docs/cli/download.md#permissions)) |
 
 <sup>1</sup> When the system bucket does not exist yet, the first such request creates it and requires cluster-level `CREATE-BUCKET` instead of `ADMIN`.
+
+System buckets (shard indexes and NBI inventories) are excluded from multi-bucket summaries unless explicitly requested with `sys=true`, which requires `ADMIN`.
 
 The first access to a remote bucket that is not yet in the cluster's bucket metadata is authorized before the bucket is added, using the permission of the requested operation. This applies to object requests and to bucket jobs such as prefetch, copy, transform, rechunk, n-way mirroring, erasure coding, shard indexing, and inventory.
 

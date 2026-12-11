@@ -29,8 +29,9 @@ import (
 
 type (
 	nsummFactory struct {
-		xctn *XactNsumm
-		msg  *apc.BsummCtrlMsg
+		xctn   *XactNsumm
+		msg    *apc.BsummCtrlMsg
+		system bool
 		xreg.RenewBase
 	}
 	// TODO: migrate to xact.BckJogRunner to reduce boilerplate and gain auto-tuned worker pool
@@ -60,13 +61,16 @@ var (
 //////////////////
 
 func (*nsummFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
-	msg := args.Custom.(*apc.BsummCtrlMsg)
-	p := &nsummFactory{RenewBase: xreg.RenewBase{Args: args, Bck: bck}, msg: msg}
+	custom := args.Custom.(*xreg.BsummArgs)
+	p := &nsummFactory{RenewBase: xreg.RenewBase{Args: args, Bck: bck}, msg: custom.Msg, system: custom.System}
 	return p
 }
 
 // construction only (the renewal caller does xact.GoRunW)
 func (p *nsummFactory) Start() (err error) {
+	if err = cos.ValidatePrefix("bad bucket-summary request", p.msg.Prefix); err != nil {
+		return err
+	}
 	p.xctn, err = newSumm(p)
 	return
 }
@@ -243,35 +247,26 @@ func (r *XactNsumm) Run(started *sync.WaitGroup) {
 // to add all `res` pointers up front
 func (r *XactNsumm) initResQbck() (cmn.Bcks, *meta.Bck) {
 	var (
-		bmd      = core.T.Bowner().Get()
-		qbck     = (*cmn.QueryBcks)(r.p.Bck)
-		provider *string
-		ns       *cmn.Ns
-		buckets  = make(cmn.Bcks, 0, 8) // => jogger opts
-		single   *meta.Bck
+		bmd     = core.T.Bowner().Get()
+		qbck    = (*cmn.QueryBcks)(r.p.Bck)
+		buckets = bmd.Select(qbck, r.p.system)
+		single  *meta.Bck
 	)
 	if r.listRemote {
 		r.buckets = make([]*meta.Bck, 0, 8)
 	}
-	if qbck.Provider != "" {
-		provider = &qbck.Provider
-	}
-	if !qbck.Ns.IsGlobal() {
-		ns = &qbck.Ns
-	}
-	bmd.Range(provider, ns, func(bck *meta.Bck) bool {
+	for i := range buckets {
+		bck := (*meta.Bck)(&buckets[i])
 		res := &cmn.BsummResult{}
 		r.initRes(res, bck)
 		debug.Assert(bck.Props.BID != 0)
 		r.mapRes[bck.Props.BID] = res
-		buckets = append(buckets, res.Bck)
 
 		if r.listRemote {
 			r.buckets = append(r.buckets, bck)
 		}
 		single = bck
-		return false
-	})
+	}
 	return buckets, single
 }
 

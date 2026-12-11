@@ -512,7 +512,7 @@ func (t *target) _resolveInvName(w http.ResponseWriter, r *http.Request, bck *me
 
 func (t *target) bckSumm(w http.ResponseWriter, r *http.Request, phase string, bck *meta.Bck, msg *apc.BsummCtrlMsg, dpq *dpq) {
 	if phase == apc.Begin2PC {
-		rns := xreg.RenewBckSummary(bck, msg)
+		rns := xreg.RenewBckSummary(bck, msg, dpq.system)
 		if rns.Err != nil {
 			t.writeErr(w, r, rns.Err, http.StatusInternalServerError, Silent)
 			return

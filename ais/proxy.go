@@ -760,6 +760,10 @@ func (p *proxy) bgetSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.Query
 		return
 	}
 	summMsg.Prefix = cos.TrimPrefix(summMsg.Prefix)
+	if err := cos.ValidatePrefix("bad bucket-summary request", summMsg.Prefix); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
 
 	if qbck.IsBucket() {
 		bck := (*meta.Bck)(qbck)
@@ -781,9 +785,22 @@ func (p *proxy) bgetSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.Query
 			return
 		}
 		qbck = (*cmn.QueryBcks)(b)
+	} else {
+		ace := apc.AceListBuckets
+		if dpq.system {
+			ace |= apc.AceAdmin
+		}
+		if err := p.checkAccess(w, r, nil, ace); err != nil {
+			return
+		}
+		for _, bck := range p.owner.bmd.get().Select(qbck, dpq.system) {
+			if err := p.checkAccess(w, r, (*meta.Bck)(&bck), apc.AceBckHEAD); err != nil {
+				return
+			}
+		}
 	}
 
-	p.bsummAct(w, r, qbck, msg, &summMsg)
+	p.bsummAct(w, r, qbck, msg, &summMsg, dpq.system)
 }
 
 func (p *proxy) bgetShardSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
