@@ -707,7 +707,7 @@ func (c *getMaxCii) do(si *meta.Snode, wg cos.WG, smap *smapX) {
 		}
 		if smap.UUID != "" {
 			// FATAL: cluster integrity error (cie)
-			cos.ExitLogf("%s: split-brain uuid [%s %s] vs %+v", ciError(10), c.h, smap.StringEx(), nsti.Smap)
+			cos.ExitLogf("%s: split-brain uuid [%s %s] vs %+v", ciError(cieMetadataUUID), c.h, smap.StringEx(), nsti.Smap)
 		}
 	}
 	c.mu.Lock()

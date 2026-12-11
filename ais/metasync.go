@@ -641,7 +641,7 @@ func (y *metasyncer) remainPrimary(e *errMsync, from *meta.Snode, smap *smapX) b
 	}
 	if e.Cii.Smap.UUID != smap.UUID {
 		// FATAL: cluster integrity error (cie) - TODO: handle rogue nodes
-		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %v from %s", ciError(90), y.p.si, smap.StringEx(),
+		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %v from %s", ciError(cieMetasyncSmap), y.p.si, smap.StringEx(),
 			e.Cii, from)
 	}
 	if e.Cii.Smap.Primary.ID == "" || e.Cii.Smap.Primary.ID == y.p.SID() {
@@ -656,7 +656,7 @@ func (y *metasyncer) remainPrimary(e *errMsync, from *meta.Snode, smap *smapX) b
 	if e.Cii.Smap.Version < smap.Version {
 		return true
 	}
-	nlog.Errorf("%s: [%s %s] vs %v from %s", ciError(90), y.p, smap.StringEx(), e.Cii, from)
+	nlog.Errorf("%s: [%s %s] vs %v from %s", ciError(cieMetasyncSmap), y.p, smap.StringEx(), e.Cii, from)
 	return true
 }
 

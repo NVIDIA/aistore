@@ -52,15 +52,8 @@ import (
 )
 
 const (
-	ciePrefix  = "cluster integrity error cie#"
 	dfltDetail = "[control-plane]"
 	tagCM      = "recv-clumeta"
-)
-
-// cluster integrity error numbers (see ciError)
-const (
-	cieSmapUUIDRecv = 50
-	cieSmapUUIDJoin = 80
 )
 
 // extra or extended state - currently, target only
@@ -2253,7 +2246,7 @@ func (h *htrun) _recvCfg(newConfig *globalConfig, msg *actMsgExt, payload msPayl
 		return newErrDowngrade(h.si, config.String(), newConfig.String())
 	}
 	if config.UUID != "" && config.UUID != newConfig.UUID {
-		err = fmt.Errorf("%s: cluster configs have different UUIDs: (curr %q vs new %q)", ciError(110), config.UUID, newConfig.UUID)
+		err = fmt.Errorf("%s: cluster configs have different UUIDs: (curr %q vs new %q)", ciError(cieConfigUUID), config.UUID, newConfig.UUID)
 		if msg.Action != apc.ActPrimaryForce {
 			return err
 		}

@@ -14,6 +14,29 @@ import (
 	"github.com/NVIDIA/aistore/core/meta"
 )
 
+type cieCode int
+
+// cluster integrity error codes; keep values stable (logs, HTTP errors, troubleshooting docs)
+const (
+	cieMetadataUUID        cieCode = 10
+	ciePrimarySmapConflict cieCode = 20
+	cieTargetSmapUUID      cieCode = 30
+	cieBmdUUID             cieCode = 40
+	cieSmapUUIDRecv        cieCode = 50
+	cieBmdUUIDSplit        cieCode = 60
+	cieBmdUUIDMajority     cieCode = 70
+	cieSmapUUIDJoin        cieCode = 80
+	cieMetasyncSmap        cieCode = 90
+	cieSmapBackupUUID      cieCode = 100
+	cieConfigUUID          cieCode = 110
+)
+
+const ciePrefix = "cluster integrity error cie#"
+
+func ciError(code cieCode) string {
+	return fmt.Sprintf(cmn.FmtErrIntegrity, ciePrefix, code, cmn.GitHubHome)
+}
+
 // common error formats
 const (
 	fmtErrInsuffMpaths1 = "%s: not enough mountpaths (%d) to configure %s as %d-way mirror"

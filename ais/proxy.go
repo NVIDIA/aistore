@@ -3593,23 +3593,19 @@ func resolveUUIDBMD(bmds bmds) (*bucketMD, error) {
 	for u, lst := range mlist {
 		if l == len(lst) && u != uuid {
 			s := fmt.Sprintf("%s: BMDs have different UUIDs with no simple majority:\n%v",
-				ciError(60), mlist)
+				ciError(cieBmdUUIDSplit), mlist)
 			return nil, &errBmdUUIDSplit{s}
 		}
 	}
 	var err error
 	if len(mlist) > 1 {
 		s := fmt.Sprintf("%s: BMDs have different UUIDs with simple majority: %s:\n%v",
-			ciError(70), uuid, mlist)
+			ciError(cieBmdUUIDMajority), uuid, mlist)
 		err = &errTgtBmdUUIDDiffer{s}
 	}
 	bmd := maxor[uuid]
 	cos.Assert(cos.IsValidUUID(bmd.UUID))
 	return bmd, err
-}
-
-func ciError(num int) string {
-	return fmt.Sprintf(cmn.FmtErrIntegrity, ciePrefix, num, cmn.GitHubHome)
 }
 
 //

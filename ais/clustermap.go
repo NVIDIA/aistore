@@ -430,7 +430,7 @@ func (m *smapX) handleDuplicateNode(nsi *meta.Snode, del bool) (err error) {
 	return
 }
 
-func (m *smapX) validateUUID(si *meta.Snode, newSmap *smapX, sender string, cieNum int) (err error) {
+func (m *smapX) validateUUID(si *meta.Snode, newSmap *smapX, sender string, code cieCode) (err error) {
 	if m == nil || newSmap == nil || newSmap.Version == 0 {
 		return
 	}
@@ -445,7 +445,7 @@ func (m *smapX) validateUUID(si *meta.Snode, newSmap *smapX, sender string, cieN
 		sender = "???"
 	}
 	s := fmt.Sprintf("%s: Smaps have different UUIDs: local [%s, %s] vs from [%s, %s]",
-		ciError(cieNum), si, m.StringEx(), sender, newSmap.StringEx())
+		ciError(code), si, m.StringEx(), sender, newSmap.StringEx())
 	err = &errSmapUUIDDiffer{s}
 	return
 }
@@ -581,7 +581,7 @@ func (r *smapOwner) loadBackup(smap *smapX, prevErr error) (fromPath string) {
 		if cand.UUID != maxv.UUID {
 			if cand.UUID != maxv.UUID {
 				cos.ExitLogf("%s: Smap backups have different UUIDs: [%s from %q] vs [%s from %q]",
-					ciError(100), maxv.StringEx(), filepath.Join(mpath, fname.Smap), cand.StringEx(), fpath)
+					ciError(cieSmapBackupUUID), maxv.StringEx(), filepath.Join(mpath, fname.Smap), cand.StringEx(), fpath)
 			}
 			return ""
 		}

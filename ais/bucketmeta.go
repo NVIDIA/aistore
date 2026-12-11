@@ -220,7 +220,7 @@ func (m *bucketMD) validateUUID(nbmd *bucketMD, si, nsi *meta.Snode, sender stri
 	hname := si.Name()
 	// FATAL: cluster integrity error (cie)
 	s := fmt.Sprintf("%s: BMDs have different UUIDs: (%s, %s) vs (%s, %s)",
-		ciError(40), hname, m.StringEx(), nsiname, nbmd.StringEx())
+		ciError(cieBmdUUID), hname, m.StringEx(), nsiname, nbmd.StringEx())
 	err = &errPrxBmdUUIDDiffer{s}
 	return
 }

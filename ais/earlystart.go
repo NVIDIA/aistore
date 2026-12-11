@@ -940,7 +940,7 @@ func (p *proxy) discoverMeta(smap *smapX) {
 	smapUUID, sameUUID, sameVersion, eq := smap.Compare(&cm.Smap.Smap)
 	if !sameUUID {
 		// FATAL: cluster integrity error (cie)
-		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %s", ciError(10), p, smap.StringEx(), cm.Smap.StringEx())
+		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %s", ciError(cieMetadataUUID), p, smap.StringEx(), cm.Smap.StringEx())
 	}
 	if eq && sameVersion {
 		return
@@ -965,7 +965,7 @@ func (p *proxy) discoverMeta(smap *smapX) {
 			return
 		}
 		// FATAL: cluster integrity error (cie)
-		cos.ExitLogf("%s: split-brain local [%s %s] vs %s", ciError(20), p, smap.StringEx(), cm.Smap.StringEx())
+		cos.ExitLogf("%s: split-brain local [%s %s] vs %s", ciError(ciePrimarySmapConflict), p, smap.StringEx(), cm.Smap.StringEx())
 	}
 merge:
 	p.owner.smap.mu.Lock()
@@ -1033,7 +1033,7 @@ func (p *proxy) uncoverMeta(bcastSmap *smapX) (cm cluMeta) {
 			}
 		} else if suuid != smap.UUID {
 			// FATAL: cluster integrity error (cie)
-			cos.ExitLogf("%s: split-brain [%s %s] vs [%s %s]", ciError(30), p, suuid, si, smap.UUID)
+			cos.ExitLogf("%s: split-brain [%s %s] vs [%s %s]", ciError(cieTargetSmapUUID), p, suuid, si, smap.UUID)
 		}
 	}
 	for _, smap := range smaps {
@@ -1290,7 +1290,7 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 		if regReq.Smap != nil && regReq.Smap.version() > 0 && cos.IsValidUUID(regReq.Smap.UUID) {
 			if after.Smap != nil && after.Smap.version() > 0 {
 				if cos.IsValidUUID(after.Smap.UUID) && after.Smap.UUID != regReq.Smap.UUID {
-					cos.ExitLogf("%s: Smap UUIDs don't match: [%s %s] vs %s", ciError(10),
+					cos.ExitLogf("%s: Smap UUIDs don't match: [%s %s] vs %s", ciError(cieMetadataUUID),
 						p, after.Smap.StringEx(), regReq.Smap.StringEx())
 				}
 			}
@@ -1301,7 +1301,7 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 		if regReq.BMD != nil && regReq.BMD.version() > 0 && cos.IsValidUUID(regReq.BMD.UUID) {
 			if after.BMD != nil && after.BMD.version() > 0 {
 				if cos.IsValidUUID(after.BMD.UUID) && after.BMD.UUID != regReq.BMD.UUID {
-					cos.ExitLogf("%s: BMD UUIDs don't match: [%s %s] vs %s", ciError(10),
+					cos.ExitLogf("%s: BMD UUIDs don't match: [%s %s] vs %s", ciError(cieMetadataUUID),
 						p.si, after.BMD.StringEx(), regReq.BMD.StringEx())
 				}
 			}
@@ -1317,7 +1317,7 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 		if regReq.Config != nil && regReq.Config.version() > 0 && cos.IsValidUUID(regReq.Config.UUID) {
 			if after.Config != nil && after.Config.version() > 0 {
 				if cos.IsValidUUID(after.Config.UUID) && after.Config.UUID != regReq.Config.UUID {
-					cos.ExitLogf("%s: Global Config UUIDs don't match: [%s %s] vs %s", ciError(10),
+					cos.ExitLogf("%s: Global Config UUIDs don't match: [%s %s] vs %s", ciError(cieMetadataUUID),
 						p.si, after.Config, regReq.Config)
 				}
 			}
