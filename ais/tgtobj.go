@@ -518,7 +518,7 @@ func (poi *putOI) fini() (ecode int, err error) {
 		bck = lom.Bck()
 	)
 	// put remote
-	if bck.IsRemote() && poi.owt < cmn.OwtRebalance {
+	if bck.IsRemote() && poi.owt < cmn.OwtRebalance && !poi.skipBackend {
 		ecode, err = poi.putRemote(context.Background())
 		if err != nil {
 			if cmn.Rom.V(5, cos.ModAIS) {

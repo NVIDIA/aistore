@@ -1167,6 +1167,62 @@ func validateSyncRemoteS3(t *testing.T, baseParams api.BaseParams, bck *meta.Bck
 	tlog.Logfln("S3/OCI: SyncRemote validated - ETag %q indicates multipart upload", etag)
 }
 
+func TestRechunkSkipBackend(t *testing.T) {
+	runProviderTests(t, testRechunkSkipBackend)
+}
+
+// without SyncRemote, rechunk in either direction must not write to the remote backend
+func testRechunkSkipBackend(t *testing.T, bck *meta.Bck) {
+	// the remote bucket is made read-only via the remote cluster's API
+	if !bck.IsRemoteAIS() {
+		t.Skipf("requires a remote AIS bucket, have %s", bck.Cname(""))
+	}
+	var (
+		baseParams = tools.BaseAPIParams(tools.RandomProxyURL(t))
+		remoteBP   = tools.BaseAPIParams(tools.RemoteCluster.URL)
+		remoteBck  = cmn.Bck{Name: bck.Name, Provider: apc.AIS}
+		objName    = "rechunk-skip-backend/" + trand.String(10)
+		objSize    = int64(100 * cos.KiB)
+		sizeLimit  = int64(50 * cos.KiB)
+	)
+	props, err := api.HeadBucket(baseParams, bck.Clone(), false)
+	tassert.CheckFatal(t, err)
+	defer restoreRechunkChunks(t, baseParams, bck.Clone(), &props.Chunks)
+
+	err = setRechunkPropsAndWait(baseParams, bck.Clone(), sizeLimit, cmn.ChunkSizeMin)
+	tassert.CheckFatal(t, err)
+	reader, _ := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cos.ChecksumNone})
+	_, err = api.PutObject(&api.PutArgs{
+		BaseParams: baseParams,
+		Bck:        bck.Clone(),
+		ObjName:    objName,
+		Reader:     reader,
+		Size:       uint64(objSize),
+	})
+	tassert.CheckFatal(t, err)
+
+	// a write of identical content would be a no-op on the remote, so reject writes instead
+	_, err = api.SetBucketProps(remoteBP, remoteBck, &cmn.BpropsToSet{Access: apc.Ptr(apc.AccessRO)})
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		_, err := api.SetBucketProps(remoteBP, remoteBck, &cmn.BpropsToSet{Access: apc.Ptr(apc.AccessAll)})
+		tassert.CheckError(t, err)
+	})
+
+	// chunked => monolithic, then monolithic => chunked
+	for _, limit := range []int64{0, sizeLimit} {
+		err = setRechunkPropsAndWait(baseParams, bck.Clone(), limit, cmn.ChunkSizeMin)
+		tassert.CheckFatal(t, err)
+
+		lsmsg := &apc.LsoMsg{Props: apc.GetPropsChunked, Prefix: objName, Flags: apc.LsCached}
+		lst, err := api.ListObjects(baseParams, bck.Clone(), lsmsg, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(lst.Entries) == 1, "expected 1 object, got %d", len(lst.Entries))
+		chunked := lst.Entries[0].Flags&apc.EntryIsChunked != 0
+		tassert.Errorf(t, chunked == (limit > 0), "limit %d: expected chunked=%t, got %t", limit, limit > 0, chunked)
+	}
+}
+
 func TestRechunkErrorCapture(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
 	var (
