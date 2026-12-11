@@ -248,8 +248,7 @@ func (p *proxy) revPubAllowed(r *http.Request, endpoint string) (int, error) {
 		if err != nil {
 			return http.StatusBadRequest, fmt.Errorf(cmn.FmtErrUnmarshal, p, "action message", cos.BHead(body), err)
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
+		restoreReqBody(r, body)
 		if slices.Contains(revPubAction[:], word) {
 			return 0, nil
 		}

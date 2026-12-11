@@ -3724,6 +3724,9 @@ func (p *proxy) limitReqBody(w http.ResponseWriter, r *http.Request, maxSize int
 }
 
 // read a control body before decoding; jsoniter does not preserve reader errors
+// maxSize:
+// - public network: hard limit (413 on overflow)
+// - intra-control: not a limit; selects the eager-allocation bound (see cmn.ReadBytesLarge)
 func (p *proxy) readReqBody(w http.ResponseWriter, r *http.Request, maxSize int64) ([]byte, error) {
 	if err := p.limitReqBody(w, r, maxSize); err != nil {
 		return nil, err
