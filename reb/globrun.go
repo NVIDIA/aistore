@@ -131,12 +131,6 @@ func New(config *cmn.Config) *Reb {
 	return reb
 }
 
-const (
-	dmHandoffMin    = 16 * time.Second
-	dmHandoffMax    = time.Minute
-	dmHandoffMargin = 4 * time.Second
-)
-
 // run a global rebalance; xreg resolves generation conflicts, and runSlot
 // protects the installed run through stream close and receiver unregistration.
 //
@@ -283,15 +277,13 @@ func (reb *Reb) run(rargs *rargs) error {
 	rargs.stages.stage.Store(rebStageTraverse)
 	rargs.stats.stage(rebStageTraverse)
 
-	// wait for peers before starting either traversal
-	errCnt := bcast(rargs, reb.rxReady) // ignore timeout
+	// wait for peers before starting either traversal (timeout aborts cluster-wide)
+	errCnt := bcast(rargs, reb.rxReady)
 	if err := rargs.xreb.AbortErr(); err != nil {
 		nlog.Infoln(rargs.logHdr, "abort rx-ready", err, "num-fail", errCnt)
 		return err
 	}
-	if errCnt > 0 {
-		nlog.Errorln(rargs.logHdr, "rx-ready num-fail:", errCnt)
-	}
+	debug.Assert(errCnt == 0, rargs.logHdr, " rx-ready num-fail: ", errCnt)
 
 	// No EC-enabled buckets - run only regular rebalance
 	if !rargs.ecUsed {
@@ -393,8 +385,8 @@ func (reb *Reb) handoffTimeout() time.Duration {
 	}
 	// budget for rebalance quiescence and Rx drain; cap before doubling
 	// - upper bound, aborted or not: acquireRun returns as soon as the slot is released
-	quiesce := min(config.Transport.QuiesceTime.D(), dmHandoffMax/2)
-	return cos.ClampDuration(2*quiesce+dmHandoffMargin, dmHandoffMin, dmHandoffMax)
+	quiesce := min(config.Transport.QuiesceTime.D(), cmn.RebHandoffMax/2)
+	return cos.ClampDuration(2*quiesce+cmn.RebHandoffMargin, cmn.RebHandoffMin, cmn.RebHandoffMax)
 }
 
 func (reb *Reb) _renew(rargs *rargs, xreb *xs.Rebalance, haveStreams bool) error {

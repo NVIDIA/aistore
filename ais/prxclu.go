@@ -1369,6 +1369,14 @@ func (p *proxy) rebalanceCluster(w http.ResponseWriter, r *http.Request, msg *ap
 		p.writeErr(w, r, err)
 		return
 	}
+
+	// cleanup never preempts a running rebalance (targets refuse it) - refuse before writing xid
+	if cleanup {
+		if err := p.notifs.errRebRunning(action); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+	}
 	if smap.CountTargets() < 2 {
 		p.writeErr(w, r, &errNotEnoughTargets{p.si, smap, 2})
 		return

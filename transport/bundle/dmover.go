@@ -175,12 +175,10 @@ func (dm *DM) UnregRecv() {
 		// quiesce outside locks
 		dm.stage.regmtx.Unlock()
 		timeout := dm.Config.Transport.QuiesceTime.D()
-		if xctn.IsAborted() {
-			// NOTE: no drain window - xact.Base.Quiesce returns QuiAborted on entry
-			// when aborted, so this timeout is unused (and so is quicb)
-			timeout = time.Second
+		// on abort, give in-flight Rx one more interval if inbound has been active
+		if dm.quiesce(timeout) == core.QuiAborted && dm.stage.laterx.CAS(true, false) {
+			time.Sleep(cos.ProbingFrequency(timeout))
 		}
-		dm.quiesce(timeout)
 		dm.stage.regmtx.Lock()
 	}
 	defer dm.stage.regmtx.Unlock()

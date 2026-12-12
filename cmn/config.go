@@ -3561,6 +3561,11 @@ const (
 	rebalanceBurstDflt = transportBurstDflt
 	rebalanceRetryDflt = 2 * time.Minute
 	rebalanceRetryMax  = 10 * time.Minute
+
+	// bounded wait for the previous generation to release its runtime slot (see reb.handoffTimeout)
+	RebHandoffMin    = 16 * time.Second
+	RebHandoffMax    = time.Minute
+	RebHandoffMargin = 4 * time.Second
 )
 
 func (c *RebalanceConf) Validate() error {

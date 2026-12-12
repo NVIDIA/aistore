@@ -102,10 +102,12 @@ func (reb *Reb) rxReady(tsi *meta.Snode, rargs *rargs) bool /*ready*/ {
 	var (
 		curwt time.Duration
 		sleep = cmn.Rom.CplaneOperation() * 2
-		maxwt = rargs.config.Rebalance.DestRetryTime.D() + rargs.config.Rebalance.DestRetryTime.D()/2
+		retry = rargs.config.Rebalance.DestRetryTime.D()
+		// allow for the peer's runtime handoff plus metasync skew, pingall, and startup
+		maxwt = max(retry+retry/2, cmn.RebHandoffMax+cmn.RebHandoffMax/2)
 		xreb  = rargs.xreb
 	)
-	for curwt < maxwt {
+	for {
 		if rargs.stages.isInStage(tsi, rebStageTraverse) {
 			// do not request the node stage if it has sent stage notification
 			return true
@@ -126,13 +128,19 @@ func (reb *Reb) rxReady(tsi *meta.Snode, rargs *rargs) bool /*ready*/ {
 		if xreb.IsAborted() {
 			return false
 		}
-		if err := xreb.AbortedAfter(sleep); err != nil {
+		if curwt >= maxwt {
+			break
+		}
+		wait := min(sleep, maxwt-curwt)
+		if err := xreb.AbortedAfter(wait); err != nil {
 			return false
 		}
-		curwt += sleep
+		curwt += wait
 	}
-	tname := tsi.StringEx()
-	nlog.Errorln(rargs.logHdr, "timed out waiting for", tname, "to reach", stages[rebStageTraverse], "stage")
+	// cannot ascertain peer readiness - abort this generation cluster-wide
+	err := fmt.Errorf("%s: timed out (%v) waiting for %s to reach %s stage", rargs.logHdr, maxwt, tsi.StringEx(), stages[rebStageTraverse])
+	nlog.Errorln(err)
+	rargs.abortAll(err)
 	return false
 }
 

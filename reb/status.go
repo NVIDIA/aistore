@@ -6,9 +6,10 @@
 package reb
 
 import (
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
-	"github.com/NVIDIA/aistore/xact/xreg"
+	"github.com/NVIDIA/aistore/fs"
 )
 
 // report the installed generation and its stage to polling peers
@@ -19,7 +20,8 @@ func (reb *Reb) RebStatus(status *Status) {
 		if status.RebID != 0 {
 			status.Stage = rebStageDone
 		}
-		status.Aborted = xreg.GetRebMarked().Interrupted
+		// read the marker directly: a registered (pending) next generation must not hide it
+		status.Aborted = fs.MarkerExists(fname.RebalanceMarker)
 		return
 	}
 	status.RebID = rargs.id

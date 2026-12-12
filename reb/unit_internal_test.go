@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -188,43 +189,45 @@ func TestRebStatusDuringInstall(t *testing.T) {
 }
 
 func TestRebalanceDMHandoff(t *testing.T) {
-	reb := &Reb{runSlot: cos.NewSemaphore(1)}
-	prev, next := &xs.Rebalance{}, &xs.Rebalance{}
-	prev.InitBase(t.Context(), "g10", apc.ActRebalance, nil)
-	next.InitBase(t.Context(), "g11", apc.ActRebalance, nil)
-	if err := reb.acquireRun(prev, false); err != nil {
-		t.Fatal(err)
-	}
-	prev.Abort(cmn.ErrXactRenewAbort)
-	if err := reb.acquireRun(next, true); !cmn.IsErrBusy(err) {
-		t.Fatalf("cleanup must refuse while the aborted generation owns the slot: %v", err)
-	}
+	// synctest.Wait: run each check only after the waiter blocks on the occupied slot
+	synctest.Test(t, func(t *testing.T) {
+		reb := &Reb{runSlot: cos.NewSemaphore(1)}
+		prev, next := &xs.Rebalance{}, &xs.Rebalance{}
+		prev.InitBase(t.Context(), "g10", apc.ActRebalance, nil)
+		next.InitBase(t.Context(), "g11", apc.ActRebalance, nil)
+		if err := reb.acquireRun(prev, false); err != nil {
+			t.Fatal(err)
+		}
+		prev.Abort(cmn.ErrXactRenewAbort)
+		if err := reb.acquireRun(next, true); !cmn.IsErrBusy(err) {
+			t.Fatalf("cleanup must refuse while the aborted generation owns the slot: %v", err)
+		}
 
-	result := make(chan error, 1)
-	go func() { result <- reb.acquireRun(next, false) }()
-	next.Abort(cmn.ErrXactRenewAbort)
-	select {
-	case err := <-result:
-		if !errors.Is(err, cmn.ErrXactRenewAbort) {
+		// waiter aborted while blocked on the occupied slot
+		result := make(chan error, 1)
+		go func() { result <- reb.acquireRun(next, false) }()
+		synctest.Wait()
+		next.Abort(cmn.ErrXactRenewAbort)
+		if err := <-result; !errors.Is(err, cmn.ErrXactRenewAbort) {
 			t.Fatalf("waiting generation must stop on abort: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("aborted waiter did not return")
-	}
 
-	latest := &xs.Rebalance{}
-	latest.InitBase(t.Context(), "g12", apc.ActRebalance, nil)
-	go func() { result <- reb.acquireRun(latest, false) }()
-	reb.runSlot.Release()
-	select {
-	case err := <-result:
-		if err != nil {
+		// waiter acquires once the predecessor releases
+		latest := &xs.Rebalance{}
+		latest.InitBase(t.Context(), "g12", apc.ActRebalance, nil)
+		go func() { result <- reb.acquireRun(latest, false) }()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("successor must wait while the slot is occupied: %v", err)
+		default:
+		}
+		reb.runSlot.Release()
+		if err := <-result; err != nil {
 			t.Fatal(err)
 		}
 		reb.runSlot.Release()
-	case <-time.After(time.Second):
-		t.Fatal("successor did not acquire the released slot")
-	}
+	})
 }
 
 func TestRebalanceHandoffTimeout(t *testing.T) {
@@ -246,9 +249,11 @@ func TestRebalanceHandoffTimeout(t *testing.T) {
 			t.Errorf("quiescence %v: got %v, want %v", tt.quiesce, got, tt.want)
 		}
 	}
+	// aborted predecessor: same budget as a live one (below the cap)
+	config.Transport.QuiesceTime = cos.Duration(10 * time.Second)
 	prev.xreb.Abort(cmn.ErrXactRenewAbort)
-	if got := reb.handoffTimeout(); got != time.Minute {
-		t.Fatalf("aborted predecessor: got %v, want %v", got, time.Minute)
+	if got := reb.handoffTimeout(); got != 24*time.Second {
+		t.Fatalf("aborted predecessor: got %v, want %v", got, 24*time.Second)
 	}
 }
 
