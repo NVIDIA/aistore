@@ -782,24 +782,26 @@ func logRebID(bp api.BaseParams, id string, err error) (string, error) {
 }
 
 // log each observed generation and terminal status while waiting via IC
-func WaitForRebalance(bp api.BaseParams, args *xact.ArgsMsg) error {
+// - return the final status (nil when no rebalance is running by kind)
+// - finished includes aborted: callers that require success check status.IsAborted()
+func WaitForRebalance(bp api.BaseParams, args *xact.ArgsMsg) (*nl.Status, error) {
 	debug.Assert(args.Kind == apc.ActRebalance)
 	if args.ID != "" {
 		tlog.Logfln("Wait for rebalance[%s]", args.ID)
 	}
 	seen := make(cos.StrSet)
-	_, err := api.WaitForStatus(bp, args, func(status *nl.Status) (bool, bool, error) {
+	status, err := api.WaitForStatus(bp, args, func(status *nl.Status) (bool, bool, error) {
 		logRebalanceStatus(status, seen)
 		return status.IsFinished(), false, nil
 	})
 	// same by-kind 404 handling as api.WaitForXactionIC
 	if args.OnlyRunning && args.ID == "" && cmn.IsStatusNotFound(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
 		tlog.Logfln("Wait for rebalance failed: %v", err)
 	}
-	return err
+	return status, err
 }
 
 func logRebalanceStatus(status *nl.Status, seen cos.StrSet) {
@@ -813,9 +815,10 @@ func logRebalanceStatus(status *nl.Status, seen cos.StrSet) {
 	}
 }
 
-func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeouts ...time.Duration) {
+// return the final status (nil when rebID is empty); see WaitForRebalance
+func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeouts ...time.Duration) *nl.Status {
 	if rebID == "" {
-		return
+		return nil
 	}
 	tassert.Fatalf(t, xact.IsValidRebID(rebID), "invalid reb ID %q", rebID)
 	timeout := RebalanceTimeout
@@ -823,8 +826,9 @@ func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeout
 		timeout = timeouts[0]
 	}
 	xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, OnlyRunning: true, Timeout: timeout}
-	err := WaitForRebalance(bp, &xargs)
+	status, err := WaitForRebalance(bp, &xargs)
 	tassert.CheckFatal(t, err)
+	return status
 }
 
 func GetClusterStats(t *testing.T, proxyURL string) stats.Cluster {

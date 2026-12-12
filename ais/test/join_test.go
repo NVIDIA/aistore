@@ -95,7 +95,11 @@ func TestFastRejoin(t *testing.T) {
 		}
 		xid, err := tools.StartRebalance(bp, &args, "")
 		tassert.CheckFatal(t, err)
-		tools.WaitForRebalanceByID(t, bp, xid)
+		tassert.Fatalf(t, xid != "", "scoped=%t: expected a rebalance ID", scoped)
+		status := tools.WaitForRebalanceByID(t, bp, xid)
+		// fast rejoin requires the latest rebalance to finish without abort or errors
+		tassert.Fatalf(t, !status.IsAborted() && status.ErrMsg == "", "scoped=%t: rebalance[%s] failed (aborted=%t): %s",
+			scoped, xid, status.IsAborted(), status.ErrMsg)
 		tlog.Logfln("scoped=%t: waited for rebalance[%s]", scoped, xid)
 
 		// 3. crash and restart
@@ -119,7 +123,9 @@ func TestFastRejoin(t *testing.T) {
 		gen := xact.RebID2S(primary.RMD.Version)
 		if scoped {
 			tassert.Fatalf(t, xact.CompareRebIDs(gen, xid) > 0, "expected full rebalance after %s, got %s", xid, gen)
-			tools.WaitForRebalanceByID(t, bp, gen)
+			status := tools.WaitForRebalanceByID(t, bp, gen)
+			tassert.Fatalf(t, !status.IsAborted() && status.ErrMsg == "", "full rebalance[%s] failed (aborted=%t): %s",
+				gen, status.IsAborted(), status.ErrMsg)
 		} else {
 			tassert.Fatalf(t, gen == xid, "expected no rebalance after fast rejoin: %s => %s", xid, gen)
 			snaps, err := api.QueryXactionSnaps(bp, &xact.ArgsMsg{Kind: apc.ActRebalance, DaemonID: tsi.ID()})

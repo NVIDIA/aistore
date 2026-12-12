@@ -300,7 +300,7 @@ func TestMaintenanceDecommissionRebalance(t *testing.T) {
 		tools.WaitForRebalanceByID(t, bp, rebID)
 	} else {
 		args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-		err = tools.WaitForRebalance(bp, &args)
+		_, err = tools.WaitForRebalance(bp, &args)
 		tassert.CheckError(t, err)
 	}
 
