@@ -56,25 +56,18 @@ const (
 
 type (
 	Reb struct {
-		smap      ratomic.Pointer[meta.Smap] // next smap (new that'll become current after rebalance)
-		xreb      ratomic.Pointer[xs.Rebalance]
-		dm        *bundle.DM
+		cur       ratomic.Pointer[rargs] // installed generation (nil when idle)
 		filterGFN *prob.Filter
 		ecClient  *http.Client
-		stages    *nodeStages // (map[tid => stage]; my own stage)
-		// (smap, xreb) + atomic state
-		id atomic.Int64
-		// quiescence
-		lastrx atomic.Int64 // mono time
-		// renewal and fini()
-		mu sync.Mutex
+		// latest installed generation (survives fini; compare w/ cur.id)
+		id      atomic.Int64
+		runSlot *cos.Semaphore // serialize the installed run through DM teardown
 	}
 	ExtArgs struct {
 		Tstats cos.StatsUpdater
 		Notif  *xact.NotifXact
 		Bck    *meta.Bck // advanced usage, limited scope
 		Prefix string    // ditto
-		Oxid   string    // oldRMD g[version]
 		NID    int64     // newRMD version
 		Flags  uint32    // xact.ArgsMsg.Flags
 	}
@@ -95,6 +88,7 @@ type (
 		smap   *meta.Smap
 		config *cmn.Config
 		xreb   *xs.Rebalance
+		dm     *bundle.DM          // this generation's data mover (nil when no streams)
 		bck    *meta.Bck           // advanced usage, limited scope
 		nwp    *nwp                // num-workers parallelism (when not used read-and-transmit happens in joggers)
 		avail  fs.MPI              // mountpaths
@@ -102,6 +96,8 @@ type (
 		prefix string              // ditto, as in: traverse only bck[/prefix]
 		id     int64               // as in "g[id]"
 		opaque [regOpaqueSize]byte // []byte{rebMsgRegular, rebID} => hdr.Opaque
+		stages *nodeStages         // local and peer stages
+		lastrx atomic.Int64        // mono time of last receive
 		stats  rebStats            // observability: stage waiting times, counters via CtlMsg (`ais show job`)
 		ecUsed bool
 	}
@@ -122,7 +118,7 @@ func New(config *cmn.Config) *Reb {
 	var (
 		reb = &Reb{
 			filterGFN: prob.NewDefaultFilter(),
-			stages:    newNodeStages(),
+			runSlot:   cos.NewSemaphore(1),
 		}
 		cargs = cmn.TransportArgs{ClientTimeout: config.Client.Timeout.D()}
 	)
@@ -135,74 +131,14 @@ func New(config *cmn.Config) *Reb {
 	return reb
 }
 
-// See README.md in this package for a sketch of execution flow and
-// a note on _preempt() timeout.
 const (
-	preemptRetries = 16 // poll <= 16 seconds
+	dmHandoffMin    = 16 * time.Second
+	dmHandoffMax    = time.Minute
+	dmHandoffMargin = 4 * time.Second
 )
 
-func (reb *Reb) _preempt(logHdr, oxid string) error {
-	const (
-		tag = "preempt"
-	)
-	oxreb, err := xreg.GetXact(oxid)
-	if err != nil {
-		debug.AssertNoErr(err) // (can only be invalid xid)
-		return err
-	}
-	if oxreb == nil {
-		return nil
-	}
-
-	if !oxreb.EndTime().IsZero() {
-		xreb := reb.xctn()
-		if xreb == nil || xreb.ID() != oxreb.ID() {
-			return nil
-		}
-	}
-
-	s := oxreb.String()
-	if oxreb.Abort(cmn.ErrXactRenewAbort) {
-		nlog.Warningln(logHdr, "[", cmn.ErrXactRenewAbort, s, "]")
-	} else {
-		nlog.Warningln(logHdr, "[ previously already aborted or finished:", s, "]")
-	}
-
-	// reb.fini() always performs full cleanup, that's why we can poll here until:
-	// - xreb.Finish() publishes valid end-time
-	// - reb.setXact(nil) uninstalls the old local rebalance
-	smap1 := core.T.Sowner().Get()
-	for i := range preemptRetries {
-		time.Sleep(time.Second)
-		if !oxreb.EndTime().IsZero() {
-			xreb := reb.xctn()
-			if xreb == nil || xreb.ID() != oxreb.ID() {
-				return nil
-			}
-		}
-
-		smap2 := core.T.Sowner().Get()
-		if err := smap1.CheckSameTargets(smap2, tag); err != nil {
-			return err
-		}
-
-		if i > 5 && i&1 == 1 {
-			nlog.Warningf("%s: %s polling for %s ...", tag, logHdr, oxreb.String())
-		}
-	}
-
-	return fmt.Errorf("%s: previous rebalance %q takes more than %v to finish/cleanup", tag, oxreb.String(), preemptRetries*time.Second)
-}
-
-// Run() is the main method: serialized to execute one at a time (while possibly _preempting_
-// currently running rebalance) and go through controlled enumerated stages.
-//
-// Prior to starting to run over this target's buckets (of user data), there's a certain startup
-// phase that also entails constructing and opening a new data mover (DM), whereby
-// (NewDM + RegRecv + Open) is an atomic generation-start transition.
-//
-// No other rebalance generation may observe or replace the DM between its registration and open;
-// any failure (below) unregisters the same DM instance and zeros it before returning.
+// run a global rebalance; xreg resolves generation conflicts, and runSlot
+// protects the installed run through stream close and receiver unregistration.
 //
 // A note on stage management:
 //  1. Non-EC and EC rebalances run in parallel
@@ -214,17 +150,10 @@ func (reb *Reb) _preempt(logHdr, oxid string) error {
 //
 // See also: README.md in this package.
 func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
-	if reb.skip(extArgs.NID, true /*allow equal*/) {
+	if reb.skip(extArgs.NID) {
 		return
 	}
-	logHdr := reb.logHdr(extArgs.NID, smap, true /*initializing*/)
-	// preempt
-	if xact.IsValidRebID(extArgs.Oxid) {
-		if err := reb._preempt(logHdr, extArgs.Oxid); err != nil {
-			nlog.Errorln(logHdr, "failed to preempt:", err)
-			return
-		}
-	}
+	logHdr := logHdr(extArgs.NID, smap)
 
 	if extArgs.Bck != nil && extArgs.Bck.IsEmpty() {
 		extArgs.Bck = nil
@@ -251,7 +180,7 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 	if !rargs.pingall() {
 		return
 	}
-	if reb.skip(extArgs.NID, true /*allow equal*/) {
+	if reb.skip(extArgs.NID) {
 		return
 	}
 
@@ -266,25 +195,21 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 	if !reb.initRenew(rargs, extArgs, rargs.ctlMsg, haveStreams) {
 		return
 	}
+	defer reb.runSlot.Release()
 	if !haveStreams {
-		debug.Assert(reb.dm == nil)
+		debug.Assert(rargs.dm == nil)
 		// cleanup and leave
 		nlog.Infof("%s: nothing to do: %s, %s", logHdr, smap.StringEx(), bmd.StringEx())
-		reb.stages.stage.Store(rebStageDone)
+		rargs.stages.stage.Store(rebStageDone)
 		fs.RemoveMarker(fname.RebalanceMarker, extArgs.Tstats, false /*stopping*/)
 		fs.RemoveMarker(fname.NodeRestartedPrev, extArgs.Tstats, false)
-		reb.mu.Lock()
 		rargs.xreb.Finish()
-		if reb.xctn() == rargs.xreb {
-			reb.setXact(nil) // (compare w/ fini())
-			reb.smap.Store(nil)
-		}
-		reb.mu.Unlock()
+		reb.cur.Store(nil)
 		return
 	}
 
-	debug.Assert(reb.dm != nil)
-	debug.AssertFunc(func() bool { return reb.dm.IsOpen() })
+	debug.Assert(rargs.dm != nil)
+	debug.AssertFunc(func() bool { return rargs.dm.IsOpen() })
 	if extArgs.Bck == nil {
 		nlog.Infoln(logHdr, "initializing")
 	} else {
@@ -296,8 +221,6 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 	xreg.AbortByNewReb(errors.New("reason: starting " + rargs.xreb.Name()))
 
 	// only one rebalance is running -----------------
-
-	reb.lastrx.Store(0)
 
 	if rargs.ecUsed {
 		// rebalance can open EC streams; it has no authority, however, to close them - primary has
@@ -316,7 +239,7 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 
 	if err == nil {
 		// synchronize: wait for peers to finish traversing
-		reb.changeStage(rargs, rebStagePostTraverse)
+		rargs.changeStage(rebStagePostTraverse)
 		nlog.Infof("%s: poll peers for stage >= %s", rargs.logHdr, stages[rebStagePostTraverse])
 		errCnt := bcast(rargs, reb.waitPostTraverse)
 		if err = rargs.xreb.AbortErr(); err != nil {
@@ -328,7 +251,7 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 		nlog.Errorln(logHdr, "fail => stage-fin:", err)
 	}
 
-	reb.changeStage(rargs, rebStageFin)
+	rargs.changeStage(rebStageFin)
 
 	reb.fini(rargs, err, extArgs.Tstats)
 	rargs.xreb.FinalCtlMsg()
@@ -337,7 +260,7 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 	offGFN()
 }
 
-func (reb *Reb) skip(nid int64, allowEq bool) bool {
+func (reb *Reb) skip(nid int64) bool {
 	// before _renew() commits successfully, reb.rebID() still reflects the previous generation
 	cur := reb.rebID()
 	switch {
@@ -347,7 +270,6 @@ func (reb *Reb) skip(nid int64, allowEq bool) bool {
 		nlog.Warningf("skip rebalance g[%d] - already superseded by newer g[%d]", nid, cur)
 		return true
 	default:
-		debug.Assert(allowEq) // see rns.IsRunning() check
 		return true
 	}
 }
@@ -358,7 +280,7 @@ func (reb *Reb) skip(nid int64, allowEq bool) bool {
 //  2. Multi-bucket rebalance may start both non-EC and EC in parallel.
 //     It then waits until everything finishes.
 func (reb *Reb) run(rargs *rargs) error {
-	reb.stages.stage.Store(rebStageTraverse)
+	rargs.stages.stage.Store(rebStageTraverse)
 	rargs.stats.stage(rebStageTraverse)
 
 	// wait for peers before starting either traversal
@@ -383,7 +305,7 @@ func (reb *Reb) run(rargs *rargs) error {
 		return reb.runNoEC(rargs)
 	})
 	group.Go(func() error {
-		return reb.runEC(rargs)
+		return rargs.runEC()
 	})
 	return group.Wait()
 }
@@ -397,9 +319,10 @@ func (reb *Reb) initRenew(rargs *rargs, extArgs *ExtArgs, ctlMsg func(core.Xact,
 	}
 	rns := xreg.RenewRebalance(rargs.id, xargs)
 	if rns.Err != nil {
+		nlog.Warningln(rargs.logHdr, "not renewed:", rns.Err)
 		return false
 	}
-	if rns.IsRunning() { // this rargs.id is already running, nothing to do
+	if !rns.IsNew() {
 		return false
 	}
 	xctn := rns.Entry.Get()
@@ -411,117 +334,126 @@ func (reb *Reb) initRenew(rargs *rargs, extArgs *ExtArgs, ctlMsg func(core.Xact,
 		return false
 	}
 
-	reb.mu.Lock() // ----------------------------
+	extArgs.Notif.Xact = xreb
+	xreb.AddNotif(extArgs.Notif)
 
-	if reb.skip(rargs.id, false /*allow equal*/) {
-		reb.mu.Unlock()
-		if xreb.RebID() < reb.rebID() {
-			xreb.Abort(cmn.ErrXactRenewAbort)
-			xreb.Finish()
+	cleanup := extArgs.Flags&xact.FlagRemoveMisplaced != 0
+	err := reb.acquireRun(xreb, cleanup)
+	acquired := err == nil
+	if acquired {
+		err = xreb.AbortErr()
+		if err == nil {
+			err = reb._renew(rargs, xreb, haveStreams)
 		}
-		return false
+		if err == nil {
+			nlog.Infoln(rargs.logHdr, "- running", xreb.String())
+			return true
+		}
 	}
-
-	origSmap, origStage := reb.smap.Load(), reb.stages.stage.Load()
-	err := reb._renew(rargs, xreb, haveStreams)
-
-	if err == nil {
-		reb.mu.Unlock() // ok ------
-		extArgs.Notif.Xact = xreb
-		xreb.AddNotif(extArgs.Notif)
-		nlog.Infoln(rargs.logHdr, "- running", xreb.String())
-		return true
-	}
-
-	debug.Assert(reb.dm == nil)
-	debug.AssertFunc(func() bool { return reb.xctn() != xreb })
-	xreb.Abort(err)
+	xreb.AbortByOwner(err)
 	xreb.Finish()
-	reb.smap.Store(origSmap)
-	reb.stages.stage.Store(origStage)
-	reb.mu.Unlock() // fail ------
-
-	nlog.Errorln(err)
+	if acquired {
+		reb.runSlot.Release()
+	}
+	nlog.Errorln(rargs.logHdr, "not started:", err)
 	return false
+}
+
+// wait for the installed run to release its resources; xreg owns preemption
+func (reb *Reb) acquireRun(xreb *xs.Rebalance, cleanup bool) error {
+	select {
+	case <-reb.runSlot.TryAcquire():
+		return nil
+	default:
+	}
+	if cleanup {
+		return cmn.NewErrBusy("rebalance", "previous generation still active or closing")
+	}
+
+	timeout := reb.handoffTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-reb.runSlot.TryAcquire():
+		return nil
+	case <-xreb.ChanAbort():
+		if err := xreb.AbortErr(); err != nil {
+			return err
+		}
+		return cmn.ErrXactRenewAbort
+	case <-timer.C:
+		return fmt.Errorf("previous rebalance did not release its runtime within %v", timeout)
+	}
+}
+
+func (reb *Reb) handoffTimeout() time.Duration {
+	config := cmn.GCO.Get()
+	if prev := reb.cur.Load(); prev != nil {
+		config = prev.config
+	}
+	// budget for rebalance quiescence and Rx drain; cap before doubling
+	// - upper bound, aborted or not: acquireRun returns as soon as the slot is released
+	quiesce := min(config.Transport.QuiesceTime.D(), dmHandoffMax/2)
+	return cos.ClampDuration(2*quiesce+dmHandoffMargin, dmHandoffMin, dmHandoffMax)
 }
 
 func (reb *Reb) _renew(rargs *rargs, xreb *xs.Rebalance, haveStreams bool) error {
 	rargs.xreb = xreb
 
-	// prior to opening streams:
-	// not every change in Smap warants a different rebalance but this one (below) definitely does
-	// check for post-renew change
 	smapCurr := core.T.Sowner().Get()
 	if err := rargs.smap.CheckSameTargets(smapCurr, xreb.Name()+" post-renew"); err != nil {
 		return err
 	}
-	reb.smap.Store(rargs.smap)
-
-	// 3. init streams and data structures
-	reb.stages.stage.Store(rebStageInit)
 	if haveStreams {
 		extra := bundle.Extra{
-			RecvAck:          reb.recvAckNtfn,
+			RecvAck:          rargs.recvAckNtfn,
 			Config:           rargs.config,
 			Smap:             rargs.smap,
 			XactConf:         rargs.config.Rebalance.XactConf,
 			SkipGenericStats: true, // do not auto-increment In/OutObjs
 		}
-		debug.Assert(reb.dm == nil)
-		reb.dm = bundle.NewDM(trname, reb.recvObj, cmn.OwtRebalance, extra)
-		if err := reb.dm.RegRecv(); err != nil {
-			reb.dm = nil
+		dm := bundle.NewDM(trname, rargs.recvObj, cmn.OwtRebalance, extra)
+		rargs.dm = dm
+		dm.SetXact(xreb)
+		if err := dm.RegRecv(); err != nil {
 			return err
 		}
-
-		if err := reb.beginStreams(rargs); err != nil {
-			reb.dm.UnregRecv()
-			reb.dm = nil
-			return err
-		}
+		dm.Open()
 	}
 
-	// 4. create persistent mark
 	fatalErr, warnErr := fs.PersistMarker(fname.RebalanceMarker, true /*quiet*/)
 	if fatalErr != nil {
-		_, _ = reb.endStreams(rargs, fatalErr)
-		reb.dm = nil
+		if dm := rargs.dm; dm != nil {
+			dm.Close(fatalErr)
+			dm.UnregRecv()
+		}
 		return fatalErr
 	}
 	if warnErr != nil {
 		nlog.Warningln(core.T.String(), xreb.Name(), "[ mark err:", warnErr, "]")
 	}
 
-	reb.setXact(xreb)
+	// install this generation only after its DM is ready, then advertise its ID
+	rargs.stages = newNodeStages()
+	rargs.stages.stage.Store(rebStageInit)
+	reb.cur.Store(rargs)
 	reb.id.Store(rargs.id)
-
-	// 5. ready - can receive objects
-	reb.stages.cleanup()
 	return nil
 }
 
-func (reb *Reb) beginStreams(rargs *rargs) error {
-	if reb.stages.stage.Load() != rebStageInit {
-		return fmt.Errorf("%s: cannot begin at stage %d", rargs.logHdr, reb.stages.stage.Load())
-	}
+func (rargs *rargs) endStreams(err error) (ok bool, stage uint32) {
+	stage = rargs.stages.stage.Load()
+	ok = rargs.stages.stage.CAS(rebStageFin, rebStageFinStreams)
 
-	reb.dm.SetXact(rargs.xreb)
-	reb.dm.Open()
-	return nil
-}
+	dm := rargs.dm
+	debug.Assert(dm != nil || !ok, "rebalance fin-streams without DM")
 
-func (reb *Reb) endStreams(rargs *rargs, err error) (ok bool, stage uint32) {
-	stage = reb.stages.stage.Load()
-	ok = reb.stages.stage.CAS(rebStageFin, rebStageFinStreams)
-
-	debug.Assert(reb.dm != nil || !ok, "rebalance fin-streams without DM")
-
-	if reb.dm != nil {
+	if dm != nil {
 		if ok {
 			rargs.stats.stage(rebStageFinStreams)
 		}
-		reb.dm.Close(err)
-		reb.dm.UnregRecv()
+		dm.Close(err)
+		dm.UnregRecv()
 		if ok {
 			rargs.stats.finalize()
 		}
@@ -530,10 +462,10 @@ func (reb *Reb) endStreams(rargs *rargs, err error) (ok bool, stage uint32) {
 }
 
 // when at least one bucket has EC enabled
-func (reb *Reb) runEC(rargs *rargs) error {
+func (rargs *rargs) runEC() error {
 	nlog.Infoln(rargs.logHdr, "start ec run")
 
-	reb.runECjoggers(rargs)
+	rargs.runECjoggers()
 
 	if err := rargs.xreb.AbortErr(); err != nil {
 		nlog.Warningln(rargs.logHdr, "finish ec run, abort ec-joggers: [", err)
@@ -614,18 +546,12 @@ func (reb *Reb) fini(rargs *rargs, err error, tstats cos.StatsUpdater) {
 	// - enforced by UnregRecv inside endStreams;
 	// - endStreams transitions stage to <fin-streams>;
 	// - MUST run lock-free.
-	ok, curStage := reb.endStreams(rargs, err)
+	ok, curStage := rargs.endStreams(err)
 	if !ok {
 		nlog.Warningln(rargs.logHdr, "ended streams when curr. stage:", stages[curStage])
 	}
 
-	reb.mu.Lock() // ---------------------------------------
-
-	reb.dm = nil
-
-	xctn := reb.xctn()
-	debug.AssertFunc(func() bool { return xctn != nil && xctn.ID() == xreb.ID() })
-
+	debug.Assert(reb.cur.Load() == rargs)
 	reb.filterGFN.Reset()
 
 	xreb.ToStats(&stats)
@@ -636,17 +562,12 @@ func (reb *Reb) fini(rargs *rargs, err error, tstats cos.StatsUpdater) {
 		debug.AssertNoErr(e)
 		finStats = string(s)
 	}
-	reb.stages.stage.Store(rebStageDone)
-	reb.stages.cleanup()
+	rargs.stages.stage.Store(rebStageDone)
 
 	xreb.Finish()
-
 	xname := xreb.String()
 
-	reb.setXact(nil)
-	reb.smap.Store(nil)
-
-	reb.mu.Unlock() // ---------------------------------------
+	reb.cur.Store(nil)
 
 	if finStats != "" {
 		nlog.Infoln(finStats)
@@ -856,16 +777,13 @@ func (rargs *rargs) pingall() bool {
 
 func (rargs *rargs) doSend(lom *core.LOM, tsi *meta.Snode, roc cos.ReadOpenCloser) error {
 	debug.AssertFunc(func() bool { return tsi.ID() != core.T.SID() }, "unexpected local destination")
-	var (
-		m = rargs.m
-		o = transport.AllocSend()
-	)
+	o := transport.AllocSend()
 	o.Hdr.Bck.Copy(lom.Bucket())
 	o.Hdr.ObjName = lom.OrigObjName()
 	o.Hdr.Opaque = rargs.opaque[:]
 	o.Hdr.ObjAttrs.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
 	o.SentCB, o.CmplArg = rargs.objSentCallback, lom
-	return m.dm.Send(o, roc, tsi)
+	return rargs.dm.Send(o, roc, tsi)
 }
 
 // send completion

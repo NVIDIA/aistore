@@ -15,14 +15,12 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/transport"
-	"github.com/NVIDIA/aistore/transport/bundle"
 	"github.com/NVIDIA/aistore/xact/xs"
 )
 
@@ -47,7 +45,7 @@ import (
 //        update their metafiles. Targets do not overwrite their metafiles with a new
 //        one. They update only `Daemons` and `FullReplica` fields.
 
-func (reb *Reb) runECjoggers(rargs *rargs) {
+func (rargs *rargs) runECjoggers() {
 	var (
 		wg = &sync.WaitGroup{}
 		b  = rargs.bck // limited scope
@@ -55,7 +53,7 @@ func (reb *Reb) runECjoggers(rargs *rargs) {
 	if b != nil {
 		for _, mi := range rargs.avail {
 			wg.Add(1)
-			go reb.jogEC(mi, b.Bucket(), wg, rargs)
+			go rargs.jogEC(mi, b.Bucket(), wg)
 		}
 		wg.Wait()
 		return
@@ -63,25 +61,25 @@ func (reb *Reb) runECjoggers(rargs *rargs) {
 	for _, mi := range rargs.avail {
 		bck := cmn.Bck{Provider: apc.AIS}
 		wg.Add(1)
-		go reb.jogEC(mi, &bck, wg, rargs)
+		go rargs.jogEC(mi, &bck, wg)
 	}
 	for _, provider := range rargs.config.Backend.Providers {
 		for _, mi := range rargs.avail {
 			bck := cmn.Bck{Provider: provider.Name}
 			wg.Add(1)
-			go reb.jogEC(mi, &bck, wg, rargs)
+			go rargs.jogEC(mi, &bck, wg)
 		}
 	}
 	wg.Wait()
 }
 
 // mountpath walker - walks through files in /meta/ directory
-func (reb *Reb) jogEC(mi *fs.Mountpath, bck *cmn.Bck, wg *sync.WaitGroup, rargs *rargs) {
+func (rargs *rargs) jogEC(mi *fs.Mountpath, bck *cmn.Bck, wg *sync.WaitGroup) {
 	defer wg.Done()
 	opts := &fs.WalkOpts{
 		Mi:       mi,
 		CTs:      []string{fs.ECMetaCT},
-		Callback: reb.walkEC,
+		Callback: rargs.walkEC,
 		Prefix:   rargs.prefix,
 		Sorted:   false,
 	}
@@ -98,8 +96,9 @@ func (reb *Reb) jogEC(mi *fs.Mountpath, bck *cmn.Bck, wg *sync.WaitGroup, rargs 
 
 // Sends local CT along with EC metadata to default target.
 // The CT is on a local drive and not loaded into SGL. Just read and send.
-func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, xreb *xs.Rebalance, dm *bundle.DM, workFQN ...string) error {
+func (rargs *rargs) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, workFQN ...string) error {
 	var (
+		xreb   = rargs.xreb
 		action = uint32(ecActRebCT)
 		roc    cos.ReadOpenCloser
 		attrs  cmn.ObjAttrs
@@ -123,14 +122,14 @@ func (reb *Reb) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, x
 	}
 
 	// transmit
-	ntfn := stageNtfn{daemonID: core.T.SID(), stage: rebStageTraverse, rebID: reb.rebID(), md: md, action: action}
+	ntfn := stageNtfn{daemonID: core.T.SID(), stage: rebStageTraverse, rebID: xreb.RebID(), md: md, action: action}
 	o := transport.AllocSend()
 	o.Hdr = transport.ObjHdr{ObjName: ct.ObjectName(), ObjAttrs: attrs}
 	o.Hdr.Bck.Copy(ct.Bck().Bucket())
 
 	o.Hdr.Opaque = ntfn.NewPack(rebMsgEC)
 	size := o.Hdr.ObjAttrs.Size
-	if err := dm.Send(o, roc, target); err != nil {
+	if err := rargs.dm.Send(o, roc, target); err != nil {
 		return fmt.Errorf("failed to send slices to nodes [%s..]: %v", target.ID(), err)
 	}
 
@@ -180,11 +179,10 @@ func (*Reb) saveCTToDisk(ntfn *stageNtfn, hdr *transport.ObjHdr, data io.Reader,
 	return err
 }
 
-func (reb *Reb) findEmptyTarget(md *ec.Metadata, ct *core.CT, sender string) (*meta.Snode, error) {
+func (rargs *rargs) findEmptyTarget(md *ec.Metadata, ct *core.CT, sender string) (*meta.Snode, error) {
 	var (
 		sliceCnt     = md.Data + md.Parity + 2
-		smap         = reb.smap.Load()
-		hrwList, err = smap.HrwObjTargetList(ct.Bck(), ct.Digest(), sliceCnt)
+		hrwList, err = rargs.smap.HrwObjTargetList(ct.Bck(), ct.Digest(), sliceCnt)
 	)
 	if err != nil {
 		return nil, err
@@ -208,7 +206,7 @@ func (reb *Reb) findEmptyTarget(md *ec.Metadata, ct *core.CT, sender string) (*m
 			return tsi, nil
 		}
 		if err != nil {
-			nlog.Errorf("g[%d]: failed to read EC meta from %s: %v", reb.rebID(), tsi.StringEx(), err)
+			nlog.Errorf("g[%d]: failed to read EC meta from %s: %v", rargs.id, tsi.StringEx(), err)
 		}
 	}
 	return nil, errors.New("no _free_ targets")
@@ -250,30 +248,22 @@ func detectLocalCT(req *stageNtfn, ct *core.CT) (md *ec.Metadata, examined bool,
 // - choose the target to receive the local slice (network calls; no object lock)
 // - the commit then moves the local slice to a workfile (see ec.WriteArgs.Displace)
 // - and the caller sends that workfile
-func (reb *Reb) conflictTarget(req *stageNtfn, ct *core.CT, md *ec.Metadata) (*meta.Snode, error) {
+func (rargs *rargs) conflictTarget(req *stageNtfn, ct *core.CT, md *ec.Metadata) (*meta.Snode, error) {
 	if md == nil || req.action == ecActMoveCT {
 		return nil, nil
 	}
 	if md.SliceID == 0 || md.SliceID == req.md.SliceID || req.md.Generation != md.Generation {
 		return nil, nil
 	}
-	return reb.findEmptyTarget(md, ct, req.daemonID)
+	return rargs.findEmptyTarget(md, ct, req.daemonID)
 }
 
-func (reb *Reb) walkEC(fqn string, de fs.DirEntry) error {
-	xreb := reb.xctn()
-	debug.Assert(xreb != nil)
-	debug.Func(func() { debug.Assertf(xreb.RebID() == reb.rebID(), "xreb mismatch: %s vs %d", xreb, reb.rebID()) })
+func (rargs *rargs) walkEC(fqn string, de fs.DirEntry) error {
+	xreb := rargs.xreb
 
 	if err := xreb.AbortErr(); err != nil {
 		// notify `dir.Walk` to stop iterations
 		nlog.Infoln(xreb.Name(), "walk-ec aborted", err)
-		return err
-	}
-	dm := reb.dm
-	if dm == nil {
-		err := errors.New("reb/walk-ec: dm nil")
-		xreb.Abort(err)
 		return err
 	}
 
@@ -301,8 +291,7 @@ func (reb *Reb) walkEC(fqn string, de fs.DirEntry) error {
 		return nil
 	}
 
-	smap := reb.smap.Load()
-	hrwTarget, err := smap.HrwObjHash2T(ct.Bck(), ct.Digest())
+	hrwTarget, err := rargs.smap.HrwObjHash2T(ct.Bck(), ct.Digest())
 	if err != nil || hrwTarget.ID() == core.T.SID() {
 		return err
 	}
@@ -324,7 +313,7 @@ func (reb *Reb) walkEC(fqn string, de fs.DirEntry) error {
 	if err != nil {
 		return nil
 	}
-	err = reb.sendFromDisk(ct, md, hrwTarget, xreb, dm)
+	err = rargs.sendFromDisk(ct, md, hrwTarget)
 	if err != nil && (cos.IsNotExist(err) || errors.Is(err, ec.ErrorCTChanged)) {
 		// changed or removed since loaded: skip it without halting the walk
 		if cmn.Rom.V(4, cos.ModReb) {

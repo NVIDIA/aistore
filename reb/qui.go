@@ -35,12 +35,12 @@ func (q *qui) quicb(total time.Duration) core.QuiRes {
 	//
 	// a) at least 2*max-keepalive _prior_ to counting towards config.Transport.QuiesceTime.D()
 	//
-	_lastrx := q.reb.lastrx.Load()
+	_lastrx := q.rargs.lastrx.Load()
 	timeout := max(q.rargs.config.Timeout.MaxKeepalive.D()<<1, 8*time.Second)
 	if _lastrx != 0 && mono.Since(_lastrx) < timeout {
 		if i := total / logIval; i > q.i {
 			q.i = i
-			locStage := q.reb.stages.stage.Load()
+			locStage := q.rargs.stages.stage.Load()
 			nlog.Infoln(q.rargs.logHdr, "keep receiving in", stages[locStage], "stage")
 		}
 		return core.QuiActive
@@ -49,7 +49,7 @@ func (q *qui) quicb(total time.Duration) core.QuiRes {
 	//
 	// b) secondly and separately, all other targets must finish sending
 	//
-	locStage := q.reb.stages.stage.Load()
+	locStage := q.rargs.stages.stage.Load()
 	debug.AssertFunc(func() bool { return locStage >= rebStageFin || xreb.IsAborted() }, locStage, " vs ", rebStageFin)
 	for _, tsi := range q.rargs.smap.Tmap {
 		if tsi.InMaintPostReb() { // (see bcast)

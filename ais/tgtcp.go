@@ -1004,14 +1004,13 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 		}
 	}
 	if !t.regstate.disabled.Load() {
-		oxid := xact.RebID2S(rmd.Version)
 		// already committed cluster-wide (primary persists before metasync)
 		t.owner.rmd.put(newRMD)
 		if self.InMaintPostReb() {
 			// already evacuated; record the generation without starting it
 			return nil
 		}
-		t._runRe(newRMD, msg, smap, oxid)
+		t._runRe(newRMD, msg, smap)
 		return nil
 	}
 
@@ -1031,7 +1030,7 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 
 // start rebalance via one of the supported flows; launch only: must NOT fail or block
 // (rmd.put done; metasync won't retry an already recorded RMD)
-func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX, oxid string) {
+func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX) {
 	var (
 		nxid    = xact.RebID2S(newRMD.Version)
 		xname   = "rebalance[" + nxid + "]"
@@ -1040,7 +1039,6 @@ func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX, oxid string)
 				Base: nl.Base{When: core.UponTerm, Dsts: []string{equalIC}, F: t.notifyTerm},
 			},
 			Tstats: t.statsT,
-			Oxid:   oxid,
 			NID:    newRMD.Version,
 		}
 	)

@@ -166,6 +166,92 @@ const (
 	tstPeer = "t-peer"
 )
 
+func TestRebStatusDuringInstall(t *testing.T) {
+	prev := core.T
+	t.Cleanup(func() { core.T = prev })
+	smap := &meta.Smap{Version: 5}
+	core.T = &mock.TargetMock{SO: &tstSowner{smap: smap}}
+
+	reb := &Reb{}
+	next := &rargs{m: reb, id: 11, smap: smap, xreb: &xs.Rebalance{}, stages: newNodeStages()}
+	next.xreb.InitBase(t.Context(), "g11", apc.ActRebalance, nil)
+	next.stages.stage.Store(rebStageInit)
+	// health can run after cur is installed but before id is updated
+	reb.id.Store(10)
+	reb.cur.Store(next)
+
+	var status Status
+	reb.RebStatus(&status)
+	if status.RebID != 11 || status.RebVersion != smap.Version || status.Stage != rebStageInit || !status.Running {
+		t.Fatalf("expected the installed generation in init, got %+v", status)
+	}
+}
+
+func TestRebalanceDMHandoff(t *testing.T) {
+	reb := &Reb{runSlot: cos.NewSemaphore(1)}
+	prev, next := &xs.Rebalance{}, &xs.Rebalance{}
+	prev.InitBase(t.Context(), "g10", apc.ActRebalance, nil)
+	next.InitBase(t.Context(), "g11", apc.ActRebalance, nil)
+	if err := reb.acquireRun(prev, false); err != nil {
+		t.Fatal(err)
+	}
+	prev.Abort(cmn.ErrXactRenewAbort)
+	if err := reb.acquireRun(next, true); !cmn.IsErrBusy(err) {
+		t.Fatalf("cleanup must refuse while the aborted generation owns the slot: %v", err)
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- reb.acquireRun(next, false) }()
+	next.Abort(cmn.ErrXactRenewAbort)
+	select {
+	case err := <-result:
+		if !errors.Is(err, cmn.ErrXactRenewAbort) {
+			t.Fatalf("waiting generation must stop on abort: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("aborted waiter did not return")
+	}
+
+	latest := &xs.Rebalance{}
+	latest.InitBase(t.Context(), "g12", apc.ActRebalance, nil)
+	go func() { result <- reb.acquireRun(latest, false) }()
+	reb.runSlot.Release()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+		reb.runSlot.Release()
+	case <-time.After(time.Second):
+		t.Fatal("successor did not acquire the released slot")
+	}
+}
+
+func TestRebalanceHandoffTimeout(t *testing.T) {
+	reb := &Reb{}
+	config := &cmn.Config{}
+	config.Transport = &cmn.TransportConf{}
+	prev := &rargs{config: config, xreb: &xs.Rebalance{}}
+	prev.xreb.InitBase(t.Context(), "g10", apc.ActRebalance, nil)
+	reb.cur.Store(prev)
+
+	for _, tt := range []struct{ quiesce, want time.Duration }{
+		{0, 16 * time.Second},
+		{10 * time.Second, 24 * time.Second},
+		{20 * time.Second, 44 * time.Second},
+		{time.Minute, time.Minute},
+	} {
+		config.Transport.QuiesceTime = cos.Duration(tt.quiesce)
+		if got := reb.handoffTimeout(); got != tt.want {
+			t.Errorf("quiescence %v: got %v, want %v", tt.quiesce, got, tt.want)
+		}
+	}
+	prev.xreb.Abort(cmn.ErrXactRenewAbort)
+	if got := reb.handoffTimeout(); got != time.Minute {
+		t.Fatalf("aborted predecessor: got %v, want %v", got, time.Minute)
+	}
+}
+
 // propagate drain failures without counting success or changing the existing object
 func TestRecvDrainError(t *testing.T) {
 	want := cmn.NewErrSlowSendingPeer(os.ErrDeadlineExceeded, 16*time.Second, cos.MiB)
@@ -200,13 +286,12 @@ func TestRecvDrainError(t *testing.T) {
 			rargs := tstRargs(t)
 			xreb := rargs.xreb
 			xreb.Args = &xreg.RebArgs{}
-			reb := rargs.m
-			reb.stages.stage.Store(rebStageTraverse)
+			rargs.stages.stage.Store(rebStageTraverse)
 			var reader io.Reader = strings.NewReader(strings.Repeat("x", int(hdr.ObjAttrs.Size)))
 			if tc.fail {
 				reader = io.MultiReader(reader, iotest.ErrReader(want))
 			}
-			err := reb.recvObjRegular(hdr, reader, xreb)
+			err := rargs.recvObjRegular(hdr, reader)
 			if tc.fail {
 				if !errors.Is(err, want) || xreb.InObjs() != 0 {
 					t.Fatalf("lost drain failure: err=%v, received=%d", err, xreb.InObjs())
@@ -404,7 +489,8 @@ func tstRargs(t *testing.T) *rargs {
 	xreb.InitBase(context.Background(), cos.GenUUID(), apc.ActRebalance, nil)
 
 	return &rargs{
-		m:      &Reb{filterGFN: prob.NewDefaultFilter(), stages: newNodeStages()},
+		m:      &Reb{filterGFN: prob.NewDefaultFilter()},
+		stages: newNodeStages(),
 		smap:   smap,
 		config: cmn.GCO.Get(),
 		xreb:   xreb,

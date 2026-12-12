@@ -50,9 +50,3 @@ func (ns *nodeStages) isInStage(tsi *meta.Snode, stage uint32) bool {
 
 	return ok && ns.stageReached(cur, stage)
 }
-
-func (ns *nodeStages) cleanup() {
-	ns.mtx.Lock()
-	clear(ns.targets)
-	ns.mtx.Unlock()
-}

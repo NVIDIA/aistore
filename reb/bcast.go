@@ -106,7 +106,7 @@ func (reb *Reb) rxReady(tsi *meta.Snode, rargs *rargs) bool /*ready*/ {
 		xreb  = rargs.xreb
 	)
 	for curwt < maxwt {
-		if reb.stages.isInStage(tsi, rebStageTraverse) {
+		if rargs.stages.isInStage(tsi, rebStageTraverse) {
 			// do not request the node stage if it has sent stage notification
 			return true
 		}
@@ -154,7 +154,7 @@ func (reb *Reb) waitPostTraverse(tsi *meta.Snode, rargs *rargs) (ok bool) {
 			nlog.Infof("%s: abort %s (%v)", rargs.logHdr, stages[rebStagePostTraverse], err)
 			return false
 		}
-		if reb.stages.isInStage(tsi, rebStagePostTraverse) {
+		if rargs.stages.isInStage(tsi, rebStagePostTraverse) {
 			return true
 		}
 		curwt += sleep
@@ -199,14 +199,14 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rargs, desiredStage uint32) (
 	if err != nil {
 		ctx := fmt.Sprintf("health(%s) failure: %v(%d)", tname, err, code)
 		err = cmn.NewErrAborted(xreb.Name(), ctx, err)
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
 		return nil, false
 	}
 
 	// liveness-only 200 (no body): the peer is up but not admitting this sender (self)
 	if len(body) == 0 {
 		err := fmt.Errorf("%s: %s alive but not admitting - aborting", rargs.logHdr, tname)
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
 		return nil, false
 	}
 
@@ -214,16 +214,16 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rargs, desiredStage uint32) (
 	err = jsoniter.Unmarshal(body, status)
 	if err != nil {
 		err = fmt.Errorf(cmn.FmtErrUnmarshal, rargs.logHdr, "reb status from "+tname, cos.BHead(body), err)
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
 		return nil, false
 	}
 	//
 	// enforce global RebID
 	//
 	otherXid := xact.RebID2S(status.RebID)
-	if status.RebID > reb.rebID() {
+	if status.RebID > rargs.id {
 		err := cmn.NewErrAborted(xreb.Name(), rargs.logHdr, errors.New(tname+" runs newer "+otherXid))
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
 		return status, false
 	}
 
@@ -235,7 +235,7 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rargs, desiredStage uint32) (
 		return status, false
 	}
 	// keep waiting
-	if status.RebID < reb.rebID() {
+	if status.RebID < rargs.id {
 		var what = "runs"
 		if !status.Running {
 			what = "transitioning(?) from"
@@ -244,7 +244,7 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rargs, desiredStage uint32) (
 		return status, false
 	}
 	// other target aborted same ID (do not call `reb.abortAll` - no need)
-	if status.RebID == reb.rebID() && status.Aborted {
+	if status.RebID == rargs.id && status.Aborted {
 		err := cmn.NewErrAborted(xreb.Name(), rargs.logHdr, fmt.Errorf("status 'aborted' from %s", tname))
 		xreb.Abort(err)
 		return status, false

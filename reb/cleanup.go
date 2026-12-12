@@ -88,27 +88,11 @@ type (
 //
 // See also: 'ais space-cleanup' (recommended for routine use).
 func (reb *Reb) RunCleanup(smap *meta.Smap, extArgs *ExtArgs, force bool) {
-	if reb.rebID() == extArgs.NID {
+	if reb.skip(extArgs.NID) {
 		return
 	}
 
 	logHdr := reb.logHdrCleanup(extArgs.NID, smap, force)
-
-	// refuse-on-prior: cleanup must NOT supersede a running rebalance.
-	// Migration's _preempt aborts a stale prior generation; cleanup refuses instead.
-	if xact.IsValidRebID(extArgs.Oxid) {
-		oxreb, err := xreg.GetXact(extArgs.Oxid)
-		if err != nil {
-			debug.AssertNoErr(err) // (can only be invalid xid)
-			nlog.Errorln(logHdr, err)
-			return
-		}
-		if oxreb != nil && oxreb.EndTime().IsZero() {
-			err := cmn.NewErrBusy("rebalance", oxreb.String())
-			nlog.Errorln(logHdr, "refuse cleanup:", err)
-			return
-		}
-	}
 
 	// refuse on actively running resilver
 	if marked := xreg.GetResilverMarked(); marked.Xact != nil {
@@ -140,7 +124,7 @@ func (reb *Reb) RunCleanup(smap *meta.Smap, extArgs *ExtArgs, force bool) {
 	if !clnArgs.pingall() {
 		return
 	}
-	if reb.rebID() == extArgs.NID {
+	if reb.skip(extArgs.NID) {
 		return
 	}
 
@@ -149,6 +133,8 @@ func (reb *Reb) RunCleanup(smap *meta.Smap, extArgs *ExtArgs, force bool) {
 	if !reb.initRenew(&clnArgs.rargs, extArgs, clnArgs.ctlMsg, false /*haveStreams*/) {
 		return
 	}
+
+	defer reb.runSlot.Release()
 
 	if extArgs.Bck == nil {
 		nlog.Infoln(logHdr, "initializing cleanup")
@@ -241,18 +227,12 @@ func (reb *Reb) finiCleanup(clnArgs *clnArgs, tstats cos.StatsUpdater) {
 		tstats.SetFlag(cos.NodeAlerts, cos.RebalanceInterrupted)
 	}
 
-	reb.mu.Lock()
-
-	xctn := reb.xctn()
-	debug.AssertFunc(func() bool { return xctn != nil && xctn.ID() == xreb.ID() })
-
+	debug.Assert(reb.cur.Load() == &clnArgs.rargs)
+	clnArgs.stages.stage.Store(rebStageDone)
 	xreb.Finish()
 	xname := xreb.String()
 
-	reb.setXact(nil)
-	reb.smap.Store(nil)
-
-	reb.mu.Unlock()
+	reb.cur.Store(nil)
 
 	switch {
 	case !xreb.IsAborted() && ecnt == 0:

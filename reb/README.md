@@ -12,78 +12,25 @@ regular, data-moving rebalance generations that use DM/transport streaming.
 
 ## Lifecycle
 
-The `*Reb` service is constructed once at target startup and reused across all
-rebalance generations.
+Each global rebalance owns its data mover and binds the sender and receiver
+callbacks to that generation. Peer health reads the installed generation's ID
+and stage together. xreg resolves conflicts between registered jobs.
+An abort makes the old job eligible for replacement in xreg while its data
+mover can still be closing.
 
-The DM, however, is **per-streaming generation**: a new DM is
-constructed at the start of each `Run()` that needs streams, and torn down before
-`Run()` returns.
+The local rebalance runtime has one slot. A migration can be canceled while
+waiting for it. Its wait budget is twice the installed generation's transport
+quiescence interval plus 4 seconds, clamped to 16 seconds through 1 minute.
+The budget is an upper bound: the wait ends as soon as the slot is released.
+When there is no installed generation to read, it uses the current config.
+Cleanup returns busy if the slot is occupied. Both acquire it only after xreg
+registers the job.
 
-> When rebalance runs in cleanup mode it certainly does not open streams.
-
-
-```
-New()
-    initialize Reb service state only; no DM
-
-Run()
-    preempt previous rebalance, if any
-    compute haveStreams
-    initRenew()
-
-_renew()                            // under reb.mu -------------
-    if haveStreams:
-        NewDM
-        RegRecv      on that DM
-        Open         that same DM
-
-endStreams()                        // under reb.mu (called from fini)
-    Close        that same DM
-    UnregRecv    that same DM
-    reb.dm = nil
-
-fini()
-    endStreams (above) before xreb.Finish(),
-    so EndTime is the safe signal for the next generation
-```
-
-## Invariants
-
-1. **Single ownership.** `reb.dm != nil` if and only if this Run is past a
-   successful `_renew` and has not yet reached `endStreams`. No other code path
-   sets or clears `reb.dm`.
-
-2. **Atomic generation start.** `NewDM + RegRecv + Open` runs under `reb.mu`
-   inside `_renew`. No other generation can observe a half-constructed DM, and
-   any failure in this sequence unregisters and zeros `reb.dm` before returning.
-
-3. **Atomic generation end.** `Close + UnregRecv + (reb.dm = nil)` runs under
-   `reb.mu` inside `endStreams`, the sole DM teardown site.
-
-4. **Preempt waits `preemptRetries` seconds for full cleanup.** The next generation's preempt polls
-   `oxreb.EndTime().IsZero()`, not `IsDone()`. `EndTime` becomes non-zero only
-   after `xreb.Finish()`, which runs strictly after `endStreams` completes.
-   Therefore, when preempt observes a non-zero `EndTime`, the previous
-   generation's `UnregRecv` has already happened and the trname slot is free.
-
-
-### Preempt timeout
-
-The (currently hardcoded) `preemptRetries` polling budget in `_preempt()` is a compromise.
-
-> `preemptRetries` is currently 16 seconds
-
-During this time the previous - already aborted - generation must fully exit,
-which entails:
-* abort propagation through joggers and (optional) nwp workers
-* in-flight transport, and
-* fini() quiesce
-
-Under degraded disks or heavy load, abort propagation alone can approach this bound.
-
-In the end, the timeout value is a compromise: long enough to cover
-typical cleanup, short enough that Smap flicker (when nodes keep leaving and (re)joining)
-doesn't stack waiters.
+The installed run owns the slot through setup, traversal, and teardown.
+On a streaming run, `Close` and `UnregRecv` complete before `Finish` publishes
+the end time. The run releases the slot on exit, after clearing its shared
+state and flags. Startup failures unregister any receiver they registered
+before releasing the slot.
 
 ## Cleanup mode
 

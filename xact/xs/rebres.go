@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
-	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs/mpather"
@@ -95,23 +95,17 @@ func (p *rebFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, 
 	if prev.Args.UUID == p.Args.UUID {
 		return xreg.WprUse, nil
 	}
-
-	//
-	// NOTE: we always abort _previous_ (via `reb._preempt`) prior to starting a new one
-	//
-	nlog.Errorln(core.T.String(), "unexpected when-prev-running call:", prev.Args.UUID, p.Args.UUID)
-
-	ic, ec := xact.S2RebID(p.Args.UUID)
-	if ec != nil {
-		nlog.Errorln("FATAL:", p.Args.UUID, ec)
-		return xreg.WprAbort, ec // (unlikely)
+	id, err := xact.S2RebID(p.Args.UUID)
+	if err != nil {
+		return xreg.WprUse, err
 	}
-	ip, ep := xact.S2RebID(prev.Args.UUID)
-	if ep != nil {
-		nlog.Errorln("FATAL:", prev.Args.UUID, ep)
-		return xreg.WprAbort, ep
+	if id < prev.xctn.RebID() {
+		return xreg.WprUse, fmt.Errorf(fmtpend+"old", core.T.String(), p.Args.UUID)
 	}
-	debug.Assert(ip <= ic, "curr ", p.Args.UUID, "> prev ", prev.Args.UUID)
+	if p.Args.Custom.(*xreg.RebArgs).Flags&xact.FlagRemoveMisplaced != 0 {
+		return xreg.WprUse, cmn.NewErrBusy("rebalance", prev.Args.UUID)
+	}
+
 	return xreg.WprAbort, nil
 }
 

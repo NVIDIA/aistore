@@ -13,7 +13,6 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/transport"
-	"github.com/NVIDIA/aistore/xact/xs"
 )
 
 func (reb *Reb) rebID() int64           { return reb.id.Load() }
@@ -21,26 +20,18 @@ func (reb *Reb) FilterAdd(uname []byte) { reb.filterGFN.Insert(uname) }
 
 // (limited usage; compare with `abortAll` below)
 func (reb *Reb) AbortLocal(olderSmapV int64, err error) {
-	xreb := reb.xctn()
-	if xreb == nil {
+	rargs := reb.cur.Load()
+	if rargs == nil {
 		return
 	}
-	// double-check
-	smap := reb.smap.Load()
-	if smap == nil {
-		return
-	}
-	if smap.Version == olderSmapV {
-		if xreb.Abort(err) {
+	if rargs.smap.Version == olderSmapV {
+		if rargs.xreb.Abort(err) {
 			nlog.Warningf("%v - aborted", err)
 		}
 	}
 }
 
-func (reb *Reb) xctn() *xs.Rebalance        { return reb.xreb.Load() }
-func (reb *Reb) setXact(xctn *xs.Rebalance) { reb.xreb.Store(xctn) }
-
-func (reb *Reb) logHdr(rebID int64, smap *meta.Smap, initializing ...bool) string {
+func logHdr(rebID int64, smap *meta.Smap, stage ...uint32) string {
 	var (
 		sb cos.SB
 		l  = 64
@@ -57,20 +48,20 @@ func (reb *Reb) logHdr(rebID int64, smap *meta.Smap, initializing ...bool) strin
 	} else {
 		sb.WriteString("v<???>")
 	}
-	if len(initializing) > 0 {
+	if len(stage) == 0 {
 		sb.WriteUint8(']')
 		return sb.String() // "%s[g%d,%s]"
 	}
 	sb.WriteUint8(',')
-	sb.WriteString(stages[reb.stages.stage.Load()])
+	sb.WriteString(stages[stage[0]])
 	sb.WriteUint8(']')
 
 	return sb.String() // "%s[g%d,%s,%s]"
 }
 
-func (reb *Reb) warnID(remoteID int64, tid string) (s string) {
+func warnID(id, remoteID int64, tid string) (s string) {
 	const warn = "t[%s] runs %s g[%d] (local g[%d])"
-	if id := reb.rebID(); id < remoteID {
+	if id < remoteID {
 		s = fmt.Sprintf(warn, tid, "newer", remoteID, id)
 	} else {
 		s = fmt.Sprintf(warn, tid, "older", remoteID, id)
@@ -82,13 +73,13 @@ func (reb *Reb) warnID(remoteID int64, tid string) (s string) {
 // - bcast (my rebID, my stage) with two possible "aborting" causes:
 //   - a) local rebID < my rebID
 //   - b) my stage == rebStageAbort
-func (reb *Reb) changeStage(rargs *rargs, newStage uint32) {
+func (rargs *rargs) changeStage(newStage uint32) {
 	rargs.stats.stage(newStage)
 
 	// set our own stage
-	reb.stages.stage.Store(newStage)
+	rargs.stages.stage.Store(newStage)
 
-	dm := reb.dm
+	dm := rargs.dm
 	if dm == nil {
 		return
 	}
@@ -106,11 +97,12 @@ func (reb *Reb) changeStage(rargs *rargs, newStage uint32) {
 }
 
 // Aborts global rebalance and notifies all other targets.
-func (reb *Reb) abortAll(err error, xreb *xs.Rebalance) {
+func (rargs *rargs) abortAll(err error) {
+	xreb := rargs.xreb
 	if xreb == nil || !xreb.Abort(err) {
 		return
 	}
-	dm := reb.dm
+	dm := rargs.dm
 	if dm == nil {
 		return
 	}
