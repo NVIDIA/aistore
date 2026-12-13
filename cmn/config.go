@@ -2181,13 +2181,26 @@ func (c *ChunksConf) NumColdReaders() int {
 	return ColdReadersDflt
 }
 
-// EqualLayout compares properties that determine an object's chunking layout.
+// compare effective chunking layouts: chunking threshold and chunk size
 func (c *ChunksConf) EqualLayout(other *ChunksConf) bool {
-	return c.ObjSizeLimit == other.ObjSizeLimit && c.ChunkSize == other.ChunkSize &&
-		c.MaxMonolithicSize == other.MaxMonolithicSize
+	return c.ChunkedFrom() == other.ChunkedFrom() && c.ChunkSize == other.ChunkSize
 }
 
-// ChunkSizeFor returns the configured chunk size when the object must be chunked, zero otherwise.
+// return the chunking threshold: the smallest object size stored as chunked
+func (c *ChunksConf) ChunkedFrom() int64 {
+	if c.AutoEnabled() {
+		return int64(c.ObjSizeLimit)
+	}
+	return int64(c.MaxMonolithicSize) + 1
+}
+
+// return true when the (new) config requires chunking objects that the previous one stored monolithically;
+// (note: raising the threshold or changing chunk size alone does not)
+func (c *ChunksConf) NeedsRechunk(prev *ChunksConf) bool {
+	return c.ChunkedFrom() < prev.ChunkedFrom()
+}
+
+// return the configured chunk size when the object must be chunked, zero otherwise
 func (c *ChunksConf) ChunkSizeFor(size int64) int64 {
 	if size > int64(c.MaxMonolithicSize) || c.AutoEnabled() && size >= int64(c.ObjSizeLimit) {
 		return int64(c.ChunkSize)

@@ -624,11 +624,13 @@ func TestResetBucketProps(t *testing.T) {
 		MinTargets: *propsToSet.EC.DataSlices + *propsToSet.EC.ParitySlices,
 	})
 
-	tools.SetClusterConfig(t, cos.StrKVs{"ec.enabled": "true"})
+	// default objsize_limit > 0, so that resetting a raised limit requires rechunk (below)
+	tools.SetClusterConfig(t, cos.StrKVs{"ec.enabled": "true", "chunks.objsize_limit": strconv.Itoa(cos.MiB)})
 	defer tools.SetClusterConfig(t, cos.StrKVs{
-		"ec.enabled":       "false",
-		"ec.data_slices":   strconv.Itoa(globalConfig.EC.DataSlices),
-		"ec.parity_slices": strconv.Itoa(globalConfig.EC.ParitySlices),
+		"ec.enabled":           "false",
+		"ec.data_slices":       strconv.Itoa(globalConfig.EC.DataSlices),
+		"ec.parity_slices":     strconv.Itoa(globalConfig.EC.ParitySlices),
+		"chunks.objsize_limit": strconv.FormatInt(int64(globalConfig.Chunks.ObjSizeLimit), 10),
 	})
 
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
@@ -657,11 +659,8 @@ func TestResetBucketProps(t *testing.T) {
 	// Resetting these two independent updates would require both re-EC and rechunk.
 	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{EC: &cmn.ECConfToSet{Enabled: apc.Ptr(false)}})
 	tassert.CheckFatal(t, err)
-	chunkSize := cos.SizeIEC(cmn.ChunkSizeMin)
-	if chunkSize == defaultProps.Chunks.ChunkSize {
-		chunkSize *= 2
-	}
-	err = setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{ChunkSize: &chunkSize})
+	noLimit := cos.SizeIEC(0) // disable auto-chunking; reset re-enables it
+	err = setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{ObjSizeLimit: &noLimit})
 	tassert.CheckFatal(t, err)
 
 	beforeReset, err := api.HeadBucket(bp, bck, true /* don't add */)
@@ -673,12 +672,35 @@ func TestResetBucketProps(t *testing.T) {
 	tassert.Fatalf(t, afterReset.Equal(beforeReset), "bucket properties changed after rejected reset")
 }
 
+func TestSetBucketPropsChunkDefaults(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinMountpaths: 2})
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	)
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Mirror: &cmn.MirrorConfToSet{Enabled: apc.Ptr(false)},
+		Chunks: &cmn.ChunksConfToSet{ObjSizeLimit: apc.Ptr(cos.SizeIEC(0)), MaxMonolithicSize: apc.Ptr(cos.SizeIEC(cmn.MaxMonolithicSize))},
+	}, true /*cleanup*/)
+
+	// resetting the hard cap to its current default can be combined with re-mirroring
+	xid, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+		Mirror: &cmn.MirrorConfToSet{Enabled: apc.Ptr(true), Copies: apc.Ptr(int64(2))},
+		Chunks: &cmn.ChunksConfToSet{MaxMonolithicSize: apc.Ptr(cos.SizeIEC(0))},
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, xid != "", "expected a re-mirror job")
+	err = api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActMakeNCopies, Bck: bck, Timeout: time.Minute})
+	tassert.CheckFatal(t, err)
+}
+
 func TestSetInvalidBucketProps(t *testing.T) {
 	var (
-		proxyURL          = tools.RandomProxyURL(t)
-		bp                = tools.BaseAPIParams(proxyURL)
-		conflictChunkSize = cos.SizeIEC(cmn.ChunkSizeMin)
-		bck               = cmn.Bck{
+		proxyURL      = tools.RandomProxyURL(t)
+		bp            = tools.BaseAPIParams(proxyURL)
+		conflictLimit = cos.SizeIEC(cos.MiB)
+		bck           = cmn.Bck{
 			Name:     testBucketName,
 			Provider: apc.AIS,
 			Ns:       genBucketNs(),
@@ -737,7 +759,7 @@ func TestSetInvalidBucketProps(t *testing.T) {
 				name: "enable ec and change chunk layout",
 				props: &cmn.BpropsToSet{
 					EC:     &cmn.ECConfToSet{Enabled: apc.Ptr(true)},
-					Chunks: &cmn.ChunksConfToSet{ChunkSize: &conflictChunkSize},
+					Chunks: &cmn.ChunksConfToSet{ObjSizeLimit: &conflictLimit},
 				},
 				wantBadRequest: true,
 			},
@@ -745,7 +767,7 @@ func TestSetInvalidBucketProps(t *testing.T) {
 				name: "enable mirroring and change chunk layout",
 				props: &cmn.BpropsToSet{
 					Mirror: &cmn.MirrorConfToSet{Enabled: apc.Ptr(true)},
-					Chunks: &cmn.ChunksConfToSet{ChunkSize: &conflictChunkSize},
+					Chunks: &cmn.ChunksConfToSet{ObjSizeLimit: &conflictLimit},
 				},
 				wantBadRequest: true,
 			},
@@ -755,8 +777,8 @@ func TestSetInvalidBucketProps(t *testing.T) {
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 	origProps, err := api.HeadBucket(bp, bck, true /* don't add */)
 	tassert.CheckFatal(t, err)
-	if origProps.Chunks.ChunkSize == conflictChunkSize {
-		conflictChunkSize *= 2 // make it different from the default chunk size
+	if origProps.Chunks.AutoEnabled() && conflictLimit >= origProps.Chunks.ObjSizeLimit {
+		conflictLimit = origProps.Chunks.ObjSizeLimit / 2 // must lower the chunking threshold
 	}
 
 	for _, test := range tests {

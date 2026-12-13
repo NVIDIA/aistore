@@ -57,6 +57,7 @@ func testRechunk(t *testing.T, bck *meta.Bck) {
 		smallSize    int64 // small object size
 		largeSize    int64 // large object size
 		chunkSize    int64 // chunk size to use
+		auto         bool  // whether the props change itself starts rechunk
 	}{
 		{
 			name:         "disabled-to-chunked",
@@ -65,6 +66,7 @@ func testRechunk(t *testing.T, bck *meta.Bck) {
 			chunkSize:    cmn.ChunkSizeMin,
 			smallSize:    10 * cos.KiB,  // monolithic => monolithic
 			largeSize:    100 * cos.KiB, // monolithic => chunked
+			auto:         true,
 		},
 		{
 			name:         "chunked-to-disabled",
@@ -81,6 +83,7 @@ func testRechunk(t *testing.T, bck *meta.Bck) {
 			chunkSize:    cmn.ChunkSizeMin,
 			smallSize:    10 * cos.KiB,  // monolithic => monolithic
 			largeSize:    100 * cos.KiB, // monolithic => chunked
+			auto:         true,
 		},
 		{
 			name:         "chunked-to-monolithic",
@@ -103,14 +106,14 @@ func testRechunk(t *testing.T, bck *meta.Bck) {
 	for _, tt := range tests {
 		for _, approach := range []string{"xaction", "post"} {
 			t.Run(tt.name+"/"+approach, func(t *testing.T) {
-				testRechunkScenario(t, bck, tt.smallSize, tt.largeSize, tt.initialLimit, tt.finalLimit, tt.chunkSize, approach)
+				testRechunkScenario(t, bck, tt.smallSize, tt.largeSize, tt.initialLimit, tt.finalLimit, tt.chunkSize, approach, tt.auto)
 			})
 		}
 	}
 }
 
 // startRechunk triggers rechunk using one of two approaches:
-// - "xaction": Change bucket props, which automatically starts rechunk
+// - "xaction": Change bucket props, which starts rechunk when the change requires chunking monolithic objects
 // - "post": Change bucket props, wait for the automatic rechunk, and start another via `api.RechunkBucket`
 func startRechunk(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objSizeLimit, chunkSize int64, prefix, approach string) (xid string, err error) {
 	t.Helper()
@@ -143,7 +146,7 @@ func setRechunkPropsAndWait(bp api.BaseParams, bck cmn.Bck, objSizeLimit, chunkS
 	})
 }
 
-func testRechunkScenario(t *testing.T, bckMeta *meta.Bck, smallSize, largeSize, initialLimit, finalLimit, chunkSize int64, approach string) {
+func testRechunkScenario(t *testing.T, bckMeta *meta.Bck, smallSize, largeSize, initialLimit, finalLimit, chunkSize int64, approach string, auto bool) {
 	var (
 		numSmall   = 5
 		numLarge   = 5
@@ -216,6 +219,16 @@ func testRechunkScenario(t *testing.T, bckMeta *meta.Bck, smallSize, largeSize, 
 
 	// Verify initial state
 	validateChunking(t, baseParams, bck, initialLimit, chunkSize, &mSmall, &mLarge, testPrefix, "initial")
+
+	if approach == "xaction" && !auto {
+		// raising the threshold applies to subsequent writes only: no rechunk, no layout change
+		tlog.Logfln("Setting limit=%s (expecting no rechunk)...", cos.ToSizeIEC(finalLimit, 0))
+		xid, err := setRechunkProps(baseParams, bck, finalLimit, chunkSize)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, xid == "", "expected no rechunk, got %q", xid)
+		validateChunking(t, baseParams, bck, initialLimit, chunkSize, &mSmall, &mLarge, testPrefix, "unchanged")
+		return
+	}
 
 	// Start rechunk with new config (only objects with our test prefix)
 	tlog.Logfln("Starting rechunk (approach=%s, limit=%s, chunkSize=%s, prefix=%s)...", approach, cos.ToSizeIEC(finalLimit, 0), cos.ToSizeIEC(chunkSize, 0), testPrefix)
@@ -417,7 +430,7 @@ func TestRechunkTwice(t *testing.T) {
 		{
 			name:        "different-args",
 			firstProps:  chunkProps{sizeLimit: 50 * cos.KiB, chunkSize: cmn.ChunkSizeMin},
-			secondProps: chunkProps{sizeLimit: 30 * cos.KiB, chunkSize: 2 * cmn.ChunkSizeMin},
+			secondProps: chunkProps{sizeLimit: 30 * cos.KiB, chunkSize: cmn.ChunkSizeMin},
 		},
 	}
 
@@ -561,6 +574,10 @@ func TestRechunkWhenRebRes(t *testing.T) {
 
 	// Trigger rebalance right before attempting rechunk
 	rebID := m.stopMaintenance(target)
+	defer func() {
+		args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
+		tools.WaitForRebalance(baseParams, &args)
+	}()
 
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
 	_, err = api.WaitForSnaps(baseParams, &xargs, xargs.Started())
@@ -569,29 +586,25 @@ func TestRechunkWhenRebRes(t *testing.T) {
 	before, err := api.HeadBucket(baseParams, m.bck, false)
 	tassert.CheckFatal(t, err)
 	validateWarmGet := !before.Cksum.ValidateWarmGet
-	_, err = api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{
+	newChunkSize := cos.SizeIEC(2 * chunkSize)
+	xid, err := api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{
 		Cksum:  &cmn.CksumConfToSet{ValidateWarmGet: apc.Ptr(validateWarmGet)},
-		Chunks: &cmn.ChunksConfToSet{ChunkSize: apc.Ptr(before.Chunks.ChunkSize)},
+		Chunks: &cmn.ChunksConfToSet{ChunkSize: &newChunkSize},
 	})
 	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, xid == "", "chunk-size update started rechunk %q", xid)
 	before, err = api.HeadBucket(baseParams, m.bck, false)
 	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, before.Cksum.ValidateWarmGet == validateWarmGet,
-		"expected non-layout properties update to succeed during rebalance")
+	tassert.Fatalf(t, before.Cksum.ValidateWarmGet == validateWarmGet && before.Chunks.ChunkSize == newChunkSize,
+		"expected checksum and chunk-size updates to succeed during rebalance")
 	_, err = api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{Chunks: &cmn.ChunksConfToSet{
-		ChunkSize: apc.Ptr(cos.SizeIEC(2 * chunkSize)),
+		ObjSizeLimit: apc.Ptr(cos.SizeIEC(sizeLimit / 2)),
 	}})
-	tassert.Fatalf(t, err != nil, "expected chunk properties update to fail during rebalance")
+	tassert.Fatalf(t, err != nil, "expected lowering the chunking threshold to fail during rebalance")
 	after, err := api.HeadBucket(baseParams, m.bck, false)
 	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, before.Chunks.EqualLayout(&after.Chunks),
+	tassert.Fatalf(t, before.Chunks == after.Chunks,
 		"chunk properties changed after rejected update: %+v => %+v", before.Chunks, after.Chunks)
-
-	defer func() {
-		// Wait for rebalance to complete
-		args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-		tools.WaitForRebalance(baseParams, &args)
-	}()
 
 	// Try to start rechunk while rebalance is running - should fail immediately
 	tlog.Logln("Attempting to start rechunk while rebalance is running...")
@@ -1218,6 +1231,13 @@ func testRechunkSkipBackend(t *testing.T, bck *meta.Bck) {
 			tassert.CheckFatal(t, err)
 			err = setRechunkPropsAndWait(baseParams, bck.Clone(), tc.limit, cmn.ChunkSizeMin)
 			tassert.CheckFatal(t, err)
+			if tc.limit == 0 {
+				// raising the threshold does not start rechunk - restore monolithic explicitly
+				xid, err := rechunkBucket(baseParams, bck.Clone(), &apc.RechunkMsg{Prefix: objName})
+				tassert.CheckFatal(t, err)
+				err = api.WaitForXaction(baseParams, &xact.ArgsMsg{ID: xid, Kind: apc.ActRechunk, Bck: bck.Clone(), Timeout: time.Minute})
+				tassert.CheckFatal(t, err)
+			}
 			after, err := api.GetDaemonStats(baseParams, owner)
 			tassert.CheckFatal(t, err)
 			var initialPuts int64

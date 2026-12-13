@@ -537,7 +537,8 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 	debug.Assert(!ctx.needReMirror || !ctx.needReEC)     // not both re-mirror and re-EC
 	debug.Assert(!ctx.needReMirror || !ctx.needReChunks) // not both re-mirror and rechunk
 	debug.Assert(!ctx.needReEC || !ctx.needReChunks)     // not both re-EC and rechunk
-	// NOTE: setting up IC listening prior to committing (and confirming xid) here and elsewhere
+
+	// setting up IC listening prior to committing (and confirming xid) here and elsewhere
 	if ctx.needReMirror || ctx.needReEC || ctx.needReChunks {
 		action := apc.ActMakeNCopies
 		if ctx.needReEC {
@@ -574,12 +575,14 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 		bprops, present = clone.Get(bck)
 	)
 	debug.Assert(present)
+
 	bck.Props = bprops
 	ctx.needReMirror = _reMirror(bprops, ctx.setProps)
 	smap := p.owner.smap.get()
 	targetCnt, ctx.needReEC = _reEC(bprops, ctx.setProps, bck, smap)
-	ctx.needReChunks = !bprops.Chunks.EqualLayout(&ctx.setProps.Chunks)
+	ctx.needReChunks = ctx.setProps.Chunks.NeedsRechunk(&bprops.Chunks)
 	replace := _rePlacement(bprops, ctx.setProps, smap)
+
 	switch {
 	case ctx.needReMirror && (ctx.needReEC || ctx.needReChunks || replace),
 		ctx.needReEC && (ctx.needReChunks || replace), ctx.needReChunks && replace:
@@ -590,6 +593,7 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	}
 	debug.AssertFunc(func() bool { return !ctx.needReEC || ctx.setProps.Validate(targetCnt) == nil })
 	clone.set(bck, ctx.setProps)
+
 	if replace {
 		// Reserve and persist the rebalance generation before committing BMD.
 		// The final callback installs the listener and distributes both together.
@@ -1253,13 +1257,19 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 
 	var (
 		smap            = p.owner.smap.get()
-		remirror        = _reMirror(bprops, nprops)
 		targetCnt, reec = _reEC(bprops, nprops, bck, smap)
-		rechunk         = !bprops.Chunks.EqualLayout(&nprops.Chunks)
-		replace         = _rePlacement(bprops, nprops, smap)
 	)
-	// this is an update
+	err := nprops.Validate(targetCnt)
+	if cmn.IsErrNotEnoughTargets(err) && propsToUpdate.Force {
+		nlog.Warningln("Ignoring insufficient-target error:", err)
+	} else if err != nil {
+		return nil, err
+	}
+
 	if len(creating) == 0 {
+		remirror := _reMirror(bprops, nprops)
+		rechunk := nprops.Chunks.NeedsRechunk(&bprops.Chunks)
+		replace := _rePlacement(bprops, nprops, smap)
 		switch {
 		case remirror && (reec || rechunk || replace), reec && (rechunk || replace), rechunk && replace:
 			return nil, fmt.Errorf("%s: a single properties update cannot start multiple layout xactions", bck.Cname(""))
@@ -1273,19 +1283,13 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 		}
 	}
 
-	err := nprops.Validate(targetCnt)
-	// soft error w/ force
-	if cmn.IsErrNotEnoughTargets(err) && propsToUpdate.Force {
-		nlog.Warningln("Ignoring insufficient-target error:", err)
-		err = nil
-	}
 	// creating: updates are checked by checkBckPlacement
-	if err == nil && len(creating) > 0 && nprops.Placement != nil {
+	if len(creating) > 0 && nprops.Placement != nil {
 		if err := p.checkPlacementVer(smap, apc.ActCreateBck); err != nil {
 			return nil, cmn.NewErrHTTP(nil, err, http.StatusConflict)
 		}
 	}
-	return nprops, err
+	return nprops, nil
 }
 
 // validate a bucket policy change before publishing BMD (repeat under the BMD lock)

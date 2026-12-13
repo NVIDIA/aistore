@@ -966,3 +966,40 @@ func TestJoinTimeout(t *testing.T) {
 	tconf.JoinAtStartup = cos.Duration(5 * time.Minute)
 	tassert.Fatalf(t, tconf.JoinTimeout() == 5*time.Minute, "unexpected configured value %v", tconf.JoinTimeout())
 }
+
+func TestChunksNeedsRechunk(t *testing.T) {
+	chunks := func(objSizeLimit, maxMonolithic, chunkSize int64) cmn.ChunksConf {
+		return cmn.ChunksConf{
+			ObjSizeLimit:      cos.SizeIEC(objSizeLimit),
+			MaxMonolithicSize: cos.SizeIEC(maxMonolithic),
+			ChunkSize:         cos.SizeIEC(chunkSize),
+		}
+	}
+	tests := []struct {
+		name       string
+		prev, next cmn.ChunksConf
+		want       bool
+		equal      bool
+		raised     bool // chunking threshold raised (aborts running rechunk)
+	}{
+		{"no change", chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), false, true, false},
+		{"lower max-monolithic w/ objsize-limit", chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), chunks(256*cos.MiB, 512*cos.GiB, 64*cos.MiB), false, true, false},
+		{"lower max-monolithic w/o objsize-limit", chunks(0, cos.TiB, 64*cos.MiB), chunks(0, 512*cos.GiB, 64*cos.MiB), true, false, false},
+		{"raise max-monolithic", chunks(0, 512*cos.GiB, 64*cos.MiB), chunks(0, cos.TiB, 64*cos.MiB), false, false, true},
+		{"enable auto-chunking", chunks(0, cos.TiB, 64*cos.MiB), chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), true, false, false},
+		{"enable auto-chunking at same boundary", chunks(0, cos.GiB, 64*cos.MiB), chunks(cos.GiB+1, cos.TiB, 64*cos.MiB), false, true, false},
+		{"lower objsize-limit", chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), chunks(128*cos.MiB, cos.TiB, 64*cos.MiB), true, false, false},
+		{"raise objsize-limit", chunks(128*cos.MiB, cos.TiB, 64*cos.MiB), chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), false, false, true},
+		{"disable auto-chunking", chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), chunks(0, cos.TiB, 64*cos.MiB), false, false, true},
+		{"change chunk size", chunks(256*cos.MiB, cos.TiB, 64*cos.MiB), chunks(256*cos.MiB, cos.TiB, 128*cos.MiB), false, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.next.NeedsRechunk(&tc.prev)
+			tassert.Fatalf(t, got == tc.want, "expected %t, got %t (prev %+v, next %+v)", tc.want, got, tc.prev, tc.next)
+			tassert.Fatalf(t, tc.next.EqualLayout(&tc.prev) == tc.equal, "expected equal layout: %t (prev %+v, next %+v)", tc.equal, tc.prev, tc.next)
+			raised := tc.next.ChunkedFrom() > tc.prev.ChunkedFrom()
+			tassert.Fatalf(t, raised == tc.raised, "expected threshold raised: %t (prev %+v, next %+v)", tc.raised, tc.prev, tc.next)
+		})
+	}
+}

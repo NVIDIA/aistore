@@ -1572,7 +1572,7 @@ NAME:
      * ais bucket props set s3://mmm extra.aws.endpoint=""
      * ais bucket props set ais://nnn '{"mirror":{"enabled":true,"copies":2}}'
      Notes:
-     * changing the bucket's 'chunks' layout properties automatically starts rechunk
+     * a 'chunks' change that requires chunking monolithic objects (e.g., lowering 'chunks.objsize_limit') starts rechunk of those objects
      * for details and many more examples, see docs/cli/bucket.md
      * to show bucket properties (names and current values), use 'ais bucket show'
      * 'extra.custom' is an opaque string (up to 128 characters) for per-bucket user-defined metadata

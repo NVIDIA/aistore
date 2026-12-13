@@ -194,7 +194,7 @@ With auto-chunking enabled, a regular cold GET of a large object reads it from t
 $ ais bucket props set s3://training-data chunks.objsize_limit=256MiB chunks.chunk_size=128MiB
 ```
 
-Changing the chunk layout also starts rechunk of the objects already in the cluster. See [Storage layout](/docs/storage_svcs.md#rechunk).
+Enabling or lowering `chunks.objsize_limit` also starts rechunk, which chunks the monolithic objects already in the cluster at or above the new limit. See [Storage layout](/docs/storage_svcs.md#rechunk).
 
 For an eligible object, the target:
 
@@ -240,7 +240,7 @@ Notes:
 * `1` bypasses AIS's parallel cold GET path.
 * Values from `2` to `32` set the per-GET limit.
 
-The value is an upper bound: the number of chunks and the target-wide budget of range readers (see [limits](#limits-and-defaults)) can reduce it, and high load disables parallel reads altogether. As with other `chunks` properties, a bucket inherits the cluster-wide value at creation. Unlike the chunking layout (`chunks.objsize_limit`, `chunks.chunk_size`, and `chunks.max_monolithic_size`), changing `chunks.cold_readers` does not start rechunk.
+The value is an upper bound: the number of chunks and the target-wide budget of range readers (see [limits](#limits-and-defaults)) can reduce it, and high load disables parallel reads altogether. As with other `chunks` properties, a bucket inherits the cluster-wide value at creation. Changing `chunks.cold_readers` does not affect the chunking layout and never starts rechunk.
 
 ```console
 $ ais bucket props set s3://training-data chunks.cold_readers=8

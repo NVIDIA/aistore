@@ -894,7 +894,7 @@ skip:
 	)
 	bmd.RangeProps(func(name, provider string, ns cmn.Ns, oprops *cmn.Bprops) bool {
 		if nprops, present := newBMD.Providers[provider][ns.Uname()][name]; present {
-			_abortDisabled(name, provider, ns, oprops, nprops)
+			_abortObsolete(name, provider, ns, oprops, nprops)
 			return false
 		}
 		obck := meta.NewBck(name, provider, ns, oprops)
@@ -911,8 +911,8 @@ skip:
 	return rmbcks, oldVer, emsg, nil
 }
 
-// abort mirroring and EC encoding disabled by the new BMD
-func _abortDisabled(name, provider string, ns cmn.Ns, oprops, nprops *cmn.Bprops) {
+// abort affected xactions after publishing updated bucket properties
+func _abortObsolete(name, provider string, ns cmn.Ns, oprops, nprops *cmn.Bprops) {
 	if oprops.Mirror.Enabled && !nprops.Mirror.Enabled {
 		nbck := meta.NewBck(name, provider, ns, nprops)
 		flt := xreg.Flt{Kind: apc.ActPutCopies, Bck: nbck}
@@ -923,6 +923,19 @@ func _abortDisabled(name, provider string, ns cmn.Ns, oprops, nprops *cmn.Bprops
 		nbck := meta.NewBck(name, provider, ns, nprops)
 		flt := xreg.Flt{Kind: apc.ActECEncode, Bck: nbck}
 		xreg.DoAbort(&flt, errors.New("apply-bmd"))
+	}
+	// raised chunking threshold: abort rechunk started with a lower one (compare w/ EC and mirror disabled above);
+	// - lowered threshold: new rechunk replaces the running one (see WhenPrevIsRunning)
+	// - chunk size alone: encoding parameter for subsequent writes - running rechunk continues
+	if threshold := nprops.Chunks.ChunkedFrom(); threshold > oprops.Chunks.ChunkedFrom() {
+		obck := meta.NewBck(name, provider, ns, oprops)
+		flt := xreg.Flt{Kind: apc.ActRechunk, Bck: obck}
+		if entry := xreg.GetRunning(&flt); entry != nil {
+			if xctn := entry.Get(); threshold > xctn.Bck().Props.Chunks.ChunkedFrom() {
+				xctn.SetClusterAbort()
+				xctn.Abort(errors.New("apply-bmd: chunking threshold raised"))
+			}
+		}
 	}
 }
 

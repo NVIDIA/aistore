@@ -375,7 +375,13 @@ func (t *target) validateMakeNCopies(bck *meta.Bck, msg *actMsgExt) (curCopies, 
 func (t *target) setBprops(c *txnSrv) (string, error) {
 	switch c.phase {
 	case apc.Begin2PC:
+		nlp := newBckNLP(c.bck)
+		if !nlp.TryLock(c.timeout.netw / 2) {
+			return "", cmn.NewErrBusy("bucket", c.bck.Cname(""))
+		}
+
 		if err := c.bck.Init(t.owner.bmd); err != nil {
+			nlp.Unlock()
 			return "", err
 		}
 		var (
@@ -383,19 +389,17 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 			err    error
 		)
 		if nprops, err = t.validateNprops(c.bck, c.msg); err != nil {
+			nlp.Unlock()
 			return "", err
 		}
-		if !c.bck.Props.Chunks.EqualLayout(&nprops.Chunks) {
+		if nprops.Chunks.NeedsRechunk(&c.bck.Props.Chunks) {
 			// TODO: prepare and register rechunk here (as TCB does), store it on txnSetBucketProps,
 			// and abort it with the transaction. Commit currently creates the xaction after BMD becomes
 			// authoritative, so a failure can leave updated props without a queryable job.
 			if err := t.checkRechunk(c.bck); err != nil {
+				nlp.Unlock()
 				return "", err
 			}
-		}
-		nlp := newBckNLP(c.bck)
-		if !nlp.TryLock(c.timeout.netw / 2) {
-			return "", cmn.NewErrBusy("bucket", c.bck.Cname(""))
 		}
 		txn := newTxnSetBucketProps(c, nprops)
 		if err := t.txns.begin(txn, nlp); err != nil {
@@ -417,6 +421,10 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 		// wait for newBMD w/timeout
 		if err = t.txns.wait(txn, c.timeout.netw, c.timeout.host); err != nil {
 			return "", cmn.NewErrFailedTo(t, "commit", txn, err)
+		}
+		// re-init: new BMD may have arrived after the above (rechunk, re-mirror, and re-EC start with c.bck.Props)
+		if err := c.bck.Init(t.owner.bmd); err != nil {
+			return "", err
 		}
 		if _reMirror(bprops, nprops) {
 			n := int(nprops.Mirror.Copies)
@@ -450,8 +458,12 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 				xid = "" // not supporting multiple..
 			}
 		}
-		if !bprops.Chunks.EqualLayout(&nprops.Chunks) {
-			return t.runRechunk(c.uuid, c.bck, &apc.RechunkMsg{ContinueOnError: true})
+		if nprops.Chunks.NeedsRechunk(&bprops.Chunks) {
+			// (unlikely)
+			if c.bck.Props.Chunks.ChunkedFrom() != nprops.Chunks.ChunkedFrom() {
+				return "", cmn.NewErrBusy(apc.ActRechunk, c.bck.Cname(""), "chunking threshold changed after commit")
+			}
+			return t.runRechunk(c.uuid, c.bck, &apc.RechunkMsg{ContinueOnError: true, MonolithicOnly: true})
 		}
 		return xid, nil
 	}

@@ -7,6 +7,7 @@
 package xs
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -22,9 +23,9 @@ import (
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
 
-// Rechunk transforms object storage format (monolithic <-> chunked).
-// By default, rechunk operates only on in-cluster (cached) objects - it does not
-// fetch objects from remote backends. Use `SyncRemote=true` to also update remote storage.
+// transform object storage format (monolithic <-> chunked):
+// - in-cluster (cached) objects only - no fetching from remote backends
+// - `SyncRemote=true` to also update remote storage
 type (
 	rechunkFactory struct {
 		xreg.RenewBase
@@ -35,7 +36,7 @@ type (
 		args   *apc.RechunkMsg
 		chunks cmn.ChunksConf
 		stats  struct {
-			skipped   atomic.Int64 // objects not requiring or eligible for a rewrite
+			skipped   atomic.Int64 // objects not requiring or eligible for a rewrite (incl. chunked, when monolithic-only)
 			matched   atomic.Int64 // chunked objects already matching the policy
 			processed atomic.Int64 // objects rewritten to match the policy
 			failed    atomic.Int64 // objects that failed processing
@@ -50,6 +51,30 @@ var (
 	_ xreg.Renewable = (*rechunkFactory)(nil)
 )
 
+var errThresholdRaised = errors.New("chunking threshold raised")
+
+// reject stale thresholds at admission; after registration, a lower threshold
+// supersedes the job via renewal, while a higher one aborts it (see _abortObsolete)
+func rechunkCheckThreshold(bck *meta.Bck, starting bool) error {
+	props, ok := core.T.Bowner().Get().Get(bck)
+	if !ok {
+		return nil
+	}
+	current, requested := props.Chunks.ChunkedFrom(), bck.Props.Chunks.ChunkedFrom()
+	if current > requested {
+		return errThresholdRaised
+	}
+	if starting && current < requested {
+		return cmn.NewErrBusy(apc.ActRechunk, bck.Cname(""), "chunking threshold lowered")
+	}
+	return nil
+}
+
+func (r *xactRechunk) abortCluster(err error) {
+	r.SetClusterAbort()
+	r.Abort(err)
+}
+
 ///////////////////
 // rechunkFactory //
 ///////////////////
@@ -59,6 +84,9 @@ func (p *rechunkFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
 }
 
 func (p *rechunkFactory) Start() (err error) {
+	if err := rechunkCheckThreshold(p.Bck, true /*starting*/); err != nil {
+		return err
+	}
 	p.xctn, err = newxactRechunk(p)
 	if err == nil && cmn.Rom.V(5, cos.ModXs) {
 		nlog.Infoln("start rechunk", p.Bck.String(), "xid", p.UUID(), "args", p.xctn.CtlMsg())
@@ -75,15 +103,11 @@ func (p *rechunkFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.W
 	if p.UUID() == prev.UUID() {
 		return xreg.WprUse, nil
 	}
+	if err := rechunkCheckThreshold(p.Bck, true /*starting*/); err != nil {
+		return xreg.WprUse, err
+	}
 
-	var (
-		prevChunks = &prev.xctn.chunks
-		currChunks = &p.Bck.Props.Chunks
-	)
-
-	// See docs/relnotes/5.1.md#chunking-upcoming: a changed chunks configuration aborts
-	// the running rechunk so its replacement can converge to the new layout
-	if prevChunks.EqualLayout(currChunks) {
+	if prev.xctn.chunks.EqualLayout(&p.Bck.Props.Chunks) {
 		return xreg.WprUse, cmn.NewErrXactUsePrev(prevEntry.Get().String())
 	}
 	return xreg.WprAbort, nil
@@ -141,6 +165,11 @@ func (r *xactRechunk) do(lom *core.LOM, _ []byte) error {
 	if lom.IsCopy() {
 		r.stats.skipped.Inc()
 		return nil
+	}
+	if r.args.MonolithicOnly && lom.IsChunked() {
+		r.stats.skipped.Inc()
+		r.ObjsAdd(1, lom.Lsize())
+		return nil // no reassembly and no chunk-size realignment
 	}
 
 	var (
@@ -233,7 +262,15 @@ func chunkLayoutMatches(lom *core.LOM, chunkSize int64) (bool, error) {
 
 func (r *xactRechunk) Run(wg *sync.WaitGroup) {
 	wg.Done()
-	r.BckJogRunner.Run()
+	// BMD may have advanced between factory start and registration
+	if !r.IsAborted() {
+		if err := rechunkCheckThreshold(r.Bck(), false /*starting*/); err != nil {
+			r.abortCluster(err)
+		}
+	}
+	if !r.IsAborted() {
+		r.BckJogRunner.Run()
+	}
 	errJog := r.BckJogRunner.Wait()
 	if errJog != nil && !r.IsAborted() {
 		nlog.Warningln(r.Name(), errJog)
@@ -251,6 +288,11 @@ func (r *xactRechunk) CtlMsg() string {
 	chunks := &r.chunks
 	sb.WriteString("objsize-limit:")
 	sb.WriteString(cos.ToSizeIEC(int64(chunks.ObjSizeLimit), 0))
+	if !chunks.AutoEnabled() {
+		// the threshold in use (see ChunksConf.ChunkSizeFor)
+		sb.WriteString(", max-monolithic:")
+		sb.WriteString(cos.ToSizeIEC(int64(chunks.MaxMonolithicSize), 0))
+	}
 	sb.WriteString(", chunk-size:")
 	sb.WriteString(cos.ToSizeIEC(int64(chunks.ChunkSize), 0))
 
@@ -259,6 +301,9 @@ func (r *xactRechunk) CtlMsg() string {
 	}
 	if r.args.ContinueOnError {
 		sb.WriteString(", continue-on-error:true")
+	}
+	if r.args.MonolithicOnly {
+		sb.WriteString(", monolithic-only:true")
 	}
 	if r.args.Prefix != "" {
 		sb.WriteString(", prefix:")

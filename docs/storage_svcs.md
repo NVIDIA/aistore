@@ -2,6 +2,7 @@
 
 - [Storage Services](#storage-services)
   - [Notation](#notation)
+  - [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects)
 - [Checksumming](#checksumming)
 - [LRU and Space](#lru-and-space)
   - [Space watermarks](#space-watermarks)
@@ -31,6 +32,26 @@ By default, buckets inherit [global configuration](/deploy/dev/local/aisnode_con
 
 In this document, `G` - denotes a (hostname:port) pair of any gateway in the AIS cluster.
 
+### Changing bucket properties: existing objects
+
+A bucket properties change always applies to subsequent writes. Whether it also changes objects already stored in the bucket depends on the service:
+
+| Change | Existing objects |
+|---|---|
+| `checksum.type` (and other `checksum.*`) | unchanged: stored checksums are not recomputed, and validation uses the stored type |
+| `mirror.enabled=true`, or a different `mirror.copies` while enabled | make-n-copies over the entire bucket: adds or removes copies |
+| `mirror.enabled=false` (or `mirror.copies=1`) | unchanged: existing copies remain; to remove them, run `ais start mirror --copies 1` |
+| `ec.enabled=true` | ec-encode over the entire bucket |
+| `ec.enabled=false` | unchanged: existing slices and metafiles remain until `ais space-cleanup` |
+| `ec.data_slices`, `ec.parity_slices` while EC is enabled | rejected |
+| `ec.objsize_limit` while EC is enabled | requires `--force`; subsequent writes only |
+| lower the [effective chunking threshold](#storage-layout) | rechunk: chunks the monolithic objects at or above the new threshold |
+| other `chunks.*` changes | unchanged: run `ais bucket rechunk` to convert explicitly |
+
+In other words, a change starts a bucket-wide job only when it adds data protection or a storage requirement that existing objects do not meet. Reducing `mirror.copies` (while mirroring stays enabled) is the one change that also removes existing content.
+
+A job started by a properties change runs on in-cluster objects only.
+
 ## Checksumming
 
 All cluster and object-level metadata is protected by checksums. Secondly, unless user explicitly disables checksumming for a given bucket, all user data stored in this bucket is also protected.
@@ -44,6 +65,8 @@ $ ais bucket props <bucket-name> checksum.validate_cold_get=true checksum.valida
 ```
 
 For more examples, please to refer to [supported checksums and brief theory of operations](checksum.md).
+
+Changing `checksum.type` applies to subsequent writes. Existing objects keep their stored checksums - those are not recomputed, and validation (e.g., `checksum.validate_warm_get`) uses the stored checksum type. See also [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects).
 
 ## LRU and Space
 
@@ -182,7 +205,7 @@ $ ais bucket props ais://<bucket-name> lru.lowwm=1 lru.highwm=90 ec.enabled=true
 To change only one EC property(e.g, enable or disable EC for a bucket) without touching other bucket properties, use the single set property API. Example of disabling EC:
 
 ```console
-$ ais bucket props ais://<bucket-name> ec.enabled=true
+$ ais bucket props ais://<bucket-name> ec.enabled=false
 ```
 
 or using AIS CLI utility:
@@ -204,11 +227,11 @@ ec		 3:3 (256KiB)
 
 ### Limitations
 
-Once a bucket is configured for EC, it'll stay erasure coded for its entire lifetime - there is currently no supported way to change this once-applied configuration to a different (N, K) schema, disable EC, and/or remove redundant EC-generated content.
+Once EC is enabled, the (D, P) schema - `ec.data_slices` and `ec.parity_slices` - cannot change.
 
-Only option `ec.objsize_limit` can be changed if EC is enabled. Modifying this property requires `force` flag to be set.
+Only option `ec.objsize_limit` can be changed if EC is enabled. Modifying this property requires `force` flag to be set, and the new limit applies to subsequent writes only: existing objects are re-encoded only when rewritten (rename, put new version, etc.).
 
-Note that after changing any EC option the cluster does not re-encode existing objects. The existing objects are rebuilt only after the objects are changed(rename, put new version etc).
+Enabling EC starts ec-encode over the entire bucket. Disabling EC stops encoding (and aborts ec-encode, if running); existing slices and metafiles remain until `ais space-cleanup`. See also [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects).
 
 ## N-way mirror
 
@@ -235,6 +258,8 @@ $ ais start mirror --copies 3 ais://c
 The operations (above) are in fact [extended actions](https://github.com/NVIDIA/aistore/blob/main/xact/README.md) that run asynchronously. Both Cloud and ais buckets are supported. You can monitor completion of those operations via generic [xaction API](/api/xaction.go).
 
 Subsequently, all PUTs into an n-way configured bucket also generate **n** copies for all newly created objects. Which also goes to say that the ("make-n-copies") operation, in addition to creating or destroying replicas of existing objects will also automatically re-enable(if n > 1) or disable (if n == 1) mirroring as far as subsequent PUTs are concerned.
+
+Setting `mirror.*` bucket properties is not fully equivalent: enabling mirroring, or changing `mirror.copies` while it stays enabled, starts make-n-copies over the entire bucket; disabling it (`mirror.enabled=false` or `mirror.copies=1`) leaves existing copies in place. See also [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects).
 
 Note again that number of local replicas is defined on a per-bucket basis.
 
@@ -355,6 +380,8 @@ For a given object size:
 2. Otherwise, when auto-chunking is enabled and the size is at or above `chunks.objsize_limit`: chunked, with `chunks.chunk_size`.
 3. Otherwise: monolithic - except for the explicit per-object overrides above and the prefetch exception [below](#prefetch-mechanism).
 
+The **effective chunking threshold** is the smallest object size, in bytes, that the bucket policy requires to be stored in chunks. It equals `chunks.objsize_limit` when that value is positive, and `chunks.max_monolithic_size + 1` otherwise.
+
 A layout rule is independent of how the object arrives. It applies equally to PUT, cold GET, copy, append flush, promote, and rechunk.
 
 > **Status (v5.1):** rule 1 is enforced by PUT, cold GET, and copy; rechunk enforces it only for the objects it rewrites - an existing monolithic object above `chunks.max_monolithic_size` (e.g., after lowering it) is left as is. Rule 2 is enforced by rechunk only; PUT, cold GET, and copy do not auto-chunk at `chunks.objsize_limit`.
@@ -381,17 +408,26 @@ For large objects, use a `chunks.chunk_size` of 128–256 MiB. The object must s
 
 ### Rechunk
 
-Changing a bucket's chunk layout automatically starts rechunk to converge existing objects to the rules above.
+A bucket properties change starts rechunk only when it lowers the [effective chunking threshold](#storage-layout). The job converts cached monolithic objects at or above the new threshold.
+
+> The effective **chunking threshold** is the smallest object size, in bytes, that the bucket policy requires to be stored in chunks. It equals `chunks.objsize_limit` when that value is positive, and `chunks.max_monolithic_size + 1` otherwise.
 
 ```console
 $ ais bucket props set ais://abc chunks.chunk_size=16MiB chunks.objsize_limit=50MiB
 ```
 
+Changes that raise the threshold or leave it at the same value apply to subsequent writes. Both chunked and monolithic objects remain readable. To restore chunked objects to monolithic, or to rewrite them with the new chunk size, run `ais bucket rechunk` explicitly.
+
+A running rechunk and subsequent properties changes:
+- lowering the threshold replaces the running rechunk with a new one
+- raising the threshold aborts the running rechunk (compare with disabling EC or mirroring)
+- changing `chunks.chunk_size` alone does not affect the running rechunk: it continues with the chunk size it started with; to rewrite with the new chunk size, run `ais bucket rechunk` again (it replaces the running one)
+
 `ais bucket rechunk` can also be run explicitly. The `--prefix` option restricts the job to a subset of objects, for incremental conversion - not to apply a different policy to part of the bucket.
 
-Rechunk started by a properties change continues past per-object failures; an explicit `ais bucket rechunk` stops at the first failure unless run with `--cont-on-err`. Out of space aborts the job in either case. The job's control message (`ais show job rechunk`) reports `skipped` (monolithic objects that stay monolithic, and mirror copies), `matched` (chunked objects already at the configured chunk size), `processed` (objects rewritten), and `failed`.
+Rechunk started by a properties change continues past per-object failures; an explicit `ais bucket rechunk` stops at the first failure unless run with `--cont-on-err`. Out of space aborts the job in either case. The job's control message (`ais show job rechunk`) reports `skipped` (monolithic objects that stay monolithic, mirror copies, and - in rechunk started by a properties change - chunked objects), `matched` (chunked objects already at the configured chunk size), `processed` (objects rewritten), and `failed`.
 
-Per-job `--chunk-size` and `--objsize-limit` overrides, deprecated in v5.1, are removed in v5.2, along with `apc.RechunkMsg.ChunkSize` and `ObjSizeLimit`. Set the bucket's `chunks` properties instead; rechunk always converges to that configuration. See [Removed and Deprecated APIs](/docs/relnotes/5.2.md#deprecated-apis).
+Per-job `--chunk-size` and `--objsize-limit` overrides, deprecated in v5.1, are removed in v5.2, along with `apc.RechunkMsg.ChunkSize` and `ObjSizeLimit`. Set the bucket's `chunks` properties to specify the layout for explicit rechunk jobs. See [Removed and Deprecated APIs](/docs/relnotes/5.2.md#deprecated-apis).
 
 ### Prefetch mechanism
 

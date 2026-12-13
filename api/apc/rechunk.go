@@ -20,4 +20,8 @@ type RechunkMsg struct {
 	SyncRemote bool `json:"sync-remote"` // +gen:optional
 	// Continue processing remaining objects after per-object failures.
 	ContinueOnError bool `json:"coer,omitempty"` // +gen:optional
+	// Internal use only: chunk monolithic objects that the bucket's `chunks`
+	// require to be chunked; leave chunked objects as they are
+	// (rechunk started by a bucket props change).
+	MonolithicOnly bool `json:"-"`
 }
