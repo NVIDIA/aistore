@@ -29,11 +29,12 @@ import (
 type rsphdr struct {
 	hdr   http.Header
 	lom   *core.LOM
-	oa    *cmn.ObjAttrs // nil: lom; otherwise (blob-dl) cold attrs - stored only, no syscalls
-	cksum *cos.Cksum    // native only: range or archived-file checksum; nil: oa.Checksum()
-	size  int64         // Content-Length; negative: omit
-	s3    bool          // S3 dialect
-	ctype bool          // Content-Type: responses that carry (or describe) object content
+	oa    *cmn.ObjAttrs  // nil: lom; otherwise (blob-dl) cold attrs - stored only, no syscalls
+	cksum *cos.Cksum     // native only: range or archived-file checksum; nil: oa.Checksum()
+	size  int64          // Content-Length; negative: omit
+	s3    bool           // S3 dialect
+	ctype bool           // Content-Type: responses that carry (or describe) object content
+	v     *s3.Validators // S3 only: Last-Modified and ETag already read (to evaluate preconditions); nil: read now
 }
 
 func (a *rsphdr) set() {
@@ -55,7 +56,11 @@ func (a *rsphdr) set() {
 
 	// 2. dialect
 	if a.s3 {
-		s3.SetS3Headers(a.hdr, src)
+		if a.v != nil {
+			s3.SetS3HeadersWith(a.hdr, src, *a.v)
+		} else {
+			s3.SetS3Headers(a.hdr, src)
+		}
 		return
 	}
 	cksum := a.cksum

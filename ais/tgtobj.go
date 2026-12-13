@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
@@ -933,6 +934,8 @@ func (goi *getOI) isStreamingColdGet() bool {
 		return false
 	case goi.ranges.Range != "":
 		return false
+	case goi.dpq.isS3 && s3.HasReadConds(goi.req.Header): // evaluated prior to transmitting (see txfini)
+		return false
 	case goi.lom.ValidateColdGet():
 		return false
 	case goi.lom.Bprops().Chunks.AutoEnabled():
@@ -1269,6 +1272,11 @@ func (goi *getOI) txfini() (fqn string, ecode int, err error) {
 		dpq  = goi.dpq
 		lom  = goi.lom
 	)
+	// S3 preconditions: before range, and before opening
+	if dpq.isS3 && s3.HasReadConds(goi.req.Header) && s3ReadConds(goi.w, goi.req, lom) {
+		return lom.FQN, 0, nil
+	}
+
 	// open
 	if cmn.Rom.Features().IsSet(feat.LoadBalanceGET) && !goi.cold && !dpq.isGFN && !lom.IsChunked() {
 		// [feat] best-effort GET load balancing across mirrored copies

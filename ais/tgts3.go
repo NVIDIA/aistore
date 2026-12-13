@@ -389,6 +389,13 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 
 	// set s3 response headers
 	rsphdr := rsphdr{hdr: hdr, lom: lom, size: op.Size, s3: true, ctype: true}
+	if s3.HasReadConds(r.Header) {
+		v := s3.GetValidators(lom)
+		if s3ReadCondsWith(w, r, lom, v) {
+			return
+		}
+		rsphdr.v = &v // respond with the validators that passed
+	}
 	rsphdr.set()
 
 	// - https://docs.aws.amazon.com/AmazonS3/latest/dev/UsingMetadata.html
@@ -398,6 +405,25 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		hdr[cos.S3MetadataChecksumType] = []string{cksum.Ty()}
 		hdr[cos.S3MetadataChecksumVal] = []string{cksum.Val()}
 	}
+}
+
+// GET and HEAD: when a precondition does not hold, write 304 or 412 and return true
+func s3ReadConds(w http.ResponseWriter, r *http.Request, oah s3.OAH) bool {
+	return s3ReadCondsWith(w, r, oah, s3.GetValidators(oah))
+}
+
+// same as above, with validators already read (and to be used for the 200 response as well)
+func s3ReadCondsWith(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators) bool {
+	switch s3.EvalReadConds(r.Header, v) {
+	case http.StatusNotModified:
+		s3.SetS3HeadersWith(w.Header(), oah, v)
+		w.WriteHeader(http.StatusNotModified)
+	case http.StatusPreconditionFailed:
+		s3.WriteErr(w, r, s3.PreconditionFailed())
+	default:
+		return false
+	}
+	return true
 }
 
 // DELETE /s3/<bucket-name>/<object-name>
