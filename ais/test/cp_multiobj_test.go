@@ -12,7 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,7 +48,8 @@ func TestCopyMultiObjSimple(t *testing.T) {
 		objCnt     = 2345
 		proxyURL   = tools.RandomProxyURL(t)
 		bckFrom    cmn.Bck
-		bckTo      = cmn.Bck{Name: "cp-range-to", Provider: apc.AIS}
+		bckTo      = cmn.Bck{Name: "cp-range-to-" + trand.String(8), Provider: apc.AIS}
+		prefix     = "copy-range/" + trand.String(12) + "/a-"
 		baseParams = tools.BaseAPIParams(proxyURL)
 		xid        string
 		err        error
@@ -61,16 +62,21 @@ func TestCopyMultiObjSimple(t *testing.T) {
 		}
 	}
 	if !exists {
-		bckFrom = cmn.Bck{Name: "cp-range-from", Provider: apc.AIS}
+		bckFrom = cmn.Bck{Name: "cp-range-from-" + trand.String(8), Provider: apc.AIS}
 		tools.CreateBucket(t, proxyURL, bckFrom, nil, true /*cleanup*/)
+	} else {
+		m := ioContext{t: t, bck: bckFrom, prefix: prefix}
+		t.Cleanup(func() { m.del(-1, 0) })
 	}
-	objList := make([]string, 0, objCnt)
+	objList := make([]string, objCnt)
 	tlog.Logfln("exists = %t", exists)
 
 	tools.CreateBucket(t, proxyURL, bckTo, nil, true /*cleanup*/)
 	for i := range objCnt {
-		objList = append(objList, fmt.Sprintf("test/a-%04d", i))
+		objList[i] = fmt.Sprintf("%s%04d", prefix, i)
 	}
+	rangeStart := 10 // rand.IntN(objCnt - copyCnt - 1)
+	template := fmt.Sprintf("%s{%04d..%04d}", prefix, rangeStart, rangeStart+copyCnt-1)
 	for range 5 {
 		tlog.Logfln("PUT %d => %s", len(objList), bckFrom.Cname(""))
 		for _, objName := range objList {
@@ -85,8 +91,6 @@ func TestCopyMultiObjSimple(t *testing.T) {
 			tassert.CheckFatal(t, err)
 		}
 
-		rangeStart := 10 // rand.IntN(objCnt - copyCnt - 1)
-		template := "test/a-" + fmt.Sprintf("{%04d..%04d}", rangeStart, rangeStart+copyCnt-1)
 		tlog.Logfln("[%s] %s => %s", template, bckFrom.Cname(""), bckTo.Cname(""))
 
 		msg := cmn.TCOMsg{ToBck: bckTo}
@@ -96,19 +100,14 @@ func TestCopyMultiObjSimple(t *testing.T) {
 	}
 
 	wargs := xact.ArgsMsg{ID: xid, Kind: apc.ActCopyObjects}
-	api.WaitForXaction(baseParams, &wargs)
+	tassert.CheckFatal(t, api.WaitForXaction(baseParams, &wargs))
 
-	tlog.Logln("prefix: test/")
-	msg := &apc.LsoMsg{Prefix: "test/"}
+	msg := &apc.LsoMsg{Prefix: prefix}
 	lst, err := api.ListObjects(baseParams, bckTo, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, len(lst.Entries) == copyCnt, "%d != %d", copyCnt, len(lst.Entries))
-	rangeStart := 10 // rand.IntN(objCnt - copyCnt - 1)
-	for i := rangeStart; i < rangeStart+copyCnt; i++ {
-		objName := fmt.Sprintf("test/a-%04d", i)
-		err := api.DeleteObject(baseParams, bckTo, objName)
-		tassert.CheckError(t, err)
-		tlog.Logfln("%s", bckTo.Cname(objName))
+	for i, entry := range lst.Entries {
+		tassert.Errorf(t, entry.Name == objList[rangeStart+i], "expected %s, got %s", objList[rangeStart+i], entry.Name)
 	}
 }
 
@@ -349,16 +348,7 @@ func testCopyMobj(t *testing.T, bck *meta.Bck) {
 		proxyURL   = tools.RandomProxyURL(t)
 		baseParams = tools.BaseAPIParams(proxyURL)
 
-		m = ioContext{
-			t:       t,
-			bck:     bck.Clone(),
-			num:     objCnt,
-			prefix:  "copy-multiobj/",
-			ordered: true,
-		}
-		bckTo     = cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
-		numToCopy = min(m.num/2, 13)
-		fmtRange  = "%s{%d..%d}"
+		numToCopy = min(objCnt/2, 13)
 		// test randomization
 		maybe    = mono.NanoTime()&0x1 != 0
 		maybeNot = !maybe
@@ -387,107 +377,77 @@ func testCopyMobj(t *testing.T, bck *meta.Bck) {
 		} else {
 			tname += "/no-dst"
 		}
-		if m.bck.IsRemote() && test.evictRemoteSrc {
+		if bck.IsRemote() && test.evictRemoteSrc {
 			tname += "/evict-remote-src"
 		}
 		t.Run(tname, func(t *testing.T) {
-			m.init(true /*cleanup*/)
-			if m.bck.IsCloud() {
-				defer m.del()
+			m := ioContext{
+				t: t, bck: bck.Clone(), num: objCnt, ordered: true,
+				prefix: "copy-multiobj/" + trand.String(12) + "/", skipRemoteEvict: true,
 			}
-			if !bckTo.Equal(&m.bck) && bckTo.IsAIS() {
-				if test.createDst {
-					tools.CreateBucket(t, proxyURL, bckTo, nil, true /*cleanup*/)
-				} else {
-					t.Cleanup(func() {
-						tools.DestroyBucket(t, proxyURL, bckTo)
-					})
-				}
-			}
+			m.init(false /*cleanup*/)
+			t.Cleanup(func() { m.del(-1, 0) })
 
+			bckTo := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+			if test.createDst {
+				tools.CreateBucket(t, proxyURL, bckTo, nil, true /*cleanup*/)
+			} else {
+				t.Cleanup(func() { tools.DestroyBucket(t, proxyURL, bckTo) })
+			}
 			m.puts()
 
-			if m.bck.IsRemote() && test.evictRemoteSrc {
-				tlog.Logfln("evicting %s", m.bck.String())
-				//
-				// evict all _cached_ data from the "local" cluster
-				// keep the src bucket in the "local" BMD though
-				//
-				err := api.EvictRemoteBucket(baseParams, m.bck, true)
+			coldSrc := m.bck.IsRemote() && test.evictRemoteSrc
+			if coldSrc {
+				evd := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: m.objNames}}
+				xid, err := api.EvictMultiObj(baseParams, m.bck, evd)
 				tassert.CheckFatal(t, err)
+				args := xact.ArgsMsg{ID: xid, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
+				tassert.CheckFatal(t, api.WaitForXaction(baseParams, &args))
 			}
 
 			tlog.Logfln("%s: %s => %s %d objects", t.Name(), m.bck.String(), bckTo.String(), numToCopy)
-			var erv atomic.Value
-			if test.list {
-				for i := 0; i < numToCopy && erv.Load() == nil; i++ {
-					list := make([]string, 0, numToCopy)
-					flst := func(i int, list []string) {
-						var (
-							err error
-							xid string
-							msg = cmn.TCOMsg{ToBck: bckTo}
-						)
-						msg.ObjNames = list
-						if m.bck.IsRemote() && test.evictRemoteSrc {
-							xid, err = api.CopyMultiObj(baseParams, m.bck, &msg, apc.FltExists)
-						} else {
-							xid, err = api.CopyMultiObj(baseParams, m.bck, &msg)
-						}
-						if err != nil {
-							erv.Store(err)
-						} else {
-							tlog.Logfln("[%s] %2d: cp list %d objects", xid, i, numToCopy)
-						}
-					}
+			var wg sync.WaitGroup
+			errCh := make(chan error, numToCopy)
+			for i := range numToCopy {
+				msg := cmn.TCOMsg{ToBck: bckTo}
+				if test.list {
 					for range numToCopy {
-						list = append(list, m.objNames[rand.IntN(m.num)])
+						msg.ObjNames = append(msg.ObjNames, m.objNames[rand.IntN(m.num)])
 					}
-					if !test.createDst && i == 0 {
-						// serialize the very first batch as it entails creating destination bucket
-						// behind the scenes
-						flst(i, list)
-						time.Sleep(time.Second)
-						continue
-					}
-					go flst(i, list)
-				}
-			} else {
-				for i := 0; i < numToCopy && erv.Load() == nil; i++ {
+				} else {
 					start := rand.IntN(m.num - numToCopy)
-					ftmpl := func(start int, i int) {
-						var (
-							err      error
-							xid      string
-							template = fmt.Sprintf(fmtRange, m.prefix, start, start+numToCopy-1)
-							msg      = cmn.TCOMsg{ToBck: bckTo}
-						)
-						msg.Template = template
-						if m.bck.IsRemote() && test.evictRemoteSrc {
-							xid, err = api.CopyMultiObj(baseParams, m.bck, &msg, apc.FltExists)
-						} else {
-							xid, err = api.CopyMultiObj(baseParams, m.bck, &msg)
-						}
-						if err != nil {
-							erv.Store(err)
-						} else {
-							tlog.Logfln("[%s] %2d: cp range [%s]", xid, i, template)
-						}
+					msg.Template = fmt.Sprintf("%s{%d..%d}", m.prefix, start, start+numToCopy-1)
+				}
+				submit := func() {
+					var (
+						xid string
+						err error
+					)
+					if coldSrc {
+						xid, err = api.CopyMultiObj(baseParams, m.bck, &msg, apc.FltExists)
+					} else {
+						xid, err = api.CopyMultiObj(baseParams, m.bck, &msg)
 					}
-					if !test.createDst && i == 0 {
-						// (ditto serialize)
-						ftmpl(start, i)
-						time.Sleep(time.Second)
-						continue
+					if err != nil {
+						errCh <- err
+						return
 					}
-					go ftmpl(start, i)
+					tlog.Logfln("[%s] %2d: copy %d objects%s", xid, i, numToCopy, msg.Template)
+				}
+				if !test.createDst && i == 0 {
+					// create the destination before submitting the remaining batches
+					submit()
+					time.Sleep(time.Second)
+				} else {
+					wg.Go(submit)
 				}
 			}
-			if erv.Load() != nil {
-				tassert.CheckFatal(t, erv.Load().(error))
-			}
+			wg.Wait()
+			close(errCh)
 			wargs := xact.ArgsMsg{Kind: apc.ActCopyObjects, Bck: m.bck}
-			api.WaitForXaction(baseParams, &wargs)
+			err := api.WaitForXaction(baseParams, &wargs)
+			tassert.SelectErr(t, errCh, "copy", true)
+			tassert.CheckFatal(t, err)
 
 			msg := &apc.LsoMsg{Prefix: m.prefix}
 			msg.AddProps(apc.GetPropsName, apc.GetPropsSize)

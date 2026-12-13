@@ -496,7 +496,6 @@ func TestDownloadRemote(t *testing.T) {
 		baseParams = tools.BaseAPIParams(proxyURL)
 
 		fileCnt = 5
-		prefix  = "imagenet/imagenet_train-"
 		suffix  = ".tgz"
 	)
 
@@ -519,7 +518,6 @@ func TestDownloadRemote(t *testing.T) {
 			},
 		},
 	}
-	defer tools.CleanupRemoteBucket(t, proxyURL, cliBck, prefix)
 	for i := range tests {
 		test := tests[i]
 		t.Run(test.name, func(t *testing.T) {
@@ -531,7 +529,9 @@ func TestDownloadRemote(t *testing.T) {
 				tools.CreateBucket(t, proxyURL, test.dstBck, nil, true /*cleanup*/)
 			}
 
-			tools.CleanupRemoteBucket(t, proxyURL, test.srcBck, prefix)
+			prefix := "download-remote/" + trand.String(12) + "/imagenet_train-"
+			m := ioContext{t: t, bck: test.srcBck, prefix: prefix}
+			t.Cleanup(func() { m.del(-1, 0) })
 
 			tlog.Logfln("putting %d objects into remote bucket %s...", fileCnt, test.srcBck.String())
 
@@ -540,7 +540,7 @@ func TestDownloadRemote(t *testing.T) {
 				reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: 256, CksumType: cos.ChecksumNone})
 				tassert.CheckFatal(t, err)
 
-				objName := fmt.Sprintf("%s%0*d%s", prefix, 5, i, suffix)
+				objName := fmt.Sprintf("%s%05d%s", prefix, i, suffix)
 				_, err = api.PutObject(&api.PutArgs{
 					BaseParams: baseParams,
 					Bck:        test.srcBck,

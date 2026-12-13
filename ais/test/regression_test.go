@@ -1488,22 +1488,23 @@ func TestPrefetchRetryRemoteAIS(t *testing.T) {
 func TestPrefetchRange(t *testing.T) {
 	var (
 		m = ioContext{
-			t:        t,
-			bck:      cliBck,
-			num:      200,
-			fileSize: cos.KiB,
-			prefix:   "regressionList/obj-",
-			ordered:  true,
+			t:               t,
+			bck:             cliBck,
+			num:             200,
+			fileSize:        cos.KiB,
+			prefix:          "prefetch-range/" + trand.String(12) + "/",
+			skipRemoteEvict: true,
+			ordered:         true,
 		}
-		proxyURL      = tools.RandomProxyURL(t)
-		bp            = tools.BaseAPIParams(proxyURL)
 		prefetchRange = "{1..150}"
 		bck           = cliBck
 	)
 
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: bck})
 
-	m.initAndSaveState(true /*cleanup*/)
+	m.initAndSaveState(false /*cleanup*/)
+	t.Cleanup(func() { m.del(-1, 0) })
+	bp := tools.BaseAPIParams(m.proxyURL)
 
 	m.expectTargets(2)
 	m.puts()
@@ -1561,7 +1562,7 @@ func TestPrefetchRange(t *testing.T) {
 	} else {
 		var count int
 		for _, e := range lst.Entries {
-			s := e.Name[len(m.prefix):] // "obj-"
+			s := e.Name[len(m.prefix):]
 			idx, err := strconv.Atoi(s)
 			if err == nil && idx >= 1 && idx <= 150 {
 				count++

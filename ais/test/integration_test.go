@@ -25,6 +25,7 @@ import (
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/tools/tlog"
+	"github.com/NVIDIA/aistore/tools/trand"
 	"github.com/NVIDIA/aistore/xact"
 )
 
@@ -1268,67 +1269,29 @@ func TestAtimeColdGet(t *testing.T) {
 }
 
 func TestAtimePrefetch(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: cliBck})
 
-	var (
-		bck        = cliBck
-		proxyURL   = tools.RandomProxyURL(t)
-		bp         = tools.BaseAPIParams(proxyURL)
-		objectName = t.Name()
-		numObjs    = 10
-		objPath    = "atime/obj-"
-		errCh      = make(chan error, numObjs)
-		nameCh     = make(chan string, numObjs)
-		objs       = make([]string, 0, numObjs)
-	)
-
-	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: bck})
-	api.DeleteObject(bp, bck, objectName)
-	defer func() {
-		for _, obj := range objs {
-			api.DeleteObject(bp, bck, obj)
-		}
-	}()
-
-	wg := &sync.WaitGroup{}
-	for i := range numObjs {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			object := objPath + strconv.FormatUint(uint64(idx), 10)
-			_, err := api.PutObject(&api.PutArgs{
-				BaseParams: bp,
-				Bck:        bck,
-				ObjName:    object,
-				Reader:     readers.NewBytes([]byte("dummy content")),
-			})
-			if err == nil {
-				nameCh <- object
-			} else {
-				errCh <- err
-			}
-		}(i)
+	m := ioContext{
+		t: t, bck: cliBck, num: 10, fileSize: cos.KiB, fixedSize: true,
+		prefix: "atime/" + trand.String(12) + "/", skipRemoteEvict: true, chunksConf: &ioCtxChunksConf{},
 	}
-	wg.Wait()
-	close(errCh)
-	close(nameCh)
-	tassert.SelectErr(t, errCh, "put", true)
-	for obj := range nameCh {
-		objs = append(objs, obj)
-	}
-	evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: objs}}
-	xid, err := api.EvictMultiObj(bp, bck, evdMsg)
+	m.init(false /*cleanup*/)
+	t.Cleanup(func() { m.del(-1, 0) })
+	m.puts()
+
+	bp := tools.BaseAPIParams(m.proxyURL)
+	evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: m.objNames}}
+	xid, err := api.EvictMultiObj(bp, m.bck, evdMsg)
 	tassert.CheckFatal(t, err)
-	args := xact.ArgsMsg{ID: xid, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(bp, &args)
-	tassert.CheckFatal(t, err)
+	args := xact.ArgsMsg{ID: xid, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
+	tassert.CheckFatal(t, api.WaitForXaction(bp, &args))
 
 	timeAfterPut := time.Now()
 
 	{
 		var msg apc.PrefetchMsg
-		msg.ObjNames = objs
-		xid, err = api.Prefetch(bp, bck, &msg)
+		msg.ObjNames = m.objNames
+		xid, err = api.Prefetch(bp, m.bck, &msg)
 		tassert.CheckFatal(t, err)
 		args = xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.RebalanceTimeout}
 		err = api.WaitForXaction(bp, &args)
@@ -1336,11 +1299,11 @@ func TestAtimePrefetch(t *testing.T) {
 	}
 
 	timeFormat := time.RFC3339Nano
-	msg := &apc.LsoMsg{Props: apc.GetPropsAtime, TimeFormat: timeFormat, Prefix: objPath}
-	lst, err := api.ListObjects(bp, bck, msg, api.ListArgs{})
+	msg := &apc.LsoMsg{Props: apc.GetPropsAtime, TimeFormat: timeFormat, Prefix: m.prefix}
+	lst, err := api.ListObjects(bp, m.bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
-	if len(lst.Entries) != numObjs {
-		t.Errorf("Number of objects mismatch: expected %d, found %d", numObjs, len(lst.Entries))
+	if len(lst.Entries) != m.num {
+		t.Errorf("Number of objects mismatch: expected %d, found %d", m.num, len(lst.Entries))
 	}
 
 	// NOTE ref 6735188: _not_ setting negative atime any longer

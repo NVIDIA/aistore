@@ -1552,51 +1552,30 @@ func TestLsoPrefix(t *testing.T) {
 				bckProp, err := api.HeadBucket(baseParams, bck, false /* don't add */)
 				tassert.CheckFatal(t, err)
 				customPage = bckProp.Provider != apc.Azure
-
-				tlog.Logfln("Cleaning up the remote bucket %s", bck.String())
-				lst, err := api.ListObjects(baseParams, bck, nil, api.ListArgs{})
-				tassert.CheckFatal(t, err)
-				for _, en := range lst.Entries {
-					err := tools.Del(proxyURL, bck, en.Name, nil, nil, false /*silent*/)
-					tassert.CheckFatal(t, err)
-				}
 			} else {
 				bck = cmn.Bck{Name: testBucketName + "-" + cos.GenTie(), Provider: provider}
 				tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 			}
 
-			objNames := make([]string, 0, objCnt)
-
-			t.Cleanup(func() {
-				for _, objName := range objNames {
-					err := tools.Del(proxyURL, bck, objName, nil, nil, true /*silent*/)
-					tassert.CheckError(t, err)
-				}
-			})
-
-			for i := range objCnt {
-				objName := fmt.Sprintf("prefix/obj%d", i+1)
-				objNames = append(objNames, objName)
-
-				r, _ := readers.New(&readers.Arg{Type: readers.Rand, Size: fileSize, CksumType: cos.ChecksumNone})
-				_, err := api.PutObject(&api.PutArgs{
-					BaseParams: baseParams,
-					Bck:        bck,
-					ObjName:    objName,
-					Reader:     r,
-					Size:       fileSize,
-				})
-				tassert.CheckFatal(t, err)
+			prefix := "lso-prefix/" + trand.String(12) + "/"
+			m := ioContext{
+				t: t, bck: bck, num: objCnt, fileSize: fileSize, fixedSize: true, ordered: true,
+				prefix: prefix + "obj/", skipRemoteEvict: true, chunksConf: &ioCtxChunksConf{},
 			}
+			m.init(false /*cleanup*/)
+			if bck.IsRemote() {
+				t.Cleanup(func() { m.del(-1, 0) })
+			}
+			m.puts()
 
 			runLsoModes(t, bck, func(t *testing.T, mode *lsoMode) {
-				testLsoPrefix(t, baseParams, bck, mode, customPage, objCnt)
+				testLsoPrefix(t, baseParams, bck, mode, prefix, customPage, objCnt)
 			})
 		})
 	}
 }
 
-func testLsoPrefix(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, mode *lsoMode, customPage bool, objCnt int) {
+func testLsoPrefix(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, mode *lsoMode, prefix string, customPage bool, objCnt int) {
 	// Keep the inventory alive until all prefix cases finish.
 	mode.prepare(t, baseParams, bck, nil, api.ListArgs{})
 	tests := []struct {
@@ -1608,37 +1587,37 @@ func testLsoPrefix(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, mode *l
 	}{
 		{
 			"full_list_default_pageSize_no_limit",
-			"prefix", 0, 0,
+			"", 0, 0,
 			objCnt,
 		},
 		{
 			"full_list_small_pageSize_no_limit",
-			"prefix", int64(objCnt / 7), 0,
+			"", int64(objCnt / 7), 0,
 			objCnt,
 		},
 		{
 			"full_list_limited",
-			"prefix", 0, 8,
+			"", 0, 8,
 			8,
 		},
 		{
 			"full_list_prefixed",
-			"prefix/obj1", 0, 0,
-			11, // obj1 and obj10..obj19
+			"obj/1", 0, 0,
+			11, // 1 and 10..19
 		},
 		{
 			"full_list_overlimited_prefixed",
-			"prefix/obj1", 0, 20,
-			11, // obj1 and obj10..obj19
+			"obj/1", 0, 20,
+			11, // 1 and 10..19
 		},
 		{
 			"full_list_limited_prefixed",
-			"prefix/obj1", 0, 2,
-			2, // obj1 and obj10
+			"obj/1", 0, 2,
+			2, // 1 and 10
 		},
 		{
 			"empty_list_prefixed",
-			"prefix/nothing", 0, 0,
+			"nothing", 0, 0,
 			0,
 		},
 	}
@@ -1649,8 +1628,8 @@ func testLsoPrefix(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, mode *l
 			continue
 		}
 		t.Run(test.name, func(t *testing.T) {
-			tlog.Logfln("Prefix: %q, Expected objects: %d", test.prefix, test.expected)
-			msg := &apc.LsoMsg{PageSize: test.pageSize, Prefix: test.prefix}
+			msg := &apc.LsoMsg{PageSize: test.pageSize, Prefix: prefix + test.prefix}
+			tlog.Logfln("Prefix: %q, Expected objects: %d", msg.Prefix, test.expected)
 			mode.checkCount(t, baseParams, bck, msg, api.ListArgs{Limit: test.limit}, test.expected)
 		})
 	}
