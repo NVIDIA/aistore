@@ -161,11 +161,12 @@ func thisFileDir(t *testing.T) string {
 
 func TestChunksConfValidate(t *testing.T) {
 	tests := []struct {
-		name          string
-		in            cmn.ChunksConf
-		wantErr       bool
-		wantChunkSize cos.SizeIEC
-		wantMaxMono   cos.SizeIEC
+		name           string
+		in             cmn.ChunksConf
+		wantErr        bool
+		wantChunkSize  cos.SizeIEC
+		wantMaxMono    cos.SizeIEC
+		wantCheckpoint int
 	}{
 		{
 			// the prod-cluster panic scenario: legacy seed file or untouched bucket
@@ -205,6 +206,32 @@ func TestChunksConfValidate(t *testing.T) {
 			in:      cmn.ChunksConf{ObjSizeLimit: 64 * cos.MiB, ChunkSize: cmn.ChunkSizeMax + 1, MaxMonolithicSize: 0},
 			wantErr: true,
 		},
+		{
+			// MPU checkpoints regardless of auto-chunking; values stored while unvalidated get clamped
+			name:           "auto-disabled, checkpoint_every above max clamped",
+			in:             cmn.ChunksConf{ObjSizeLimit: 0, CheckpointEvery: 65536},
+			wantChunkSize:  cmn.ChunkSizeDflt,
+			wantMaxMono:    cmn.MaxMonolithicSize,
+			wantCheckpoint: 1024,
+		},
+		{
+			name:          "auto-disabled, negative checkpoint_every clamped",
+			in:            cmn.ChunksConf{ObjSizeLimit: 0, CheckpointEvery: -1},
+			wantChunkSize: cmn.ChunkSizeDflt,
+			wantMaxMono:   cmn.MaxMonolithicSize,
+		},
+		{
+			name:           "auto-disabled, checkpoint_every in range preserved",
+			in:             cmn.ChunksConf{ObjSizeLimit: 0, CheckpointEvery: 1024},
+			wantChunkSize:  cmn.ChunkSizeDflt,
+			wantMaxMono:    cmn.MaxMonolithicSize,
+			wantCheckpoint: 1024,
+		},
+		{
+			name:    "auto-enabled, checkpoint_every above max rejected",
+			in:      cmn.ChunksConf{ObjSizeLimit: 64 * cos.MiB, CheckpointEvery: 65536},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -219,6 +246,8 @@ func TestChunksConfValidate(t *testing.T) {
 				"chunk_size: want %d, got %d", tt.wantChunkSize, c.ChunkSize)
 			tassert.Fatalf(t, c.MaxMonolithicSize == tt.wantMaxMono,
 				"max_monolithic_size: want %d, got %d", tt.wantMaxMono, c.MaxMonolithicSize)
+			tassert.Fatalf(t, c.CheckpointEvery == tt.wantCheckpoint,
+				"checkpoint_every: want %d, got %d", tt.wantCheckpoint, c.CheckpointEvery)
 		})
 	}
 }

@@ -386,7 +386,7 @@ func (u *Ufest) Add(c *Uchunk, size, num int64) error {
 	}
 	// store
 	if n := lom.Bprops().Chunks.CheckpointEvery; n > 0 {
-		if u.count%uint16(n) == 0 {
+		if int(u.count)%n == 0 {
 			err = u.StorePartial(lom, true)
 		}
 	}

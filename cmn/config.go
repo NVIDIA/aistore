@@ -2230,12 +2230,14 @@ func (c *ChunksConf) Validate() error {
 		return fmt.Errorf("chunks.cold_readers must be an integer in the range [0, %d] (got %d)", ColdReadersMax, c.ColdReaders)
 	}
 
-	if !c.AutoEnabled() { // including v4.0 and prior
-		return nil
-	}
-
+	// validate regardless of auto-chunking: MPU checkpoints its partial manifest either way (#a)
 	if c.CheckpointEvery < 0 || c.CheckpointEvery > checkpointEveryMax {
-		return fmt.Errorf("chunks.checkpoint_every must be an integer in the range [0, %d] (got %d)", checkpointEveryMax, c.CheckpointEvery)
+		if c.AutoEnabled() {
+			return fmt.Errorf("chunks.checkpoint_every must be an integer in the range [0, %d] (got %d)",
+				checkpointEveryMax, c.CheckpointEvery)
+		}
+		// (silently) fix values that could be accepted (#a)
+		c.CheckpointEvery = cos.ClampInt(c.CheckpointEvery, 0, checkpointEveryMax)
 	}
 	return nil
 }
