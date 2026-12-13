@@ -375,6 +375,11 @@ func (t *target) getPartMptS3(w http.ResponseWriter, r *http.Request, bck *meta.
 		return
 	}
 
+	// preconditions apply to the (whole) object - evaluate under rlock, once the part is known to exist
+	if s3.HasReadConds(r.Header) && s3ReadConds(w, r, lom) {
+		return
+	}
+
 	// read chunk file
 	fh, err := os.Open(chunk.Path())
 	if err != nil {

@@ -954,7 +954,8 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 	case dpq.get(apc.QparamETLName) != "":
 		t.inlineETL(w, r, dpq, lom)
 		return lom, 0, nil
-	case blobDownload || thresholdStr != "":
+	case (blobDownload || thresholdStr != "") && (!dpq.isS3 || !s3.HasReadConds(r.Header)):
+		// (S3 preconditions are evaluated by regular GET prior to transmitting - see txfini)
 		if done, ecode, err := t.getBlob(w, r, dpq, lom, blobDownload, thresholdStr); done {
 			return lom, ecode, err
 		}

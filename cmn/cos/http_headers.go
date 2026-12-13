@@ -54,9 +54,13 @@ const (
 	HdrServer    = "Server"
 	HdrETag      = "ETag" // Ref: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/ETag
 
-	// conditional write (see CondWrite)
+	// conditional write (see CondWrite) and S3 conditional read (see s3.EvalReadConds)
 	HdrIfMatch     = "If-Match"      // Ref: https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1
 	HdrIfNoneMatch = "If-None-Match" // Ref: https://www.rfc-editor.org/rfc/rfc9110#section-13.1.2
+
+	// S3 conditional read
+	HdrIfModifiedSince   = "If-Modified-Since"   // Ref: https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3
+	HdrIfUnmodifiedSince = "If-Unmodified-Since" // Ref: https://www.rfc-editor.org/rfc/rfc9110#section-13.1.4
 
 	HdrHSTS = "Strict-Transport-Security"
 

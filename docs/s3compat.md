@@ -49,6 +49,7 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
 * [Supported Operations](#supported-operations)
   * [PUT / GET / HEAD](#put--get--head)
   * [Conditional writes](#conditional-writes)
+  * [Conditional reads](#conditional-reads)
   * [Range reads](#range-reads)
   * [Multipart uploads (aws CLI)](#multipart-uploads-with-aws-cli)
   * [Presigned requests](#presigned-s3-requests)
@@ -364,6 +365,19 @@ A rejected condition leaves the in-cluster copy of the object as is. If that cop
 - per batch: prefetch or copy with `--latest` - see [Lesser scope](/docs/out_of_band.md#lesser-scope).
 
 Conditional PUTs to S3 and OCI always reach the remote store. Any other PUT that supplies a checksum matching the in-cluster object is a no-op, unless the bucket's chunking policy applies to the object.
+
+### Conditional reads
+
+GET and HEAD evaluate `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` against the in-cluster object's `ETag` and `Last-Modified` - the same values that GET and HEAD return. Evaluation follows [RFC 9110, section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2), as Amazon S3 does, and takes place before any range is applied:
+
+| Condition | Result |
+| --- | --- |
+| `If-Match` does not match, or (without `If-Match`) the object was modified after `If-Unmodified-Since` | 412 `PreconditionFailed` |
+| `If-None-Match` matches, or (without `If-None-Match`) the object was not modified after `If-Modified-Since` | 304 Not Modified |
+
+The same applies to GET by `partNumber`: the conditions refer to the whole object, not the part. A GET that carries conditions does not use [blob download](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients); it falls back to a regular GET. Conditions are not evaluated for a GET that requests an inline [ETL](/docs/etl.md) transformation (`etl_name`): the transformed content has no stored `ETag` or `Last-Modified` to compare against. In a remote AIS bucket, HEAD of an object that is not yet in the cluster may return neither `ETag` nor `Last-Modified`. Until the object is in the cluster, an `If-Match` that lists entity-tags fails with 412, `If-None-Match` does not produce 304, and date conditions are ignored.
+
+The object to evaluate is the one in the cluster. When the remote object may have been updated out of band, see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates).
 
 ### Range reads
 

@@ -1253,6 +1253,230 @@ func TestS3ObjMetadataLocal(t *testing.T) {
 	})
 }
 
+// GET and HEAD with If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since (RFC 9110, section 13.2.2)
+func TestS3ReadConditions(t *testing.T) {
+	const objName = "conditional-read"
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bck      = cmn.Bck{Name: "test-s3-cond-read-" + trand.String(6), Provider: apc.AIS}
+		body     = []byte(trand.String(4096))
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	cfg, err := config.LoadDefaultConfig(
+		t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+		config.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+	)
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
+	s3Client := s3.NewFromConfig(cfg, func(opts *s3.Options) {
+		opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		})
+	})
+
+	_, err = s3Client.PutObject(t.Context(), &s3.PutObjectInput{
+		Bucket: aws.String(bck.Name), Key: aws.String(objName), Body: bytes.NewReader(body),
+		ContentLength: aws.Int64(int64(len(body))),
+	})
+	tassert.CheckFatal(t, err)
+	head, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, aws.ToString(head.ETag) != "" && head.LastModified != nil, "expecting ETag and Last-Modified")
+
+	var (
+		etag    = aws.ToString(head.ETag)
+		lastMod = *head.LastModified
+		past    = lastMod.Add(-time.Hour)
+		future  = lastMod.Add(time.Hour)
+	)
+	type conds struct {
+		ifMatch, ifNoneMatch     string
+		ifModSince, ifUnmodSince time.Time
+		// repeated header fields (sent in addition to the above)
+		addIfMatch, addIfNoneMatch string
+	}
+	quotedComma := `"0000,` + strings.Trim(etag, `"`) + `"` // one entity-tag containing a comma
+	tests := []struct {
+		name   string
+		conds  conds
+		status int // 0: success (200 or 206)
+	}{
+		{"if-match", conds{ifMatch: etag}, 0},
+		{"if-match-unquoted", conds{ifMatch: strings.Trim(etag, `"`)}, 0},
+		{"if-match-list", conds{ifMatch: `"0000", ` + etag}, 0},
+		{"if-match-any", conds{ifMatch: "*"}, 0},
+		{"if-match-mismatch", conds{ifMatch: `"0000"`}, http.StatusPreconditionFailed},
+		{"if-match-weak", conds{ifMatch: "W/" + etag}, http.StatusPreconditionFailed},
+		{"if-none-match", conds{ifNoneMatch: etag}, http.StatusNotModified},
+		{"if-none-match-weak", conds{ifNoneMatch: "W/" + etag}, http.StatusNotModified},
+		{"if-none-match-any", conds{ifNoneMatch: "*"}, http.StatusNotModified},
+		{"if-none-match-mismatch", conds{ifNoneMatch: `"0000"`}, 0},
+		{"if-unmodified-since-past", conds{ifUnmodSince: past}, http.StatusPreconditionFailed},
+		{"if-unmodified-since-future", conds{ifUnmodSince: future}, 0},
+		{"if-modified-since-past", conds{ifModSince: past}, 0},
+		{"if-modified-since-last-modified", conds{ifModSince: lastMod}, http.StatusNotModified},
+		{"if-modified-since-future", conds{ifModSince: future}, http.StatusNotModified},
+		// S3: If-Match true and If-Unmodified-Since false => 200
+		{"if-match-and-unmodified-since-past", conds{ifMatch: etag, ifUnmodSince: past}, 0},
+		{"if-match-mismatch-and-none-match", conds{ifMatch: `"0000"`, ifNoneMatch: etag}, http.StatusPreconditionFailed},
+		{"if-match-quoted-comma", conds{ifMatch: quotedComma}, http.StatusPreconditionFailed},
+		{"if-none-match-quoted-comma", conds{ifNoneMatch: quotedComma}, 0},
+		{"if-match-repeated", conds{ifMatch: `"0000"`, addIfMatch: etag}, 0},
+		{"if-none-match-repeated", conds{ifNoneMatch: `"0000"`, addIfNoneMatch: etag}, http.StatusNotModified},
+	}
+
+	checkStatus := func(t *testing.T, err error, status int) {
+		if status == 0 {
+			tassert.CheckFatal(t, err)
+			return
+		}
+		tassert.Fatalf(t, err != nil, "expecting HTTP %d, got success", status)
+		var herr interface{ HTTPStatusCode() int }
+		tassert.Fatalf(t, errors.As(err, &herr), "expecting HTTP response error, got %v", err)
+		tassert.Errorf(t, herr.HTTPStatusCode() == status, "expecting HTTP %d, got %d (%v)", status, herr.HTTPStatusCode(), err)
+		if status == http.StatusPreconditionFailed {
+			var apiErr smithy.APIError
+			if errors.As(err, &apiErr) {
+				tassert.Errorf(t, apiErr.ErrorCode() == aiss3.ErrCodePreconditionFailed,
+					"expecting %s, got %s", aiss3.ErrCodePreconditionFailed, apiErr.ErrorCode())
+			}
+		}
+	}
+	timePtr := func(tm time.Time) *time.Time {
+		if tm.IsZero() {
+			return nil
+		}
+		return &tm
+	}
+	strPtr := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		return &s
+	}
+
+	// add (not replace) a header field after the SDK has set its own
+	addHdr := func(name, value string) func(*s3.Options) {
+		return func(opts *s3.Options) {
+			opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Build.Add(middleware.BuildMiddlewareFunc("addHdr-"+name, func(
+					ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
+				) (middleware.BuildOutput, middleware.Metadata, error) {
+					if req, ok := in.Request.(*smithyhttp.Request); ok {
+						req.Header.Add(name, value)
+					}
+					return next.HandleBuild(ctx, in)
+				}), middleware.After)
+			})
+		}
+	}
+	optFns := func(c conds) (fns []func(*s3.Options)) {
+		if c.addIfMatch != "" {
+			fns = append(fns, addHdr(cos.HdrIfMatch, c.addIfMatch))
+		}
+		if c.addIfNoneMatch != "" {
+			fns = append(fns, addHdr(cos.HdrIfNoneMatch, c.addIfNoneMatch))
+		}
+		return fns
+	}
+
+	for _, test := range tests {
+		t.Run("GET/"+test.name, func(t *testing.T) {
+			out, err := s3Client.GetObject(t.Context(), &s3.GetObjectInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName), Range: aws.String("bytes=0-9"),
+				IfMatch: strPtr(test.conds.ifMatch), IfNoneMatch: strPtr(test.conds.ifNoneMatch),
+				IfModifiedSince: timePtr(test.conds.ifModSince), IfUnmodifiedSince: timePtr(test.conds.ifUnmodSince),
+			}, optFns(test.conds)...)
+			checkStatus(t, err, test.status)
+			if err == nil {
+				data, err := io.ReadAll(out.Body)
+				out.Body.Close()
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, bytes.Equal(data, body[:10]), "range read: content mismatch")
+			}
+		})
+		t.Run("HEAD/"+test.name, func(t *testing.T) {
+			out, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName),
+				IfMatch: strPtr(test.conds.ifMatch), IfNoneMatch: strPtr(test.conds.ifNoneMatch),
+				IfModifiedSince: timePtr(test.conds.ifModSince), IfUnmodifiedSince: timePtr(test.conds.ifUnmodSince),
+			}, optFns(test.conds)...)
+			checkStatus(t, err, test.status)
+			if err == nil {
+				tassert.Errorf(t, aws.ToString(out.ETag) == etag, "HEAD: expecting ETag %s, got %s", etag, aws.ToString(out.ETag))
+				tassert.Errorf(t, out.LastModified != nil && out.LastModified.Equal(lastMod),
+					"HEAD: expecting Last-Modified %v, got %v", lastMod, out.LastModified)
+			}
+		})
+	}
+
+	// GET by part number: preconditions apply to the (whole) multipart object
+	t.Run("GET-part", func(t *testing.T) {
+		const (
+			mpuName  = objName + "-mpu"
+			partSize = 5 * cos.MiB
+		)
+		mpu, err := s3Client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(mpuName),
+		})
+		tassert.CheckFatal(t, err)
+		var (
+			parts []types.CompletedPart //nolint:prealloc // two parts
+			pdata = make([]byte, partSize)
+		)
+		_, err = crand.Read(pdata)
+		tassert.CheckFatal(t, err)
+		for i := int32(1); i <= 2; i++ {
+			out, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(mpuName), UploadId: mpu.UploadId, PartNumber: aws.Int32(i),
+				Body: bytes.NewReader(pdata), ContentLength: aws.Int64(partSize),
+			})
+			tassert.CheckFatal(t, err)
+			parts = append(parts, types.CompletedPart{ETag: out.ETag, PartNumber: aws.Int32(i)})
+		}
+		_, err = s3Client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(mpuName), UploadId: mpu.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+		})
+		tassert.CheckFatal(t, err)
+		mhead, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(mpuName)})
+		tassert.CheckFatal(t, err)
+		metag := aws.ToString(mhead.ETag)
+
+		for _, pt := range []struct {
+			name                 string
+			ifMatch, ifNoneMatch string
+			partNum              int32
+			status               int
+		}{
+			{"if-match", metag, "", 1, 0},
+			{"if-match-mismatch", `"0000"`, "", 1, http.StatusPreconditionFailed},
+			{"if-none-match", "", metag, 1, http.StatusNotModified},
+			{"if-none-match-mismatch", "", `"0000"`, 1, 0},
+			// no such part: 404 takes precedence (RFC 9110, section 13.2.1)
+			{"if-none-match-no-part", "", metag, 3, http.StatusNotFound},
+			{"if-match-mismatch-no-part", `"0000"`, "", 3, http.StatusNotFound},
+		} {
+			t.Run(pt.name, func(t *testing.T) {
+				out, err := s3Client.GetObject(t.Context(), &s3.GetObjectInput{
+					Bucket: aws.String(bck.Name), Key: aws.String(mpuName), PartNumber: aws.Int32(pt.partNum),
+					IfMatch: strPtr(pt.ifMatch), IfNoneMatch: strPtr(pt.ifNoneMatch),
+				})
+				checkStatus(t, err, pt.status)
+				if err == nil {
+					n, err := io.Copy(io.Discard, out.Body)
+					out.Body.Close()
+					tassert.CheckFatal(t, err)
+					tassert.Errorf(t, n == partSize, "part 1: expecting %d bytes, got %d", partSize, n)
+				}
+			})
+		}
+	})
+}
+
 func TestS3ContentTypeGCP(t *testing.T) {
 	testS3ContentTypeRemote(t, apc.GCP, http.DetectContentType([]byte("content-type round trip")))
 }

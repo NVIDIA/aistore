@@ -179,33 +179,32 @@ var (
 
 // - attrs: Last-Modified, ETag, x-amz-version-id, x-amz-meta-*
 // - callers: see rsphdr
-func SetS3Headers(hdr http.Header, oah OAH) {
+func SetS3Headers(hdr http.Header, oah OAH) { SetS3HeadersWith(hdr, oah, GetValidators(oah)) }
+
+// same as above, with validators already read (see EvalReadConds)
+func SetS3HeadersWith(hdr http.Header, oah OAH, v Validators) {
 	// 1. Last-Modified
-	var (
-		mtime    time.Time
-		mtimeStr string
-	)
-	if mtimeStr, mtime = oah.LastModifiedStr(); mtimeStr != "" {
-		hdr.Set(cos.HdrLastModified, mtimeStr)
+	if v.LastModified != "" {
+		hdr.Set(cos.HdrLastModified, v.LastModified)
 	}
 
 	// 2. ETag (must be a quoted string: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/ETag)
-	if etag := oah.ETag(mtime, true /*allow syscall*/); etag != "" {
+	if etag := v.ETag; etag != "" {
 		debug.AssertFunc(func() bool { return etag[0] != '"' }, etag)
 		hdr.Set(cos.HdrETag, cmn.QuoteETag(etag))
 	}
 
 	// 3. x-amz-version-id
 	if hdr.Get(cos.S3VersionHeader) == "" {
-		if v, ok := oah.GetCustomKey(cmn.VersionObjMD); ok {
-			hdr.Set(cos.S3VersionHeader, v)
+		if ver, ok := oah.GetCustomKey(cmn.VersionObjMD); ok {
+			hdr.Set(cos.S3VersionHeader, ver)
 		}
 	}
 
 	// 4. finally, user metadata (X-Amz-Meta-...)
-	for k, v := range oah.GetCustomMD() {
+	for k, val := range oah.GetCustomMD() {
 		if strings.HasPrefix(k, HeaderMetaPrefix) {
-			hdr[strings.ToLower(k)] = []string{v} // lowercase on the wire (Header.Set would canonicalize)
+			hdr[strings.ToLower(k)] = []string{val} // lowercase on the wire (Header.Set would canonicalize)
 		}
 	}
 }
