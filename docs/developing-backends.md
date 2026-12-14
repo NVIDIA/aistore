@@ -1,27 +1,27 @@
-# Developing a Backend Provider
+# Developing and Maintaining Backend Providers
 
-This guide is for engineers adding a remote backend provider, such as a new cloud object store, to AIStore. It draws on the OCI backend (`ais/backend/oci.go`, `ais/backend/ocimpt.go`, `ais/backend/mock_oci.go`) and on the AWS, GCP, and Azure backends beside it.
+This guide is for engineers adding a remote backend provider to AIStore or fixing an existing one. It draws on the OCI backend (`ais/backend/oci.go`, `ais/backend/ocimpt.go`, `ais/backend/mock_oci.go`) and on the AWS, GCP, and Azure backends beside it.
 
-A backend is not one file. Most of the work is in common code that selects among providers with `switch` statements, and a missing case often fails silently rather than at compile time. The [switch-statement inventory](#switch-statement-inventory) lists those sites.
+A backend translates target operations into requests to a remote store. The [provider-specific code](#provider-specific-code) section shows where the rest of AIStore selects or configures the adapter.
 
 ## Table of contents
 
 - [Concepts](#concepts)
 - [Before you start](#before-you-start)
+- [Fixing an existing backend](#fixing-an-existing-backend)
 - [Implementation checklist](#implementation-checklist)
-- [Switch-statement inventory](#switch-statement-inventory)
+- [Provider-specific code](#provider-specific-code)
 - [Common attributes](#common-attributes)
 - [Build tags and mock files](#build-tags-and-mock-files)
 - [Known traps](#known-traps)
-- [Validating a new backend](#validating-a-new-backend)
-- [Maintaining this document](#maintaining-this-document)
+- [Validating a backend change](#validating-a-backend-change)
 
 ## Concepts
 
-- **Provider.** A string such as `aws`, `gcp`, `azure`, or `oci`, declared in `api/apc/provider.go`. A bucket is either native (`ais://`) or belongs to a provider.
-- **`core.Backend`.** The interface every provider implements (`core/backend.go`). It has 16 methods: `Provider`, `MetricName`, `CondWrite`, `CreateBucket`, `ListBuckets`, `ListObjects`, `PutObj`, `DeleteObj`, `HeadBucket`, `HeadObj`, `GetObj`, `GetObjReader`, and four multipart methods (`StartMpt`, `PutMptPart`, `CompleteMpt`, `AbortMpt`).
-- **`base`.** A shared struct in `ais/backend/common.go` that provides default method implementations. A provider embeds it and inherits defaults for anything it does not support.
-- **Write-through.** A write to an AIStore bucket with a remote backend is also written to the remote, and a failed remote write rolls back the local write (`docs/terminology.md`).
+- **Provider.** A string such as `aws`, `gcp`, `azure`, or `oci`, declared in `api/apc/provider.go`. An `ais://` bucket can use another provider through its `backend_bck` binding.
+- **`core.Backend`.** The interface every provider implements (`core/backend.go`). It defines bucket discovery, listing, object metadata, reads, writes, and multipart operations.
+- **`base`.** A shared struct in `ais/backend/common.go` that registers metrics and supplies defaults for bucket creation, multipart, and conditional writes.
+- **Write-through.** For ordinary PUT, the target stages the object locally and calls `PutObj` on the remote before publishing the local object. See `putOI.fini` in `ais/tgtobj.go` and [Write-through](terminology.md#write-through).
 - **Common code.** Everything outside `ais/backend/` that handles requests for any provider: the target, the proxy, bucket metadata, the CLI, and config.
 
 ## Before you start
@@ -29,11 +29,19 @@ A backend is not one file. Most of the work is in common code that selects among
 1. Read `CONTRIBUTING.md` (coding style, commit messages, sign-off) and `docs/build_tags.md`.
 2. Build and run a local cluster with your backend's tag, following `docs/getting_started.md` and `docs/development.md`. Pass the tag through `TAGS`, as `docs/build_tags.md` describes.
 3. Read `ais/backend/aws.go` and `ais/backend/awsmpt.go` first. S3 is the most widely used reference. Then read `ais/backend/oci.go` for a more recent provider with its own multipart design.
-4. Keep a list of every provider-specific decision you make. Each one maps to a row in the inventory.
+4. Before adding a native adapter, check whether the existing [S3-compatible backend](bucket.md#aws--s3-compatible) can use the store's endpoint.
+
+## Fixing an existing backend
+
+Identify the API and operation first. A warm GET can serve the local copy without making a backend request. On first access to a remote bucket, the proxy can ask a target to run `HeadBucket` and then register the bucket in cluster bucket metadata (BMD). On a cold GET, `target.Backend` selects the adapter and `GetObjReader` retrieves the object. Inside the adapter, `RemoteBck()` supplies the remote bucket name and settings, including for an `ais://` bucket bound to a cloud bucket.
+
+For a missing `Content-Type`, PUT an object with a non-default type and check the store directly. Compare that value with a warm AIStore HEAD, then evict just the object with `ais evict <bucket>/<object>`, GET it again, and check the restored metadata. This isolates an outgoing write problem, a local metadata problem, or a cold-read problem.
+
+Reproduce the same write path. Ordinary PUT uses the provider's `PutObj`, while explicit multipart and automatic chunking use the multipart methods. A forwarded copy can carry the object's Content-Type in serialized attributes while the HTTP header describes the transfer. See `ociPutHeaders` in `ais/backend/oci.go`.
 
 ## Implementation checklist
 
-Work through these in order. Each item names the symbol to search for, so you can find every site with `rg`.
+Use this checklist when adding a provider. See [Validating a backend change](#validating-a-backend-change) for tests that exercise the wiring.
 
 ### 1. Provider identity
 
@@ -42,23 +50,23 @@ Work through these in order. Each item names the symbol to search for, so you ca
 
 ### 2. Backend implementation
 
-- [ ] Create `ais/backend/<name>.go` with a `//go:build <tag>` constraint. Implement the constructor `NewX(t core.TargetPut, tstats stats.Tracker, startingUp bool) (core.Backend, error)`.
+- [ ] Create `ais/backend/<name>.go` with a `//go:build <tag>` constraint. Use `NewOCI` in `ais/backend/oci.go` as an example constructor.
 - [ ] Embed `base` and set its provider field, as the other backends do.
-- [ ] Implement the 16 `core.Backend` methods. Inherit from `base` only for methods the provider does not support, and say so in a comment.
-- [ ] Create `ais/backend/mock_<name>.go` with a `//go:build !<tag>` constraint. It must define the same constructor signature and return `&cmn.ErrInitBackend{Provider: apc.X}`. See [Build tags and mock files](#build-tags-and-mock-files).
+- [ ] Satisfy `core.Backend` and add an interface assertion for the concrete type. Keep the `base` defaults for optional operations the provider does not support.
+- [ ] Create `ais/backend/mock_<name>.go` with a `//go:build !<tag>` constraint and the same constructor signature. See [Build tags and mock files](#build-tags-and-mock-files).
 - [ ] If the provider supports multipart upload, put the multipart methods in `<name>mpt.go`, as `awsmpt.go` and `azurempt.go` do.
 
 ### 3. Bucket properties and config
 
-- [ ] Add the provider's extra properties to `ExtraProps` and `ExtraPropsToSet` in `cmn/api.go`. The two types must stay in step. Add a case to the `validate` switch in the same file.
+- [ ] If the provider needs bucket-specific settings, add them to `ExtraProps` and `ExtraPropsToSet` in `cmn/api.go`. Keep the two types in step and validate the settings in `ExtraProps.ValidateAsProps`.
 - [ ] If the provider has per-bucket settings delivered as headers, map them in `ais/bucketmeta.go` (`bckPropsArgs.merge`).
-- [ ] Add the provider to the backend-configuration checks in `cmn/config.go` (the `case` lists near lines 1700 and 1713).
+- [ ] Add the provider to `BackendConf.Validate` in `cmn/config.go`.
 - [ ] Add environment variables, if any, in `api/env/<name>.go`, and document them in `docs/environment-vars.md`.
 
 ### 4. Target wiring
 
 - [ ] Add a case to the provider switch in `ais/target.go` (`initBuiltTagged`) so the target constructs the backend.
-- [ ] Add the constructor call to both switches in `ais/tgtcp.go` (the enable-backend handler, and the second switch near line 346). Missing one of them makes `ais advanced enable-backend` fail for your provider only.
+- [ ] Add the constructor call to `enableBackend` and the `ActReloadBackendCreds` handler in `ais/tgtcp.go`.
 - [ ] Decide how initialization failure behaves when the backend is built but not configured. See [Known traps](#known-traps).
 
 ### 5. Listing and read path
@@ -71,82 +79,101 @@ Work through these in order. Each item names the symbol to search for, so you ca
 
 - [ ] Add the provider to URI parsing and provider lists in `cmd/cli/cli/utils.go`.
 - [ ] Add shell completion for the provider's scheme in `cmd/cli/cli/completions.go`.
-- [ ] Update CLI unit tests in `cmd/cli/cli/utils_internal_test.go`, which contains provider-specific cases.
+- [ ] Update the provider-specific CLI tests in `cmd/cli/cli/unit_internal_test.go`. If the Python SDK exposes the provider, update `python/aistore/sdk/provider.py`.
 
 ### 7. Tests
 
-- [ ] Add a case to `ais/test/object_test.go` (`TestValidateOnWarmGetRemoteBucket`) and to the other test sites that switch on provider. The inventory lists production sites only, so search `_test.go` files too.
+- [ ] Extend provider-specific integration cases for the behavior you support, such as `TestValidateOnWarmGetRemoteBucket` in `ais/test/object_test.go`.
 - [ ] Add unit tests in `ais/backend/<name>_internal_test.go` covering error mapping and common attributes.
-- [ ] Add integration tests behind the backend's build tag, following `ais/test/oci_conditional_integration_test.go`.
+- [ ] Use the backend's build tag for tests that import its SDK, following `ais/test/oci_multipart_cleanup_integration_test.go`.
 
 ### 8. Build, lint, and docs
 
 - [ ] Add the build tag to the build-tags list in `.golangci.yml`, to `docs/build_tags.md`, and to the `make` help text in `Makefile`.
-- [ ] If the backend has integration tests, add CI jobs in `.gitlab-ci.yml`. The OCI commit added one.
+- [ ] Build the provider in CI and run its integration tests against the store. See the OCI build and test jobs in `.gitlab-ci.yml`.
 - [ ] If the new tag needs them, update the dev deploy scripts (`deploy/dev/utils.sh`, `scripts/clean_deploy.sh`).
 - [ ] Add the provider to `docs/providers.md` and `docs/getting_started.md`.
 - [ ] If the provider needs an SDK, add it to `go.mod` and `go.sum`, ideally in its own commit.
-- [ ] Run formatting and lint as described in `CONTRIBUTING.md`.
+- [ ] Run formatting and lint as described in [`CONTRIBUTING.md`](https://github.com/NVIDIA/aistore/blob/main/CONTRIBUTING.md).
 
-## Switch-statement inventory
+## Provider-specific code
 
-These are the production sites that select among providers, as of `a2b47a853`. Test sites are not listed; the checklist covers them. Line numbers are approximate.
-
-Each row is a maintenance point. When you add a provider, every row needs a decision, even if the decision is to leave the new provider on the default branch. A switch with a `default` branch does not fail when a case is missing. The missing provider takes the default path, so the error shows up as a behavior difference rather than a compile error.
+Check the rows that apply to your change. Omitting a provider from a switch with a default branch can compile and still change behavior.
 
 | # | File and symbol | What it selects | Maintenance note |
 |---|---|---|---|
-| 1 | `api/apc/provider.go`: `IsCloudProvider`, `ToScheme`, `NormalizeProvider`, `DisplayProvider` (about 13 cases) | Cloud membership, scheme, normalized name, display name | A missed case can leave the raw string in place. Check with a CLI URI round trip. |
-| 2 | `core/meta/bck.go`: `IsRemoteS3`, `IsRemoteOCI`, `IsRemoteGCP`, and others; `MaxPageSize` (5 cases) | Bucket kind and listing page size | `MaxPageSize` returns 1000 for an unlisted provider, which may exceed the provider's limit. |
-| 3 | `ais/target.go`: `initBuiltTagged` (5 cases, plus one provider-specific exception) | Constructs the backend at startup | Startup fails for a built, unconfigured backend that fails to initialize. See [Known traps](#known-traps). |
-| 4 | `ais/tgtcp.go`: enable-backend and a second switch (8 cases) | Constructs the backend at runtime | Each switch is separate. A missing case fails only on runtime enablement. |
-| 5 | `ais/bucketmeta.go`: `bckPropsArgs.merge` (2 cases) | Maps per-bucket header values to extra properties | A missing case silently drops the header. |
-| 6 | `cmn/api.go`: `validate` on extra properties (3 cases) | Validates provider-specific extra properties | A missing case skips validation. `ExtraPropsToSet` must match `ExtraProps`, or partial updates break. |
-| 7 | `cmn/config.go`: backend configuration checks (2 cases) | Accepts a configured provider | A new provider cannot be configured until this is updated. |
-| 8 | `ais/tgtcrange.go` (line 54): cold-GET parallelism | Excludes OCI from parallel cold GET | Not a switch, but a provider comparison that changes behavior. A new provider needs an explicit decision. |
-| 9 | `cmd/cli/cli/utils.go`: URI parsing and provider lists (8 cases) | Parses `s3://`, `gs://`, `oc://`, and similar URIs | A missing case can make a valid URI resolve to the wrong provider. |
-| 10 | `cmd/cli/cli/completions.go` (2 cases) | Shell completion for a scheme | Cosmetic, but easy to miss. |
-| 11 | Provider code under `ais/backend/` | Error mapping, checksum keys, and `SourceObjMD` values | Local to each provider. Each provider must set `SourceObjMD` and `HdrBackendProvider`. |
-
-**Predicates and lists.** About 36 production call sites use `apc.Providers`, `apc.IsCloudProvider`, or `apc.IsProvider`. Adding a provider to those sets updates all of them at once. It does not update the per-provider switches above.
+| 1 | `api/apc/provider.go` (`IsCloudProvider`, `ToScheme`, `NormalizeProvider`, `DisplayProvider`) | Cloud membership, scheme, normalized name, display name | Check with a CLI URI round trip. |
+| 2 | `core/meta/bck.go` (`IsRemoteS3`, `IsRemoteOCI`, `IsRemoteGCP`, `MaxPageSize`) | Bucket kind and listing page size | `MaxPageSize` returns 1000 for an unlisted provider, which may exceed the provider's limit. |
+| 3 | `ais/target.go` (`initBuiltTagged`) | Constructs the backend at startup | Check startup with a linked provider that is not configured. See [Known traps](#known-traps). |
+| 4 | `ais/tgtcp.go` (`enableBackend`, `ActReloadBackendCreds`) | Constructs the backend at runtime | Test runtime enablement and credential reload separately. |
+| 5 | `ais/bucketmeta.go` (`bckPropsArgs.merge`) | Maps per-bucket header values to extra properties | Check that discovered settings survive registration in BMD. |
+| 6 | `cmn/api.go` (`ExtraProps.ValidateAsProps`) | Validates provider-specific extra properties | A missing case skips validation. `ExtraPropsToSet` must match `ExtraProps`, or partial updates break. |
+| 7 | `cmn/config.go` (`BackendConf.Validate`) | Accepts a configured provider | A new provider cannot be configured until this is updated. |
+| 8 | `ais/tgtcrange.go` (`coldReader`, `coldRangePut`) | Selects parallel cold GET | OCI uses its own segmented download path. Parallel cold GET needs a pin from the first GET. |
+| 9 | `cmd/cli/cli/utils.go` | Parses `s3://`, `gs://`, `oc://`, and similar URIs | Verify canonical names and scheme aliases resolve to the intended provider. |
+| 10 | `cmd/cli/cli/completions.go` | Shell completion for a scheme | Check completion with the provider's scheme. |
+| 11 | Provider code under `ais/backend/` | Error mapping and metadata conversion | Check `HdrBackendProvider` on `HeadBucket` and `SourceObjMD` on object HEAD and full GET. |
 
 ## Common attributes
 
 "Common attributes" are the object attributes AIStore keeps consistent across remote providers. They are defined in `cmn/objattrs.go`.
 
-- **`supportedRemAttrs`** (`cmn/objattrs.go:62`) lists the attributes that every cloud backend should populate on HEAD and list: `VersionObjMD`, `CRC32CObjMD`, `MD5ObjMD`, `ETag`, `LastModified`, and `ContentType`. The comment on that line says "universally supported by all Cloud backends", so a provider that cannot supply one should say so.
+- **`supportedRemAttrs`** (`cmn/objattrs.go`) lists the keys AIStore reconciles from remote attributes. Populate the values the provider supplies. A listing may expose fewer fields than HEAD.
 - **`ObjAttrs._syncRemote`** copies these values from a remote HEAD into local metadata.
-- **`CheckEqKeys`** (`cmn/objattrs.go`) is the subset used to decide whether a cold GET must re-read the object. A wrong key here changes when re-reads happen.
-- **`ObjPin`** (`core/backend.go`) pins a range read to a version and ETag. `NewObjPin` returns nil when neither is set, and then a range read has nothing to pin against. A provider without a version should therefore set an ETag.
-- **Normalization.** Each provider normalizes its own values before storing them. For S3, `awsEncodeETag` and `awsEncodeCksum` (`cmn/backend.go`) strip quotes and reject multipart ETags. The OCI backend notes the same for `If-Match` (see the ETag quoting note at the top of `ais/backend/oci.go`). Apply the same discipline to your provider's ETag and checksum formats.
+- **`CheckEqKeys`** (`cmn/objattrs.go`) names the custom metadata keys `ObjAttrs.CheckEq` reads when comparing local and remote attributes.
+- **`ObjPin`** (`core/backend.go`) carries the revision and ETag for a range read. A provider uses the field its API supports. Return a pin from the initial full GET only when it describes the returned bytes. Range workers use the supplied pin when available and leave local object metadata (LOM) alone.
+- **Normalization.** Use the provider helpers in `cmn/backend.go`. For S3, `awsEncodeETag` keeps an unquoted ETag, including multipart ETags. `awsEncodeCksum` excludes multipart ETags from checksum inference.
 - **`SourceObjMD`.** Each backend sets this custom key to its provider name on HEAD and GET, for example in `azure.go` and `oci.go`.
 
 ## Build tags and mock files
 
-Each provider is compiled in only when its build tag is set. Common code calls the constructor (`NewX`) for every provider, so each tag needs a mock.
+Each cloud provider is compiled in only when its build tag is set. The target calls each constructor in both builds, so each provider needs an untagged-build stub.
 
 - The real backend is `ais/backend/<name>.go` with `//go:build <tag>`.
-- The mock is `ais/backend/mock_<name>.go` with `//go:build !<tag>`. It defines `NewX` with the same signature and returns `&cmn.ErrInitBackend{Provider: apc.X}`. `mock_gcp.go` is the smallest example.
-- The target recognizes `ErrInitBackend` as a backend that was not compiled in, rather than one that failed (`ais/target.go`).
+- The stub is `ais/backend/mock_<name>.go` with `//go:build !<tag>`. It defines the same constructor and returns `cmn.ErrInitBackend` for that provider. See `mock_gcp.go`.
+- Reserve `ErrInitBackend` for a provider omitted from the binary.
 
 **Do not copy the multipart stubs in `mock_aws.go` and `mock_oci.go`.** They define functions such as `StartMptAWS` and `StartMptOCI`. Nothing in the repository refers to them, and their signatures do not match the `core.Backend` methods they appear to mirror. `mock_azure.go` and `mock_gcp.go` have no multipart stubs. The real multipart code consists of methods on the backend type (`awsmpt.go`, `ocimpt.go`). Multipart behavior for providers that do not support it comes from the `base` defaults in `ais/backend/common.go`. Treat the `mock_aws.go` and `mock_oci.go` stubs as dead code.
 
 ## Known traps
 
-- **Startup exception.** `initBuiltTagged` (`ais/target.go`) stops the target when a built-in backend fails to initialize and is not configured. OCI is the exception: the code marks it "temporary" and disables the backend instead. A new backend that needs credentials at construction time will hit the default branch and stop the target. Either make construction lazy, return `ErrInitBackend` when the backend is not configured, or request the same exception and document why.
-- **Two enable-backend switches.** `ais/tgtcp.go` has two provider switches. Change both.
-- **Silent defaults.** `MaxPageSize` and `validate` return defaults for unlisted providers, and nothing fails. Test each one with your provider's name.
-- **Provider-specific exclusions.** `ais/tgtcrange.go` excludes OCI from parallel cold GET. The exclusion is documented in `docs/storage_svcs.md` but not enforced by a type. A new exclusion needs the same two updates.
-- **Squashed commits.** The OCI backend landed in a commit that also contained unrelated CLI and benchmark changes (`4856ea81d`). Keep backend changes in focused commits, and use the checklist to split the work into reviewable steps.
-- **Unfinished work.** The `TODO` block at the top of `ais/backend/oci.go` lists work that is still open, including bucket versioning and a tuning configuration file. Compiling does not mean a provider is complete.
+- **Startup.** `initBuiltTagged` calls constructors even for unconfigured providers. A linked, unconfigured provider should allow the target to start without credentials. Defer credential-dependent setup where possible. OCI currently has an explicit startup exception.
+- **Silent defaults.** Check the fallback page size in `MaxPageSize` and the provider case in `ExtraProps.ValidateAsProps`.
+- **Retries.** Check `ais/rlbackend.go` and the provider's SDK retry policy. A caller using `cmn.WithNoRetry` owns the retry loop. The marker alone does not stop SDK retries. Each call must pass the SDK's per-call no-retry option when `cmn.IsNoRetry` returns true, as `awsCallOpts` does in `ais/backend/aws.go`. NOTE: a write retry requires a replayable body.
 
-## Validating a new backend
 
-The inventory above was built by searching the source, and search can miss sites. Validate with a dry run:
+## Validating a backend change
 
-1. On a throwaway branch, add a stub provider with only the identity and constructor steps from the checklist.
-2. Build with its tag and without any tags.
-3. Run the unit tests. Some missing cases will fail tests; others will only appear as behavior differences, so check each inventory row by hand.
-4. For each inventory row, write one assertion that the new provider's behavior is the one you decided.
-5. Delete the stub branch. Keep the assertions in the real change.
+Use a focused SDK test for request translation, response handling, or retries. `unit_cloud_internal_test.go` requires all four cloud tags. This runs the OCI multipart metadata test at the SDK boundary.
 
+```bash
+go test -tags 'debug aws azure gcp oci' ./ais/backend -run '^TestOCIStartMptMetadata$'
+```
+
+### Deploy a local playground
+
+Follow the [local playground setup](getting_started.md#local-playground) and configure credentials for the providers you will test. Set `AIS_ENDPOINT` to the playground's proxy URL. `http://localhost:8080` is the default for a local deployment. Use the actual proxy URL if you changed the host or port. If the playground is already running, verify the endpoint with `ais show cluster` before redeploying.
+
+For a minimal AWS playground, use one target, one proxy, and four mountpaths per target.
+
+```bash
+TAGS="aws debug" make kill cli deploy <<< $'1\n1\n4'
+```
+
+For a larger AWS and GCP playground, use six targets and six proxies, with a remote AIS cluster of three targets and two proxies.
+
+```bash
+./scripts/clean_deploy.sh --target-cnt 6 --proxy-cnt 6 --mountpath-cnt 4 \
+  --deployment all --debug --aws --gcp --remote-proxy-cnt 2 --remote-target-cnt 3
+```
+
+### Run integration tests
+
+Replace `s3://my-test-bucket` with an existing test bucket you can write to. Use `-run` to select the tests for your change and check the verbose output for the cases that ran. This example assumes your checkout has tests with `CustomMD` in their names. For instance, to exercise S3 multipart metadata, use `-run=TestStartMptMetadataRemoteS3`.
+
+```bash
+BUCKET=s3://my-test-bucket go test ./ais/test/... -v -p 1 -count 2 \
+  -timeout 3h -tags=debug -failfast -shuffle=on -run=CustomMD
+```
+
+For a new provider, build with and without its tag. Check discovery and listing across multiple pages, including the empty continuation token at EOF. Verify a write, a cold read after eviction, and a warm read. For supported multipart or conditional writes, cover a failed upload or rejected overwrite alongside success.
