@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -850,7 +851,7 @@ func (c *lsoCtx) lsNBI() (*cmn.LsoRes, error) {
 	}
 	cached.prev.bytes = 0
 	for _, en := range out {
-		cached.prev.bytes += pgcEntrySize(en)
+		cached.prev.bytes += en.MemSize()
 	}
 	cached.cnt.pages.Inc()
 	if hit {
@@ -884,38 +885,18 @@ func (c *lsoCtx) nbiPage(want int) (cmn.LsoEntries, bool, error) {
 	}
 }
 
-// refill exhausted targets; after a probe, optionally refill again to avoid tiny initial merge cuts
-func (c *lsoCtx) nbiRefill(exhausted []*pgcT) error {
-	var probeTgts []*pgcT
-	for _, t := range exhausted {
-		if t.esize == 0 {
-			probeTgts = append(probeTgts, t)
-		}
-	}
-	if err := c.nbiRefillBatches(exhausted, false /*optional*/); err != nil {
-		return err
-	}
-	pending := probeTgts[:0]
-	for _, t := range probeTgts {
-		if !t.done {
-			pending = append(pending, t)
-		}
-	}
-	return c.nbiRefillBatches(pending, true /*optional*/)
-}
-
-// reserve, fill, and release one batch of target requests at a time
-func (c *lsoCtx) nbiRefillBatches(tgts []*pgcT, optional bool) error {
+// refill exhausted targets, one reserved batch of target requests at a time
+func (c *lsoCtx) nbiRefill(tgts []*pgcT) error {
 	var (
 		pgc    = &c.p.pagecache
 		cached = c.cached
 	)
 	for len(tgts) > 0 {
-		count, pageSize, reserved, err := pgc.reserve(cached, tgts, optional)
+		count, pageSize, pageBytes, reserved, err := pgc.reserve(cached, tgts)
 		if err != nil || count == 0 {
 			return err
 		}
-		err = c.fillNBI(tgts[:count], pageSize)
+		err = c.fillNBI(tgts[:count], pageSize, pageBytes)
 		pgc.release(cached, reserved)
 		if err != nil {
 			return err
@@ -926,7 +907,7 @@ func (c *lsoCtx) nbiRefillBatches(tgts []*pgcT, optional bool) error {
 }
 
 // call the selected targets in parallel, with explicit per-target PageSize
-func (c *lsoCtx) fillNBI(tgts []*pgcT, pageSize int64) error {
+func (c *lsoCtx) fillNBI(tgts []*pgcT, pageSize, pageBytes int64) error {
 	var (
 		p    = c.p
 		wg   = cos.NewClusterWaitGroup(sys.NumCPU(), len(tgts)) // (compare w/ bcastNodes)
@@ -941,6 +922,10 @@ func (c *lsoCtx) fillNBI(tgts []*pgcT, pageSize int64) error {
 		}
 		msg := *c.lsmsg
 		msg.ContinuationToken, msg.PageSize = t.tok, pageSize
+		query := c.bck.NewQuery()
+		if t.esize == 0 {
+			query.Set(apc.QparamPageBytes, strconv.FormatInt(pageBytes, 10))
+		}
 		cargs := allocCargs()
 		{
 			cargs.si = si
@@ -948,7 +933,7 @@ func (c *lsoCtx) fillNBI(tgts []*pgcT, pageSize int64) error {
 				Method: http.MethodGet,
 				Path:   apc.URLPathBuckets.Join(c.bck.Name),
 				Header: c.r.Header,
-				Query:  c.bck.NewQuery(),
+				Query:  query,
 				Body:   cos.MustMarshal(p.newAmsgActVal(apc.ActList, &msg)),
 			}
 			cargs.cresv = cresmGeneric[cmn.LsoRes]{}

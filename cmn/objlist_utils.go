@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -41,6 +42,10 @@ func (be *LsoEnt) IsPresent() bool { return be.Flags&apc.EntryIsCached != 0 }
 func (be *LsoEnt) SetFlag(fl uint16)           { be.Flags |= fl }
 func (be *LsoEnt) ClrFlag(fl uint16)           { be.Flags &^= fl }
 func (be *LsoEnt) IsAnyFlagSet(fl uint16) bool { return be.Flags&fl != 0 }
+
+func (be *LsoEnt) MemSize() int64 {
+	return int64(unsafe.Sizeof(*be)) + int64(len(be.Name)+len(be.Checksum)+len(be.Atime)+len(be.Version)+len(be.Location)+len(be.Custom))
+}
 
 // location _status_
 func (be *LsoEnt) IsStatusOK() bool { return be.Status() == 0 }

@@ -216,7 +216,7 @@ func (t *target) bgetObjects(w http.ResponseWriter, r *http.Request, qbck *cmn.Q
 		return
 	}
 
-	ok := t.listObjects(w, r, bck, lsmsg, phase)
+	ok := t.listObjects(w, r, bck, lsmsg, dpq, phase)
 
 	if !ok {
 		if phase != apc.Abort2PC {
@@ -354,7 +354,17 @@ func (t *target) blist(qbck *cmn.QueryBcks, config *cmn.Config) (bcks cmn.Bcks, 
 
 // returns `cmn.LsoRes` containing object names and (requested) props
 // control/scope - via `apc.LsoMsg`
-func (t *target) listObjects(w http.ResponseWriter, r *http.Request, bck *meta.Bck, lsmsg *apc.LsoMsg, phase string) bool /*ok*/ {
+func (t *target) listObjects(w http.ResponseWriter, r *http.Request, bck *meta.Bck, lsmsg *apc.LsoMsg, dpq *dpq, phase string) bool /*ok*/ {
+	var pageBytes int64
+	if pgb := dpq.get(apc.QparamPageBytes); pgb != "" && reqIsIntraCtrl(r) {
+		n, err := strconv.ParseInt(pgb, 10, 64)
+		if err != nil {
+			t.writeErrf(w, r, "%s: invalid %s=%q: %v", apc.BadLsoRequest, apc.QparamPageBytes, pgb, err)
+			return false
+		}
+		pageBytes = n
+	}
+
 	// Direct target reads can bypass proxy normalization and validation when proxy mediation is disabled.
 	lsmsg.NormalizeArch()
 	if lsmsg.IsFlagSet(apc.LsDiff) {
@@ -451,7 +461,7 @@ func (t *target) listObjects(w http.ResponseWriter, r *http.Request, bck *meta.B
 	}
 
 	// commit, or single-phase: drive paging
-	resp := xls.Do(lsmsg)
+	resp := xls.Do(lsmsg, pageBytes)
 	if resp == nil {
 		// (unlikely shutdown)
 		w.WriteHeader(http.StatusNoContent)

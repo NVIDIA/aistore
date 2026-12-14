@@ -57,7 +57,7 @@ import (
 // internal terminology:
 // - pin:          retain the listing for an lso (list-objects) request
 // - cut:          minimum of each non-EOF target's highest (ie, lexicographically greatest) buffered object name
-// - probe:        request a minimum-size target page to estimate bytes per entry
+// - page bytes:   byte limit of a refill page for a target without esize (apc.QparamPageBytes)
 // - refill batch: parallel target requests admitted under one memory reservation
 // - terminated:   listing marked with its cause (abort, 404, or 410) until its last lso request exits
 //
@@ -564,10 +564,6 @@ func (cached *pgcXact) pending() (n int64) {
 	return n
 }
 
-func pgcEntrySize(en *cmn.LsoEnt) int64 {
-	return int64(unsafe.Sizeof(*en)) + int64(len(en.Name)+len(en.Checksum)+len(en.Atime)+len(en.Version)+len(en.Location)+len(en.Custom))
-}
-
 // page struct and its strings
 func pgcPageHdr(uuid, token string) int64 {
 	return int64(unsafe.Sizeof(cmn.LsoRes{})) + int64(len(uuid)+len(token))
@@ -625,13 +621,13 @@ func (cached *pgcXact) exhausted() (exhausted []*pgcT) {
 }
 
 // reserve one batch of target requests while holding cached.mu; no network calls under pgc.mu
-func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT, optional bool) (count int, pageSize, reserved int64, err error) {
+func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT) (count int, pageSize, pageBytes, reserved int64, err error) {
 	size := cached.memSize()
 	pgc.mu.Lock()
 	debug.Assert(pgc.m[cached.uuid] == cached && cached.lsoReqs > 0)
 	if cached.cause == nil {
 		now := pgc.charge(cached, size)
-		count, pageSize, reserved = pgc.plan(cached, tgts, now, optional)
+		count, pageSize, pageBytes, reserved = pgc.plan(cached, tgts, now)
 	} else {
 		err = cached.cause
 	}
@@ -640,20 +636,15 @@ func (pgc *pgc) reserve(cached *pgcXact, tgts []*pgcT, optional bool) (count int
 }
 
 // under pgc.mu; all sizes are estimates, reconciled after the request batch completes
-func (pgc *pgc) plan(cached *pgcXact, tgts []*pgcT, now int64, optional bool) (count int, pageSize, reserved int64) {
-	if optional && cached.evict {
-		return 0, 0, 0
-	}
+func (pgc *pgc) plan(cached *pgcXact, tgts []*pgcT, now int64) (count int, pageSize, pageBytes, reserved int64) {
 	var (
 		esize = int64(unsafe.Sizeof(cmn.LsoEnt{})) + pgcPtrSize
 		page  = pgcPageHdr(cached.uuid, "") + pgcPtrSize
-		probe bool
 	)
 
 	for _, t := range tgts {
 		esize = max(esize, t.esize)
 		page = max(page, pgcPageHdr(cached.uuid, t.tok)+pgcPtrSize)
-		probe = probe || t.esize == 0
 	}
 	var (
 		minimum = page + apc.MinNBIPageSize*esize
@@ -666,24 +657,19 @@ func (pgc *pgc) plan(cached *pgcXact, tgts []*pgcT, now int64, optional bool) (c
 	room = max(0, min(room, limit-pgc.bytes-pgc.reserved))
 	count = int(min(int64(len(tgts)), room/minimum))
 	if count == 0 {
-		if optional {
-			return 0, 0, 0
-		}
 		// mandatory progress: minimum-size pages from all selected targets in parallel
 		// (serializing per target costs a roundtrip each - to save a few KiB)
 		count, pageSize = len(tgts), apc.MinNBIPageSize
 		cached.evict = true
 	} else {
 		pageSize = min(int64(apc.DfltInvNamesPerChunk), (room/int64(count)-page)/esize)
-		if probe {
-			pageSize = apc.MinNBIPageSize
-		}
 	}
+	pageBytes = pageSize * (esize - pgcPtrSize)
 	reserved = int64(count) * (page + pageSize*esize)
 	pgc.reserved += reserved
 	cached.reserved += reserved
 
-	return count, pageSize, reserved
+	return count, pageSize, pageBytes, reserved
 }
 
 func (pgc *pgc) release(cached *pgcXact, reserved int64) {
@@ -719,7 +705,7 @@ func (cached *pgcXact) merge(out cmn.LsoEntries, want int, cut string, all bool)
 		if en.Name != cached.last {
 			prevCap := cap(out)
 			out = append(out, en)
-			cached.working += pgcEntrySize(en) + int64(cap(out)-prevCap)*pgcPtrSize
+			cached.working += en.MemSize() + int64(cap(out)-prevCap)*pgcPtrSize
 			cached.last = en.Name
 		}
 		if t.next() {
@@ -753,7 +739,7 @@ func (t *pgcT) last() string {
 
 // advance; return false when nothing is cached
 func (t *pgcT) next() bool {
-	t.bytes -= pgcEntrySize(t.pages[0].Entries[t.off])
+	t.bytes -= t.pages[0].Entries[t.off].MemSize()
 	t.pages[0].Entries[t.off] = nil // out/replay own any entries that still need to live
 	t.off++
 	if t.off < len(t.pages[0].Entries) {
@@ -775,7 +761,7 @@ func (t *pgcT) add(lst *cmn.LsoRes) {
 		debug.AssertFunc(func() bool { return t.last() == "" || lst.Entries[0].Name > t.last() })
 		size := pgcPageBytes(lst)
 		for _, en := range lst.Entries {
-			size += pgcEntrySize(en)
+			size += en.MemSize()
 		}
 		t.bytes += size
 		t.esize = max(t.esize, cos.DivCeil(size, int64(len(lst.Entries))))

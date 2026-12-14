@@ -61,12 +61,16 @@ type (
 		totLat atomic.Int64 // total successful Do() latency, nanos
 		maxLat atomic.Int64 // max successful Do() latency, nanos
 	}
+	lsoReq struct {
+		msg       *apc.LsoMsg
+		pageBytes int64 // NBI page byte limit (apc.QparamPageBytes)
+	}
 	LsoXact struct {
 		nbi     *nbiCtx // native bucket inventory
 		invName string  // NBI name
 
 		msg       *apc.LsoMsg       // first message
-		msgCh     chan *apc.LsoMsg  // next messages
+		msgCh     chan lsoReq       // next messages
 		respCh    chan *LsoRsp      // responses - next pages
 		remtCh    chan *LsoRsp      // remote paging by the responsible target
 		nextToken string            // next continuation token -> next pages
@@ -149,8 +153,8 @@ func (p *lsoFactory) Start() error {
 	r := &LsoXact{
 		streamingX: streamingX{p: &p.streamingF, config: cmn.GCO.Get()},
 		msg:        p.msg,
-		msgCh:      make(chan *apc.LsoMsg), // unbuffered
-		respCh:     make(chan *LsoRsp),     // ditto: one caller-requested page at a time
+		msgCh:      make(chan lsoReq),  // unbuffered
+		respCh:     make(chan *LsoRsp), // ditto: one caller-requested page at a time
 	}
 
 	r.stopCh.Init()
@@ -204,7 +208,7 @@ func (p *lsoFactory) Start() error {
 		if r.msg.IsFlagSet(apc.LsNBI) {
 			invName := p.hdr.Get(apc.HdrInvName)
 			debug.Assert(invName != "") // checked (or set) by target
-			r.nbi = &nbiCtx{bck: bck, props: r.msg.PropsSet()}
+			r.nbi = &nbiCtx{bck: bck, props: r.msg.PropsSet(), s3: r.msg.IsFlagSet(apc.LsIsS3)}
 			if err := r.nbi.init(invName); err != nil {
 				return err
 			}
@@ -342,7 +346,8 @@ func (r *LsoXact) Run(wg *sync.WaitGroup) {
 loop:
 	for {
 		select {
-		case msg := <-r.msgCh:
+		case req := <-r.msgCh:
+			msg := req.msg
 			debug.Assert(r.msg.UUID == msg.UUID)
 			if err := r.msg.CheckImmutable(msg); err != nil {
 				r.respCh <- &LsoRsp{Status: http.StatusBadRequest, Err: err}
@@ -357,7 +362,7 @@ loop:
 			debug.Func(func() { debug.Assert(r.walk.wor == msg.WantOnlyRemoteProps(), r.CtlMsg()) })
 
 			r.IncPending()
-			resp := r.doPage()
+			resp := r.doPage(req.pageBytes)
 			r.DecPending()
 			if r.IsAborted() {
 				// Do() waits on respCh
@@ -470,14 +475,14 @@ func (r *LsoXact) initWalk() {
 	runtime.Gosched()
 }
 
-func (r *LsoXact) Do(msg *apc.LsoMsg) *LsoRsp {
+func (r *LsoXact) Do(msg *apc.LsoMsg, pageBytes int64) *LsoRsp {
 	debug.Assert(r.vlabs != nil)
 	begin := mono.NanoTime()
 	lsoInfl.log(begin, cmn.GCO.Get().Log.StatsIval())
 	lsoInfl.inc()
 	defer lsoInfl.n.Dec()
 	select {
-	case r.msgCh <- msg:
+	case r.msgCh <- lsoReq{msg, pageBytes}:
 		resp := <-r.respCh
 		if resp == nil {
 			return nil
@@ -503,7 +508,7 @@ func (r *LsoXact) Do(msg *apc.LsoMsg) *LsoRsp {
 	}
 }
 
-func (r *LsoXact) doPage() *LsoRsp {
+func (r *LsoXact) doPage(pageBytes int64) *LsoRsp {
 	// throttle
 	r.adv.Throttle(r.stats.nreq.Inc())
 
@@ -512,7 +517,7 @@ func (r *LsoXact) doPage() *LsoRsp {
 	case r.walk.remote:
 		return r.doPageR()
 	case r.nbi != nil:
-		return r.doPageNBI()
+		return r.doPageNBI(pageBytes)
 	default:
 		return r.doPageA()
 	}
@@ -566,10 +571,10 @@ func (r *LsoXact) doPageA() *LsoRsp {
 	return &LsoRsp{Lst: page, Status: http.StatusOK}
 }
 
-func (r *LsoXact) doPageNBI() *LsoRsp {
+func (r *LsoXact) doPageNBI(pageBytes int64) *LsoRsp {
 	entries := r.page[:0]
 	lst := &cmn.LsoRes{UUID: r.msg.UUID, Entries: entries}
-	err := r.nbi.nextPage(r.msg, lst)
+	err := r.nbi.nextPage(r.msg, lst, pageBytes)
 	if err != nil {
 		status := http.StatusInternalServerError
 		switch {
@@ -580,7 +585,6 @@ func (r *LsoXact) doPageNBI() *LsoRsp {
 		}
 		return &LsoRsp{Lst: lst, Status: status, Err: err}
 	}
-	r.nbi.fillAtime(r.msg, lst.Entries)
 	r.page = lst.Entries
 	return &LsoRsp{Lst: lst, Status: http.StatusOK}
 }

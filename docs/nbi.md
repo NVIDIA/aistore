@@ -361,7 +361,7 @@ Before each batch of target requests, the proxy refreshes the memory sample if `
 
 Reservations are charged before starting target calls and reconciled against response storage afterward, including on errors. Available memory already reflects existing allocations, so retained bytes are not subtracted from that headroom a second time. Completed refills debit their observed growth from the sampled headroom until it is refreshed.
 
-Targets always receive an explicit page size, capped at `DfltInvNamesPerChunk`; the inventory's actual chunk size cannot silently enlarge the response. A target without an entry-size estimate first receives a probe request using the shared `MinNBIPageSize` (10 entries). The proxy retains the largest observed average entry size for each target after its buffers drain. An optional synchronous refill follows the probe when room remains, avoiding tiny initial merge boundaries. If minimum-size pages cannot fit together, the proxy splits the refill into successive batches of fewer simultaneous target requests.
+Targets always receive an explicit page size, capped at `DfltInvNamesPerChunk`; the inventory's actual chunk size cannot silently enlarge the response. Until the proxy has an entry-size estimate for a target, the request also carries a byte limit (the `pgb` query parameter, set only by the proxy). The target stops at the page size or at the byte limit, whichever comes first, but not before `MinNBIPageSize` (10) entries. After the first reply, the proxy retains the largest observed average entry size for each target and later requests carry only the page size. A reset starts again without an estimate. If minimum-size pages cannot fit together, the proxy splits the refill into successive batches of fewer simultaneous target requests.
 
 Only memory load affects this policy, using `cmn/load`:
 
@@ -379,7 +379,7 @@ page-cache[pages=15 hits=14 tcalls=6 discarded=0 evicted=0 expired=1 listings=0 
 
 * `pages`: client pages served, including retried pages replayed from the cache.
 * `hits`: pages served from the cache only, without target calls.
-* `tcalls`: actual list requests sent to targets, including probes and optional refills. For a fixed active target count, compare with `pages` × targets as the cost without the cache. The difference can be negative for short or abandoned listings.
+* `tcalls`: actual list requests sent to targets. For a fixed active target count, compare with `pages` × targets as the cost without the cache. The difference can be negative for short or abandoned listings.
 
 * `discarded`: fetched entries never returned, counted on reset or removal (evicted, expired, or terminated), including partial output abandoned after a later refill fails. Dropping a retained replay copy does not count entries already returned to the client.
 * `evicted`: listings removed to free memory before their idle time passed. The next page of an evicted listing calls all active targets again from the client's continuation token.

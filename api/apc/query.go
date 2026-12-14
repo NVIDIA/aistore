@@ -238,6 +238,7 @@ const (
 	QparamRebStatus        = "rbs" // true: get detailed rebalancing status
 	QparamRebData          = "rbd" // true: get EC rebalance data (pulling data if push way fails)
 	QparamOWT              = "owt" // object write transaction enum { OwtPut, ..., OwtGet* }
+	QparamPageBytes        = "pgb" // byte limit of a target's NBI page (owner proxy => target)
 
 	//
 	// internal health protocol: bootstrap, elections, and peer discovery

@@ -33,6 +33,7 @@ import (
 // lsmsg.PageSize is per target (owner proxy caches, merges, and paginates - see ais/pagecache.go):
 // - PageSize=0: chunk-driven (current chunk size) - minimizes local reads and proxy roundtrips
 // - otherwise, at least minPageSize entries
+// - pageBytes > 0: also stop at the byte limit (apc.QparamPageBytes)
 
 const (
 	minPageSize = apc.MinNBIPageSize
@@ -54,6 +55,7 @@ const (
 // - bucket removal takes no lock and aborts the listings first (see _postBMD)
 type nbiCtx struct {
 	props     cos.StrSet     // requested listing properties
+	s3        bool           // apc.LsIsS3 (see filterProps)
 	lom       *core.LOM      // .sys_inventory/BUCKET-UNAME/INV-NAME
 	ufest     *core.Ufest    // completed and loaded
 	name      string         // inventory name
@@ -114,23 +116,6 @@ func (nbi *nbiCtx) init(invName string) error {
 	nbi.cache.entries = make(cmn.LsoEntries, 0, nbi.hdr.entryCount+hroom)
 
 	return nil
-}
-
-// set atime to inventory creation time - to specifically satisfy S3 clients
-// that require LastModified in every listed object (e.g., `aws s3 ls`)
-// - s3.entryToS3 uses atime as LastModified unless S3Props() has the recorded one
-// - override atime recorded in the inventory (formatted at creation time, not as RFC3339)
-// - note: modifies entries in place (possibly shared with nbi.entries and nbi.cache)
-func (nbi *nbiCtx) fillAtime(msg *apc.LsoMsg, entries cmn.LsoEntries) {
-	if !msg.IsFlagSet(apc.LsIsS3) || len(entries) == 0 {
-		return
-	}
-	atime := nbi.ufest.Created().UTC().Format(time.RFC3339)
-	for _, en := range entries {
-		if !en.IsAnyFlagSet(apc.EntryIsDir) {
-			en.Atime = atime
-		}
-	}
 }
 
 func (nbi *nbiCtx) _load(lom *core.LOM) error {
@@ -343,8 +328,14 @@ func (nbi *nbiCtx) filterProps() {
 		custom   = nbi.props.Contains(apc.GetPropsCustom)
 		copies   = nbi.props.Contains(apc.GetPropsCopies)
 	)
-	if size && cksum && atime && version && location && custom && copies {
+	if size && cksum && atime && version && location && custom && copies && !nbi.s3 {
 		return
+	}
+	// S3 lists need LastModified (see s3.entryToS3), use the inventory creation time
+	// set on decode, so that nextPage counts it toward pageBytes
+	var s3atime string
+	if nbi.s3 {
+		s3atime = nbi.ufest.Created().UTC().Format(time.RFC3339)
 	}
 	for _, en := range nbi.entries {
 		if !size {
@@ -355,6 +346,9 @@ func (nbi *nbiCtx) filterProps() {
 		}
 		if !atime {
 			en.Atime = ""
+		}
+		if s3atime != "" && !en.IsAnyFlagSet(apc.EntryIsDir) {
+			en.Atime = s3atime
 		}
 		if !version {
 			en.Version = ""
@@ -421,7 +415,7 @@ func (nbi *nbiCtx) pageSize(msg *apc.LsoMsg) int {
 	return max(int(msg.PageSize), minPageSize)
 }
 
-func (nbi *nbiCtx) nextPage(msg *apc.LsoMsg, lst *cmn.LsoRes) error {
+func (nbi *nbiCtx) nextPage(msg *apc.LsoMsg, lst *cmn.LsoRes, pageBytes int64) error {
 	lst.Entries = lst.Entries[:0]
 	lst.ContinuationToken = ""
 
@@ -456,9 +450,21 @@ func (nbi *nbiCtx) nextPage(msg *apc.LsoMsg, lst *cmn.LsoRes) error {
 	pageSize := nbi.pageSize(msg) // apply msg.PageSize
 
 	noRecursion := msg.IsFlagSet(apc.LsNoRecursion)
-	var skipDir string // when non-empty, skip entries under this virtual directory
+	var (
+		skipDir string // when non-empty, skip entries under this virtual directory
+		nbytes  int64  // apply pageBytes
+		sized   int    // entries counted in nbytes
+	)
 
 	for len(lst.Entries) < pageSize {
+		if pageBytes > 0 && len(lst.Entries) >= minPageSize {
+			for ; sized < len(lst.Entries); sized++ {
+				nbytes += lst.Entries[sized].MemSize()
+			}
+			if nbytes >= pageBytes {
+				break
+			}
+		}
 		// next chunk
 		if nbi.nidx >= len(nbi.entries) {
 			if nbi.chunkNum == nbi.ufest.Count() {

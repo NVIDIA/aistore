@@ -193,12 +193,14 @@ func TestNBICachedChunkRewind(t *testing.T) {
 	cos.Close(fh)
 	const started = 1
 	tassert.CheckFatal(t, fs.SetNBI(lom.FQN, &apc.NBIMeta{Started: started}, make([]byte, 256)))
-	newCtx := func() *nbiCtx {
+	newCtxS3 := func(s3 bool) *nbiCtx {
 		t.Helper()
-		nbi := &nbiCtx{lom: lom, started: started, bck: bck, ufest: ufest, buf: make([]byte, cmn.MsgpLsoBufSize), cksum: cos.NewCksumHash(cos.ChecksumCRC32C)}
+		nbi := &nbiCtx{lom: lom, started: started, bck: bck, ufest: ufest, s3: s3,
+			buf: make([]byte, cmn.MsgpLsoBufSize), cksum: cos.NewCksumHash(cos.ChecksumCRC32C)}
 		tassert.CheckFatal(t, nbi.readChunk(1, ""))
 		return nbi
 	}
+	newCtx := func() *nbiCtx { return newCtxS3(false) }
 	checkNames := func(entries, expected cmn.LsoEntries) {
 		t.Helper()
 		tassert.Fatalf(t, len(entries) == len(expected), "expected %d entries, got %d", len(expected), len(entries))
@@ -218,7 +220,7 @@ func TestNBICachedChunkRewind(t *testing.T) {
 	checkNames(nbi.entries, chunks[0])
 	msg := &apc.LsoMsg{ContinuationToken: "b", PageSize: 1}
 	lst := &cmn.LsoRes{}
-	tassert.CheckFatal(t, nbi.nextPage(msg, lst))
+	tassert.CheckFatal(t, nbi.nextPage(msg, lst, 0))
 	expected := append(cmn.LsoEntries(nil), chunks[0][2:]...)
 	expected = append(expected, chunks[1]...)
 	expected = append(expected, chunks[2][:3]...)
@@ -228,7 +230,7 @@ func TestNBICachedChunkRewind(t *testing.T) {
 
 	// proxy-selected marker can rewind into the shorter cached chunk again
 	msg.ContinuationToken = "h"
-	tassert.CheckFatal(t, nbi.nextPage(msg, lst))
+	tassert.CheckFatal(t, nbi.nextPage(msg, lst, 0))
 	expected = append(cmn.LsoEntries(nil), chunks[1][2:]...)
 	expected = append(expected, chunks[2]...)
 	checkNames(lst.Entries, expected)
@@ -236,14 +238,14 @@ func TestNBICachedChunkRewind(t *testing.T) {
 
 	// marker equal to an earlier page token must not match a stale iterator position
 	msg.ContinuationToken = "l"
-	tassert.CheckFatal(t, nbi.nextPage(msg, lst))
+	tassert.CheckFatal(t, nbi.nextPage(msg, lst, 0))
 	checkNames(lst.Entries, chunks[2][3:])
 
 	// rewind after a header skip past the end must not use stale entries
 	nbi = newCtx()
-	tassert.CheckFatal(t, nbi.nextPage(&apc.LsoMsg{StartAfter: "o"}, lst))
+	tassert.CheckFatal(t, nbi.nextPage(&apc.LsoMsg{StartAfter: "o"}, lst, 0))
 	checkNames(lst.Entries, nil)
-	tassert.CheckFatal(t, nbi.nextPage(&apc.LsoMsg{ContinuationToken: "h"}, lst))
+	tassert.CheckFatal(t, nbi.nextPage(&apc.LsoMsg{ContinuationToken: "h"}, lst, 0))
 	expected = append(cmn.LsoEntries(nil), chunks[1][2:]...)
 	expected = append(expected, chunks[2]...)
 	checkNames(lst.Entries, expected)
@@ -258,26 +260,45 @@ func TestNBICachedChunkRewind(t *testing.T) {
 	tassert.CheckFatal(t, os.Remove(path))
 
 	msg.ContinuationToken = "l"
-	err = nbi.nextPage(msg, lst)
+	err = nbi.nextPage(msg, lst, 0)
 	tassert.Fatalf(t, cos.IsNotExist(err), "expected missing chunk, got %v", err)
 	tassert.Fatalf(t, nbi.chunkNum == 2 && nbi.hdr.last == "i" && len(nbi.entries) == 0, "expected only chunk 2 header")
 
 	tassert.CheckFatal(t, os.WriteFile(path, data[:len(data)-1], cos.PermRWR))
-	err = nbi.nextPage(msg, lst)
+	err = nbi.nextPage(msg, lst, 0)
 	tassert.Fatalf(t, err != nil, "expected truncated chunk payload")
 	tassert.Fatalf(t, nbi.chunkNum == 3 && nbi.hdr.last == "o" && len(nbi.entries) == 0, "expected only chunk 3 header")
 
 	tassert.CheckFatal(t, os.WriteFile(path, data, cos.PermRWR))
-	tassert.CheckFatal(t, nbi.nextPage(msg, lst))
+	tassert.CheckFatal(t, nbi.nextPage(msg, lst, 0))
 	checkNames(lst.Entries, chunks[2][3:])
 
 	// final page exactly filled: names after "e" == minPageSize (effective page size for PageSize=1)
 	remaining := len(chunks[0][5:]) + len(chunks[1]) + len(chunks[2])
 	tassert.Fatalf(t, remaining == minPageSize, "test setup: %d names remain vs page size %d", remaining, minPageSize)
 	msg = &apc.LsoMsg{ContinuationToken: "e", PageSize: 1}
-	tassert.CheckFatal(t, nbi.nextPage(msg, lst))
+	tassert.CheckFatal(t, nbi.nextPage(msg, lst, 0))
 	tassert.Fatalf(t, len(lst.Entries) == minPageSize && lst.ContinuationToken == "", "expected full final page, got %d entries, token %q",
 		len(lst.Entries), lst.ContinuationToken)
+
+	// stop at pageBytes, not below minPageSize (S3 counts the filled atime)
+	s3atime := ufest.Created().UTC().Format(time.RFC3339)
+	esize := (&cmn.LsoEnt{Name: "a"}).MemSize()
+	for _, tc := range []struct {
+		limit int64
+		n     int
+		atime string
+	}{
+		{1, minPageSize, ""},
+		{12 * esize, 12, ""},
+		{12 * (esize + int64(len(s3atime))), 12, s3atime},
+	} {
+		nbi = newCtxS3(tc.atime != "")
+		msg = &apc.LsoMsg{PageSize: 100}
+		tassert.CheckFatal(t, nbi.nextPage(msg, lst, tc.limit))
+		tassert.Fatalf(t, len(lst.Entries) == tc.n && lst.ContinuationToken == lst.Entries[tc.n-1].Name && lst.Entries[0].Atime == tc.atime,
+			"limit %d: expected %d entries, got %d, token %q, atime %q", tc.limit, tc.n, len(lst.Entries), lst.ContinuationToken, lst.Entries[0].Atime)
+	}
 
 	// rewind past an unreadable payload using its intact header
 	mid, err := ufest.GetChunk(2)

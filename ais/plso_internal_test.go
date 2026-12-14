@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
@@ -547,8 +548,14 @@ func TestLsoRflowAbort(t *testing.T) {
 	})
 }
 
+// target calls and calls with a page byte limit
+type nbiCalls struct {
+	atomic.Int32
+	limited atomic.Int32
+}
+
 // target replies use an in-memory transport; no running cluster
-func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
+func newTestNbiContext(t *testing.T) (*lsoCtx, *nbiCalls) {
 	t.Helper()
 	p, _, smap := lsoTestNodes()
 	lsoTestSigner(t, p)
@@ -578,10 +585,13 @@ func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
 		lsmsg: &apc.LsoMsg{UUID: "Xk3nZq4i1", Flags: apc.LsNBI, Props: "name", PageSize: 2},
 	}
 	c.r.Header.Set(apc.HdrInvName, "inventory-one")
-	calls := &atomic.Int32{}
+	calls := &nbiCalls{}
 	owned := map[string][]string{"target-a": {"a", "c", "e"}, "target-b": {"b", "d", "f"}}
 	client := &http.Client{Timeout: time.Minute, Transport: lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
 		calls.Inc()
+		if r.URL.Query().Get(apc.QparamPageBytes) != "" {
+			calls.limited.Inc()
+		}
 		var amsg struct {
 			Value apc.LsoMsg `json:"value"`
 		}
@@ -828,6 +838,37 @@ func TestNbiCounters(t *testing.T) {
 	tassert.Fatalf(t, cnt.discarded.Load() == pending, "discarded=%d, expected %d", cnt.discarded.Load(), pending)
 }
 
+// one round per target with a byte limit until the entry size is known then without
+func TestNbiPageBytes(t *testing.T) {
+	c, calls := newTestNbiContext(t)
+	c.r.URL.RawQuery = apc.QparamPageBytes + "=1"
+	check := func(tag string, n, limited int32) {
+		t.Helper()
+		tassert.Fatalf(t, calls.Load() == n && calls.limited.Load() == limited, "%s: calls=%d limited=%d", tag, calls.Load(), calls.limited.Load())
+	}
+	first, err := c.lsNBI()
+	tassert.CheckFatal(t, err)
+	check("first page", 2, 2)
+
+	cached := c.p.pagecache.m[c.lsmsg.UUID]
+	cached.mu.Lock()
+	for _, target := range cached.tgts {
+		tassert.Fatalf(t, target.esize > 0, "%s: no entry size after the first refill", target.si.ID())
+		target.done, target.tok = false, target.last()
+	}
+	cached.mu.Unlock()
+	c.lsmsg.ContinuationToken, c.lsmsg.PageSize = first.ContinuationToken, 10
+	_, err = c.lsNBI()
+	tassert.CheckFatal(t, err)
+	check("measured refill", 4, 2)
+
+	c.lsmsg.ContinuationToken = "a"
+	_, err = c.lsNBI()
+	tassert.CheckFatal(t, err)
+	check("after reset", 6, 4)
+	checkPageCacheAccounting(t, &c.p.pagecache)
+}
+
 // x-list stop fails the in-flight and queued requests and discards late target replies
 func TestNbiAbort(t *testing.T) {
 	c, calls := newTestNbiContext(t)
@@ -925,7 +966,7 @@ func TestPageCacheAbortScope(t *testing.T) {
 	cached.mu.Lock()
 	cached.tgts = []*pgcT{{esize: 1024}}
 	n := pgc.abort(&xact.ArgsMsg{Kind: apc.ActList, Bck: bckA})
-	count, _, reserved, err := pgc.reserve(cached, cached.tgts, false /*optional*/)
+	count, _, _, reserved, err := pgc.reserve(cached, cached.tgts)
 	tassert.Fatalf(t, n == 1 && cmn.IsErrAborted(err) && count == 0 && reserved == 0 && pgc.reserved == 0,
 		"refill admitted after the stop: n=%d count=%d reserved=%d err=%v", n, count, reserved, err)
 	pgc.put(cached, cached.memSize())
@@ -1122,11 +1163,30 @@ func TestPageCacheLifetime(t *testing.T) {
 }
 
 // caller holds cached.mu; use deterministic memory samples for admission tests
-func reserveTestPageCache(pgc *pgc, cached *pgcXact, tgts []*pgcT) (int, int64, int64) {
+func reserveTestPageCache(pgc *pgc, cached *pgcXact, tgts []*pgcT) (int, int64, int64, int64) {
 	pgc.mu.Lock()
 	defer pgc.mu.Unlock()
 	pgc.account(cached, cached.memSize())
-	return pgc.plan(cached, tgts, mono.NanoTime(), false /*optional*/)
+	return pgc.plan(cached, tgts, mono.NanoTime())
+}
+
+// full page size with or without a measured entry size, byte limit without pointers
+func TestPageCachePageBytes(t *testing.T) {
+	pgc := newTestPageCache()
+	cached := pgc.get("page-bytes", &cmn.Bck{})
+	cached.mu.Lock()
+	dflt := int64(unsafe.Sizeof(cmn.LsoEnt{})) + pgcPtrSize
+	for _, esize := range []int64{0, 4 * dflt} {
+		cached.tgts = []*pgcT{{esize: esize}, {}}
+		count, pageSize, pageBytes, reserved := reserveTestPageCache(pgc, cached, cached.tgts)
+		tassert.Fatalf(t, count == 2 && pageSize > apc.MinNBIPageSize && pageBytes > 0 &&
+			pageBytes+pageSize*pgcPtrSize <= reserved/int64(count),
+			"esize=%d: count=%d pageSize=%d pageBytes=%d reserved=%d", esize, count, pageSize, pageBytes, reserved)
+		pgc.release(cached, reserved)
+	}
+	pgc.put(cached, cached.memSize())
+	cached.mu.Unlock()
+	checkPageCacheAccounting(t, pgc)
 }
 
 func TestPageCacheReservationsConcurrent(t *testing.T) {
@@ -1140,7 +1200,7 @@ func TestPageCacheReservationsConcurrent(t *testing.T) {
 				if len(cached.tgts) == 0 {
 					cached.tgts = []*pgcT{{esize: 1024}}
 				}
-				_, _, reserved := reserveTestPageCache(pgc, cached, cached.tgts)
+				_, _, _, reserved := reserveTestPageCache(pgc, cached, cached.tgts)
 				pgc.release(cached, reserved)
 				pgc.put(cached, cached.memSize())
 				cached.mu.Unlock()
