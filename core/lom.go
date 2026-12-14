@@ -134,9 +134,15 @@ func (lom *LOM) ObjAttrs() *cmn.ObjAttrs { return &lom.md.ObjAttrs }
 // LOM == remote-object equality check
 func (lom *LOM) CheckEq(rem cos.OAH) error { return lom.ObjAttrs().CheckEq(rem) }
 
+// replace attr-s (as opposed to merging in the PUT paths);
+// replace custom MD as well (except this object's own orig_fntl, if exists)
 func (lom *LOM) CopyAttrs(oah cos.OAH, skipCksum bool) {
-	lom.OwnCustomMD(false)
+	origFntl, hadFntl := lom.GetCustomKey(cmn.OrigFntl)
+	lom.SetCustomMD(nil) // (no need to own the map that gets replaced)
 	lom.md.ObjAttrs.CopyFrom(oah, skipCksum)
+	if hadFntl {
+		lom.md.SetCustomKey(cmn.OrigFntl, origFntl)
+	}
 }
 
 // special a) when a new version is being created b) for usage in unit tests

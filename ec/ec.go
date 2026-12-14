@@ -700,12 +700,7 @@ func (c *writeCtx) commit() error {
 			}
 			c.lom.Reset()
 		}
-		origFntl, hadFntl := c.lom.GetCustomKey(cmn.OrigFntl)
-		c.lom.SetCustomMD(nil)
-		c.lom.CopyAttrs(&c.attrs, false /*skip checksum*/)
-		if hadFntl {
-			c.lom.SetCustomKey(cmn.OrigFntl, origFntl)
-		}
+		c.lom.CopyAttrs(&c.attrs, false /*skip checksum*/) // (keeps orig_fntl)
 	}
 	if c.displace == nil {
 		return c.finalize()

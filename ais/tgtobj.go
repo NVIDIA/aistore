@@ -169,10 +169,18 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 	poi.workFQN = poi.lom.GenFQN(fs.WorkCT, fs.WorkfilePut)
 	poi.owt = cmn.OwtPut // default
 
-	// merge user-specified custom MD with the existing one, if any
+	if dpq.sys.owt != "" {
+		poi.owt.FromS(dpq.sys.owt)
+	}
+
 	oah := poi.lom.ObjAttrs()
 	_, custom := r.Header[apc.HdrObjCustomMD]
-	if custom {
+	switch {
+	case poi.owt == cmn.OwtCopy:
+		// replace, with or without source custom MD (compare w/ Copy2FQN and lom.CopyAttrs; finalize restores orig_fntl)
+		poi.lom.SetCustomMD(nil)
+	case custom:
+		// merge user-specified custom MD with the existing one, if any
 		poi.lom.OwnCustomMD(true /*rlock*/)
 	}
 	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
@@ -185,9 +193,6 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 		}
 	}
 
-	if dpq.sys.owt != "" {
-		poi.owt.FromS(dpq.sys.owt)
-	}
 	if dpq.sys.uuid != "" {
 		// resolve cluster-wide xact "behind" this PUT (promote via a single target won't show up)
 		xctn, err := xreg.GetXact(dpq.sys.uuid)
@@ -2313,7 +2318,7 @@ func (coi *coi) _chunk(t *target, lom, dst *core.LOM, dstChunkSize int64) (res x
 		return xs.CoiRes{Ecode: resp.Ecode, Err: resp.Err}
 	}
 	// preserve source version and custom metadata - same as Copy2FQN in _regular
-	// (CopyAttrs copies key by key - dst must not alias the source's CustomMD map;
+	// (CopyAttrs replaces custom MD key by key - dst must not alias the source's map;
 	// size and atime get overwritten upon completion)
 	dst.CopyAttrs(lom, true /*skip checksum: computed upon completion*/)
 
