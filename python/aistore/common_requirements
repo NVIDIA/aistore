@@ -26,3 +26,4 @@ aiofiles==25.1.0
 uvicorn==0.55.0; python_version >= "3.11"
 uvicorn==0.54.0; python_version < "3.11"
 flask==3.1.3
+spiffe==0.4.2

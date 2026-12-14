@@ -7,7 +7,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Iterator, Optional, Tuple, Type, TypeVar, Union, Dict, List
-from urllib.parse import urlparse, ParseResult, parse_qsl, unquote_to_bytes
+from urllib.parse import urlparse, urlsplit, ParseResult, parse_qsl, unquote_to_bytes
 
 import braceexpand
 import humanize
@@ -470,3 +470,22 @@ def get_object_url_components(
     original_params = dict(parse_qsl(parsed_url.query))
     out_params = {k: v for k in qparams if (v := original_params.get(k))}
     return path, out_params
+
+
+def is_plain_https_url(value: str) -> bool:
+    """Return whether a URL is HTTPS without credentials, query, or fragment."""
+    try:
+        url = urlsplit(value)
+        # Access the port to trigger urllib's deferred validation.
+        _ = url.port
+    except ValueError:
+        return False
+    return (
+        url.scheme == "https"
+        and bool(url.hostname)
+        and not any(c.isspace() for c in value)
+        and url.username is None
+        and url.password is None
+        and not url.query
+        and not url.fragment
+    )

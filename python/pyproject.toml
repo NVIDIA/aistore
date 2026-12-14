@@ -74,6 +74,9 @@ keywords = [
 ]
 
 [project.optional-dependencies]
+spiffe = [
+    "spiffe>=0.4.2,<0.5",
+]
 pytorch = [
     "torch",
     "webdataset>=0.2.100",

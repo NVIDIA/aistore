@@ -14,6 +14,14 @@ class ClientClosedError(RuntimeError):
     """Raised when an operation requires a client that has been closed."""
 
 
+class TokenExchangeError(RuntimeError):
+    """Raised when an identity lookup or token exchange fails."""
+
+
+class TokenExchangeRetryableError(TokenExchangeError):
+    """Raised when an identity lookup or token exchange may succeed on retry."""
+
+
 class APIRequestError(Exception):
     """
     Base class for errors from HTTP servers, e.g. AIS or AuthN.

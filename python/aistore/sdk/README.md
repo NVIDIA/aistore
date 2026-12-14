@@ -25,6 +25,9 @@ $ conda install aistore
 $ pip install aistore
 ```
 
+For SPIFFE Workload API identities, install the optional dependency with
+`pip install 'aistore[spiffe]'` before importing `aistore.sdk.token.spiffe`.
+
 ### Install From Source
 
 If you'd like to work with the current upstream (and don't mind the risk), install the latest master directly from GitHub:
