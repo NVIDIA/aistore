@@ -515,8 +515,8 @@ func (md *lmeta) unpack(buf []byte) error {
 			}
 			debug.Assert(len(record) == cos.SizeofI16+cos.SizeofI64, badLmeta+" #7.1")
 			flags := binary.BigEndian.Uint64(record[cos.SizeofI16:])
-			debug.Assert(flags&lmflHRW == 0, "unexpected persisted HRW bit")
-			md.flags = (md.flags & lmflHRW) | (flags &^ lmflHRW)
+			debug.Assert(flags&lmflRuntime == 0, "unexpected persisted runtime bit(s)")
+			md.flags = (md.flags & lmflHRW) | (flags &^ lmflRuntime) // (unpacked custom MD is not shared)
 			seen |= haveFlags
 		default:
 			return errors.New(badLmeta + " #101")
@@ -585,7 +585,7 @@ func (md *lmeta) pack(mdSize int64) (buf []byte) {
 	buf = _prbp(buf, b8[:], packedLid)
 
 	// flags (v2)
-	flags := md.flags &^ lmflHRW
+	flags := md.flags &^ lmflRuntime
 	binary.BigEndian.PutUint64(b8[:], flags)
 	buf = _prb(buf, b8[:], packedFlags)
 

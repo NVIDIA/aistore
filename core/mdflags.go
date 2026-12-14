@@ -30,6 +30,8 @@ type (
 	lomBID   uint64
 )
 
+// the two legacy MetaverLOM_V1 flags that borrow two bits from `lomBID` (lid)
+// (use lmeta.flags for all other flags, current and future - see e.g. lmflShardIdx)
 const (
 	lmflFntl = lomFlags(1 << iota)
 	lmflChunk
@@ -69,9 +71,16 @@ func (lid lomBID) clrlmfl(fl lomFlags) lomBID {
 //
 
 const (
-	lmflHRW      = uint64(1) << 63 // high bit: object is at HRW location (runtime-only, never persisted)
-	lmflShardIdx = uint64(1) << 0  // persisted: object has an associated shard index in ais://.sys-shardidx
+	// runtime-only
+	lmflHRW          = uint64(1) << 63 // high bit: object is at HRW location (runtime-only, never persisted)
+	lmflSharedCustom = uint64(1) << 62 // custom MD map is shared with lcache (runtime-only, never persisted)
+
+	lmflRuntime = lmflHRW | lmflSharedCustom
+
+	// on disk
+	lmflShardIdx = uint64(1) << 0 // persisted: object has an associated shard index in ais://.sys-shardidx
 )
 
-// runtime-only bits may need a (future) mask, e.g.:
-// lmflRuntimeMask = uint64(0xF) << 60 // bits 60–63
+func (md *lmeta) setlmfl(fl uint64)      { md.flags |= fl }
+func (md *lmeta) clrlmfl(fl uint64)      { md.flags &^= fl }
+func (md *lmeta) haslmfl(fl uint64) bool { return md.flags&fl != 0 }

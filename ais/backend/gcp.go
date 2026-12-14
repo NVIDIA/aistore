@@ -549,6 +549,11 @@ func (gsbp *gsbp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, or
 	}
 	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
 		wc.ContentType = v
+	} else if oreq != nil {
+		// forward user-specified default (not stored) - GCP sniffs the type when omitted
+		if v, ok := cmn.CustomKeyFromHeader(oreq.Header, cos.HdrContentType); ok {
+			wc.ContentType = v
+		}
 	}
 
 	buf, slab := gsbp.t.PageMM().Alloc()

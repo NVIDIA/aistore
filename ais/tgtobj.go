@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -168,13 +169,19 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 	poi.workFQN = poi.lom.GenFQN(fs.WorkCT, fs.WorkfilePut)
 	poi.owt = cmn.OwtPut // default
 
+	// merge user-specified custom MD with the existing one, if any
 	oah := poi.lom.ObjAttrs()
+	_, custom := r.Header[apc.HdrObjCustomMD]
+	if custom {
+		poi.lom.OwnCustomMD(true /*rlock*/)
+	}
 	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
 		return 0, err
 	}
-	if len(oah.CustomMD) != 0 {
-		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok && cmn.IsDefaultContentType(v) && !poi.lom.Bck().IsRemoteGCP() {
-			oah.DelCustomKey(cos.HdrContentType)
+	if custom {
+		// store non-default only; user-specified default resets the existing type
+		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok {
+			oah.SetContentType(v)
 		}
 	}
 
@@ -243,6 +250,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		return http.StatusInternalServerError, fmt.Errorf("%s: invalid chunk size %d", lom.Cname(), chunkSize)
 	}
 
+	lom.OwnCustomMD(!poi.locked) // ups.start and ups.complete modify custom MD
 	if uploadID, err = poi.t.ups.start(poi.oreq, lom, poi.skipBackend); err != nil {
 		if uploadID != "" {
 			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
@@ -595,6 +603,7 @@ func (poi *putOI) putRemote(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, cmn.NewErrFailedTo(poi.t, "open", poi.workFQN, err)
 	}
+	lom.OwnCustomMD(!poi.locked) // (below) and backend.PutObj() modify custom MD
 	if poi.owt == cmn.OwtPut && !lom.Bck().IsRemoteAIS() {
 		lom.ObjAttrs().DelStdCustom() // backend.PutObj() will set updated values
 	}
@@ -1211,6 +1220,9 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 		return false
 	}
 
+	if _, ok := resp.Header[apc.HdrObjCustomMD]; ok {
+		lom.OwnCustomMD(false) // RemoveMain keeps the cache entry
+	}
 	oah := lom.ObjAttrs()
 	cksumToUse, err := oah.FromHeader(resp.Header)
 	if err != nil { // unlikely
@@ -2236,7 +2248,7 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 	if poi.owt == cmn.OwtCopy {
 		// preserve src metadata when copying (vs. transforming)
 		dst.CopyVersion(lom)
-		dst.SetCustomMD(lom.GetCustomMD())
+		dst.SetCustomMD(maps.Clone(lom.GetCustomMD())) // (source is rlocked via GetROC)
 	}
 
 	ecode, err := poi.putObject()

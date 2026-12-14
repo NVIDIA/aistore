@@ -47,7 +47,7 @@ const (
 	ShardIndexLoadFailed // LoadShardIndex failed (other than stale/corrupt)
 )
 
-func (lom *LOM) HasShardIdx() bool { return lom.md.flags&lmflShardIdx != 0 }
+func (lom *LOM) HasShardIdx() bool { return lom.md.haslmfl(lmflShardIdx) }
 
 // ScanShardIndex scans the source TAR and builds its index (checking the existing one, if any, is up to the caller).
 // Caller holds source(R) or source(W); lom is loaded.
@@ -124,9 +124,9 @@ func (lom *LOM) sidx() (*sync.Map, sidxKey) {
 
 func (lom *LOM) SetShardIdx(v bool) {
 	if v {
-		lom.md.flags |= lmflShardIdx
+		lom.md.setlmfl(lmflShardIdx)
 	} else {
-		lom.md.flags &^= lmflShardIdx
+		lom.md.clrlmfl(lmflShardIdx)
 	}
 }
 

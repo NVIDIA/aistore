@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -1694,8 +1693,7 @@ func (t *target) httpobjpatch(w http.ResponseWriter, r *http.Request, apireq *ap
 		cmn.CopyReservedCust(lom.GetCustomMD() /*from*/, custom /*to*/)
 		lom.SetCustomMD(custom)
 	} else {
-		cloneMD := maps.Clone(lom.GetCustomMD()) // (CoW)
-		lom.SetCustomMD(cloneMD)
+		lom.OwnCustomMD(false /*rlock*/) // already wlocked
 		if err := lom.ObjAttrs().AddCustomMD(custom); err != nil {
 			lom.Unlock(true)
 			t.writeErrf(w, r, "%s: %v", lom.Cname(), err)

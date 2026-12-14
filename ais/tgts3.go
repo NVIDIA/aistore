@@ -384,10 +384,8 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 			return
 		}
 		op = *objAttrs
+		lom.SetCustomMD(op.GetCustomMD())
 	}
-
-	custom := op.GetCustomMD()
-	lom.SetCustomMD(custom)
 
 	// set s3 response headers
 	rsphdr := rsphdr{hdr: hdr, lom: lom, size: op.Size, s3: true, ctype: true}

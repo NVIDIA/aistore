@@ -7,6 +7,7 @@ package core
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -147,9 +148,12 @@ func (lom *LOM) CloneTo(fqn string) *LOM {
 	return clone
 }
 
+// custom MD: deep-copy unless shared with lcache (in which case, copy on write - see OwnCustomMD)
 func (lom *LOM) Clone() *LOM {
 	clone := AllocLOM("")
 	*clone = *lom
-	clone.md = lom.md
+	if !lom.md.haslmfl(lmflSharedCustom) {
+		clone.md.CustomMD = maps.Clone(lom.md.CustomMD)
+	}
 	return clone
 }

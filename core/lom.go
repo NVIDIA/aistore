@@ -128,12 +128,14 @@ func Term() {
 // LOM //
 /////////
 
+// NOTE: see below the "Custom MD ownership rules"
 func (lom *LOM) ObjAttrs() *cmn.ObjAttrs { return &lom.md.ObjAttrs }
 
 // LOM == remote-object equality check
 func (lom *LOM) CheckEq(rem cos.OAH) error { return lom.ObjAttrs().CheckEq(rem) }
 
 func (lom *LOM) CopyAttrs(oah cos.OAH, skipCksum bool) {
+	lom.OwnCustomMD(false)
 	lom.md.ObjAttrs.CopyFrom(oah, skipCksum)
 }
 
@@ -145,13 +147,13 @@ func (lom *LOM) Lsize(special ...bool) int64 {
 
 func (lom *LOM) loaded() bool { return lom.md.lid != 0 }
 
-func (md *lmeta) isHRW() bool { return md.flags&lmflHRW != 0 }
+func (md *lmeta) isHRW() bool { return md.haslmfl(lmflHRW) }
 
 func (md *lmeta) setHRW(v bool) {
 	if v {
-		md.flags |= lmflHRW
+		md.setlmfl(lmflHRW)
 	} else {
-		md.flags &^= lmflHRW
+		md.clrlmfl(lmflHRW)
 	}
 }
 
@@ -392,13 +394,53 @@ func (lom *LOM) IsChunked(special ...bool) bool { // same convention as Lsize
 	return lom.md.lid.haslmfl(lmflChunk)
 }
 
-// custom metadata
-func (lom *LOM) GetCustomMD() cos.StrKVs   { return lom.md.GetCustomMD() }
-func (lom *LOM) SetCustomMD(md cos.StrKVs) { lom.md.SetCustomMD(md) }
+// ------------------------- Custom MD ownership rules ----------------------
+// - disk reads and dirty cache loads give the LOM a private map
+// - loading from lcache - produces a shared map
+// - CoW access - via OwnCustomMD
+// - esp. notice "get" access via ObjAttrs() and GetCustomMD()
+// - using SetCustomMD and SetCustomKey - is correct and safe
+// --------------------------------------------------------------------------
+
+func (lom *LOM) GetCustomMD() cos.StrKVs { return lom.md.GetCustomMD() }
+
+// the caller passes a map that it owns (clone it otherwise)
+func (lom *LOM) SetCustomMD(md cos.StrKVs) {
+	lom.md.SetCustomMD(md)
+	lom.md.clrlmfl(lmflSharedCustom)
+}
+
+// make custom MD private before modifying it (no-op unless shared with lcache)
+// rlock requests a read lock around the clone (the caller must not hold the lock)
+func (lom *LOM) OwnCustomMD(rlock bool) {
+	if lom.md.haslmfl(lmflSharedCustom) {
+		lom._ownCustomMD(rlock)
+	}
+}
+
+func (lom *LOM) _ownCustomMD(rlock bool) {
+	if rlock {
+		lom.Lock(false)
+	}
+	lom.md.CustomMD = maps.Clone(lom.md.CustomMD)
+	if rlock {
+		lom.Unlock(false)
+	}
+	lom.md.clrlmfl(lmflSharedCustom)
+}
 
 func (lom *LOM) GetCustomKey(key string) (string, bool) { return lom.md.GetCustomKey(key) }
-func (lom *LOM) SetCustomKey(key, value string)         { lom.md.SetCustomKey(key, value) }
-func (lom *LOM) DelCustomKey(key string)                { lom.md.DelCustomKey(key) }
+
+// modify custom MD (copy on write; compare with lom.ObjAttrs() that does not)
+func (lom *LOM) SetCustomKey(key, value string) {
+	lom.OwnCustomMD(false)
+	lom.md.SetCustomKey(key, value)
+}
+
+func (lom *LOM) DelCustomKey(key string) {
+	lom.OwnCustomMD(false)
+	lom.md.DelCustomKey(key)
+}
 
 // assorted _convenient_ accessors
 func (lom *LOM) Bck() *meta.Bck                 { return &lom.bck }
@@ -664,6 +706,7 @@ lookup:
 	}
 	if cacheit {
 		debug.AssertFunc(func() bool { return lom.bid() != 0 })
+		lom.md.setlmfl(lmflSharedCustom) // (below)
 		md := lom.md
 		lcache.LoadOrStore(lom.digest, &md) // (in the unlikely case of uname collision - see also Recache)
 	}
@@ -704,6 +747,10 @@ func (lom *LOM) Recache() {
 
 	md := lom.md
 	md.cloneDirtyMaps()
+	md.setlmfl(lmflSharedCustom) // borrowed by subsequent Load (fast path)
+	if !lom.md.isDirty() {
+		lom.md.setlmfl(lmflSharedCustom) // shares its maps with lcache
+	}
 	if !ok {
 		lcache.Store(lom.digest, &md)
 		return
@@ -723,6 +770,7 @@ func (md *lmeta) cloneDirtyMaps() {
 	if md.isDirty() {
 		md.copies = maps.Clone(md.copies)
 		md.CustomMD = maps.Clone(md.CustomMD)
+		md.clrlmfl(lmflSharedCustom)
 	}
 }
 

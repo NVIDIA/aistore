@@ -1320,15 +1320,18 @@ func (lom *LOM) CompleteUfest(u *Ufest, locked bool) (err error) {
 		return err
 	}
 
+	// load the previous metadata below, without copying the incoming custom MD
+	prevLom := AllocLOM("")
+	defer FreeLOM(prevLom)
+	*prevLom = *lom
+	prevLom.SetCustomMD(nil)
 	ctx := ucmpl{
 		u:       u,
 		lom:     lom,
-		prevLom: lom.Clone(),
+		prevLom: prevLom,
 		remote:  lom.Bck().IsRemote(),
 	}
-	defer FreeLOM(ctx.prevLom)
 
-	prevLom := ctx.prevLom
 	errLoad := prevLom.Load(false /*cache it*/, true /*locked*/)
 	switch {
 	case errLoad == nil:

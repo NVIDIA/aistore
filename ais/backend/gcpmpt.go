@@ -76,6 +76,9 @@ func (gsbp *gsbp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Reques
 			apc.QparamMptUploads: []string{""},
 		}
 	}
+
+	// TODO: for auto-chunked PUT, forward an explicit default content type
+	// from the request's custom metadata, as PutObj does.
 	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
 		reqArgs.Header.Set(cos.HdrContentType, v)
 	}

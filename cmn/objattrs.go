@@ -585,6 +585,16 @@ func (oa *ObjAttrs) CustomMDFromHeader(hdr http.Header) error {
 	return nil
 }
 
+// get a single custom key from request header (see wire format above)
+func CustomKeyFromHeader(hdr http.Header, key string) (val string, exists bool) {
+	for _, kv := range hdr[apc.HdrObjCustomMD] {
+		if k, v, found := strings.Cut(kv, "="); found && k == key {
+			val, exists = v, true // (duplicate keys: last wins)
+		}
+	}
+	return val, exists
+}
+
 // FromHeaders deserializes ObjectPropsV2 from HTTP response headers.
 // Used by HeadObjectV2 API to parse selective property responses.
 func (op *ObjectPropsV2) FromHeaders(hdr http.Header, props string) error {
