@@ -6,7 +6,9 @@
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+from requests import Response
 from requests.structures import CaseInsensitiveDict
+from urllib3 import HTTPHeaderDict
 
 from aistore.sdk.const import (
     AIS_ACCESS_TIME,
@@ -28,6 +30,16 @@ from aistore.sdk.const import (
     HEADER_ETAG,
     HEADER_LAST_MODIFIED,
 )
+
+
+def get_object_headers(response: Response) -> CaseInsensitiveDict:
+    """Return a copy of the response headers with separate custom metadata fields."""
+    headers = CaseInsensitiveDict(response.headers)
+    raw = getattr(getattr(response, "raw", None), "headers", None)
+    if isinstance(raw, HTTPHeaderDict) and AIS_CUSTOM_MD in raw:
+        if headers.get(AIS_CUSTOM_MD) == raw[AIS_CUSTOM_MD]:
+            headers[AIS_CUSTOM_MD] = raw.getlist(AIS_CUSTOM_MD)
+    return headers
 
 
 @dataclass
@@ -93,8 +105,16 @@ class ObjectAttributes:
     @property
     def custom_metadata(self) -> Dict[str, str]:
         """Custom object metadata."""
-        custom_md_header = self._response_headers.get(AIS_CUSTOM_MD, "")
-        return self._parse_custom(custom_md_header) if custom_md_header else {}
+        entries = self._response_headers.get(AIS_CUSTOM_MD) or []
+        if isinstance(entries, str):
+            # Hooks and older serialized attributes can supply a combined header.
+            entries = [entry.strip() for entry in entries.split(",")]
+        metadata = {}
+        for entry in entries:
+            key, separator, value = entry.partition("=")
+            if separator:
+                metadata[key] = value
+        return metadata
 
     @property
     def present(self) -> bool:
@@ -156,12 +176,3 @@ class ObjectAttributes:
             chunk_count=self._parse_int_header(AIS_CHUNKS_COUNT),
             max_chunk_size=self._parse_int_header(AIS_CHUNKS_MAX_CHUNK_SIZE),
         )
-
-    @staticmethod
-    def _parse_custom(custom_md_header: str) -> Dict[str, str]:
-        custom_metadata = {}
-        for entry in custom_md_header.split(","):
-            parts = entry.strip().split("=", 1)
-            if len(parts) == 2:
-                custom_metadata[parts[0]] = parts[1]
-        return custom_metadata

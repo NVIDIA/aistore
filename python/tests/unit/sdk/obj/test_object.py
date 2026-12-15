@@ -17,6 +17,7 @@ from json import dumps as json_dumps
 
 from requests import Response
 from requests.structures import CaseInsensitiveDict
+from urllib3 import HTTPResponse
 from aistore.sdk.provider import Provider
 from aistore.sdk.blob_download_config import BlobDownloadConfig
 from aistore.sdk.const import (
@@ -46,6 +47,8 @@ from aistore.sdk.const import (
     HEADER_OBJECT_BLOB_WORKERS,
     HEADER_OBJECT_BLOB_READ_TIMEOUT,
     HEADER_OBJECT_BLOB_THRESHOLD,
+    AIS_CUSTOM_MD,
+    AIS_VERSION,
     AIS_LOCATION,
     AIS_MIRROR_PATHS,
     AIS_MIRROR_COPIES,
@@ -102,6 +105,25 @@ class TestObject(unittest.TestCase):
         self.assertEqual(OBJ_NAME, self.object.name)
         self.assertIsNone(self.object.props_cached)
         self.assertIsInstance(self.object.props, ObjectProps)
+
+    def test_props_with_repeated_custom_metadata(self):
+        response = self.mock_client.request.return_value
+        response.raw = HTTPResponse(headers={AIS_VERSION: "original"})
+        response.raw.headers.add(AIS_CUSTOM_MD, "places=Portland, Oregon")
+        response.raw.headers.add(AIS_CUSTOM_MD, "note=a, b=c")
+        response.headers = CaseInsensitiveDict(response.raw.headers)
+        response.headers[AIS_VERSION] = "updated"
+        response.headers[HEADER_CONTENT_LENGTH] = 5
+
+        props = self.object.props
+        self.assertEqual(
+            props.custom_metadata, {"places": "Portland, Oregon", "note": "a, b=c"}
+        )
+        self.assertEqual(props.obj_version, "updated")
+        self.assertEqual(props.size, 5)
+
+        response.headers[AIS_CUSTOM_MD] = "tag=replaced"
+        self.assertEqual(self.object.props.custom_metadata, {"tag": "replaced"})
 
     def test_head(self):
         self.assertFalse(hasattr(self.object, "head_v2"))

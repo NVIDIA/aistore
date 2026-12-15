@@ -47,7 +47,7 @@ from aistore.sdk.types import (
     BlobMsg,
 )
 from aistore.sdk.obj.object_props import ObjectProps
-from aistore.sdk.obj.object_attributes import ObjectAttributes
+from aistore.sdk.obj.object_attributes import ObjectAttributes, get_object_headers
 
 
 @dataclass
@@ -179,13 +179,10 @@ class Object:
     def _head_headers(self, props: str) -> CaseInsensitiveDict:
         params = self.query_params.copy()
         params[QPARAM_PROPS] = props if props else "name,size"
-        return CaseInsensitiveDict(
-            self._client.request(
-                HTTP_METHOD_HEAD,
-                path=self._object_path,
-                params=params,
-            ).headers
+        response = self._client.request(
+            HTTP_METHOD_HEAD, path=self._object_path, params=params
         )
+        return get_object_headers(response)
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals, too-many-branches
     # TODO: consolidate validation rules to reduce branch count

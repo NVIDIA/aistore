@@ -17,7 +17,7 @@ from aistore.sdk.obj.content_iterator import (
 from aistore.sdk.obj.object_client import ObjectClient
 from aistore.sdk.obj.obj_file.object_file import ObjectFileReader
 from aistore.sdk.const import DEFAULT_CHUNK_SIZE
-from aistore.sdk.obj.object_attributes import ObjectAttributes
+from aistore.sdk.obj.object_attributes import ObjectAttributes, get_object_headers
 
 
 class ObjectReader:
@@ -69,7 +69,7 @@ class ObjectReader:
             The response object from the request.
         """
         resp = self._object_client.get(stream=stream)
-        self._attributes = ObjectAttributes(resp.headers)
+        self._attributes = ObjectAttributes(get_object_headers(resp))
         return resp
 
     @property
