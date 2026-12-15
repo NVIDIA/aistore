@@ -17,7 +17,7 @@ from aistore.sdk.const import (
     QPARAM_ETL_NAME,
     QPARAM_PROPS,
 )
-from aistore.sdk.obj.object_attributes import ObjectAttributes
+from aistore.sdk.obj.object_attributes import ObjectAttributes, get_object_headers
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.errors import ErrObjNotFound
 
@@ -251,4 +251,4 @@ class ObjectClient:
         resp = self._request_client.request(
             HTTP_METHOD_HEAD, path=self._request_path, params=params
         )
-        return ObjectAttributes(resp.headers)
+        return ObjectAttributes(get_object_headers(resp))

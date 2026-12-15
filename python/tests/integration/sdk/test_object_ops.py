@@ -156,9 +156,15 @@ class TestObjectOps(ParallelTestBase):
     def test_set_custom_props(self):
         obj, _ = self._create_object_with_content()
 
-        metadata = {"testkey1": "one two", "testkey2": "testval2"}
+        metadata = {"testkey1": "one, two=three", "testkey2": "testval2"}
         obj.get_writer().set_custom_props(custom_metadata=metadata)
         self.assertTrue(metadata.items() <= obj.head("custom").custom_metadata.items())
+        reader = obj.get_reader()
+        self.assertTrue(metadata.items() <= reader.attributes.custom_metadata.items())
+        with reader.stream():
+            self.assertTrue(
+                metadata.items() <= reader.attributes.custom_metadata.items()
+            )
         listing = {"prefix": obj.name, "props": "name,custom"}
         (entry,) = self.bucket.list_objects(
             **listing, flags=[ListObjectFlag.CACHED]
@@ -174,7 +180,7 @@ class TestObjectOps(ParallelTestBase):
         obj.get_writer().set_custom_props(custom_metadata={"testkey3": "testval3"})
         self.assertTrue(
             {
-                "testkey1": "one two",
+                "testkey1": "one, two=three",
                 "testkey2": "testval2",
                 "testkey3": "testval3",
             }.items()

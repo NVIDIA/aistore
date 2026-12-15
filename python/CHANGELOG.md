@@ -30,6 +30,7 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 
 ### Fixed
 
+- `Object.props` and `ObjectReader.attributes` preserve commas in custom metadata values.
 - `MultipartUpload.create()` clears the previous session's parts when starting a new upload.
 - Build `Object.uname` with slash separators for object copies and direct reads.
 - Fixed importing the Python SDK on Windows.

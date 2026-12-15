@@ -89,6 +89,10 @@ class TestObjectAttributes(unittest.TestCase):
         self.assertEqual("", attributes.etag)
         self.assertIsNone(attributes.chunks)
 
+        for value in ("", None):
+            headers = CaseInsensitiveDict({"Ais-Custom-Md": value})
+            self.assertEqual(ObjectAttributes(headers).custom_metadata, {}, repr(value))
+
     def test_empty_mirror_paths_header(self):
         attributes = ObjectAttributes(CaseInsensitiveDict({"Ais-Mirror-Paths": "[]"}))
 
