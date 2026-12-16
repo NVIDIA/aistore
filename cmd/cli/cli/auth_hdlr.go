@@ -458,15 +458,12 @@ func loginUserHandler(c *cli.Context) (err error) {
 		expireIn *time.Duration
 		name     = cliAuthnUserName(c)
 		password = cliAuthnUserPassword(c, false)
-		cluID    = parseStrFlag(c, clusterTokenFlag)
 	)
 	if flagIsSet(c, expireFlag) {
 		expireIn = apc.Ptr(parseDurationFlag(c, expireFlag))
 	}
-	if cluID != "" {
-		if _, err := authn.GetRegisteredClusters(authParams, authn.CluACL{ID: cluID}); err != nil {
-			return err
-		}
+	if flagIsSet(c, clusterTokenFlag) {
+		actionWarn(c, qflprn(clusterTokenFlag)+" is deprecated and ignored (the user's roles set the cluster access of the token), and will be removed in v5.4")
 	}
 	token, err := authn.LoginUser(authParams, name, password, expireIn)
 	if err != nil {

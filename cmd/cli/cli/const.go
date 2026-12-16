@@ -1214,7 +1214,7 @@ var (
 	// auth
 	descRoleFlag      = cli.StringFlag{Name: "description,desc", Usage: "Role description"}
 	clusterRoleFlag   = cli.StringFlag{Name: "cluster", Usage: "Associate role with the specified AIS cluster"}
-	clusterTokenFlag  = cli.StringFlag{Name: "cluster", Usage: "Issue token for the cluster"}
+	clusterTokenFlag  = cli.StringFlag{Name: "cluster", Usage: "[Deprecated] ignored: the user's roles set the cluster access of the token"} // remove in v5.4
 	bucketRoleFlag    = cli.StringFlag{Name: "bucket", Usage: "Associate a role with the specified bucket"}
 	clusterFilterFlag = cli.StringFlag{
 		Name:  "cluster",

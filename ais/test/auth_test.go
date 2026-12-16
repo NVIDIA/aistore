@@ -306,6 +306,14 @@ func TestAuth(t *testing.T) {
 			bp.Token = ""
 			expectETLAccessDenied(t, bp, http.StatusUnauthorized)
 		})
+		t.Run("authn-non-admin", func(t *testing.T) {
+			userAuthBP := authBP
+			userAuthBP.Token = tok.Token
+			_, err := authn.GetRegisteredClusters(userAuthBP, authn.CluACL{ID: smap.UUID})
+			expectStatus(t, err, http.StatusUnauthorized)
+			_, err = authn.GetRole(userAuthBP, role)
+			expectStatus(t, err, http.StatusUnauthorized)
+		})
 		t.Run("revoked", func(t *testing.T) {
 			tok, err := authn.LoginUser(authBP, uid, pass, nil)
 			tassert.CheckFatal(t, err)
@@ -566,6 +574,8 @@ func TestAuthNoTokenTcode(t *testing.T) {
 		{"download-new-bucket", func() error { return downloadNoToken(t, bp, noToken) }},
 		{"evict-bucket", func() error { return api.EvictRemoteBucket(noToken, bck, false) }},
 		{"authn-list-users", func() error { _, err := authn.GetAllUsers(noTokenAuthN); return err }},
+		{"authn-list-clusters", func() error { _, err := authn.GetRegisteredClusters(noTokenAuthN, authn.CluACL{}); return err }},
+		{"authn-list-roles", func() error { _, err := authn.GetAllRoles(noTokenAuthN); return err }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) { expectNoTokenTcode(t, test.run()) })

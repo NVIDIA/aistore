@@ -474,6 +474,9 @@ func (h *hserv) httpSrvGet(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	if err := h.validateAdminPerms(w, r); err != nil {
+		return
+	}
 	var cluList *authn.RegisteredClusters
 	if len(apiItems) != 0 {
 		cid := apiItems[0]
@@ -499,6 +502,9 @@ func (h *hserv) httpSrvGet(w http.ResponseWriter, r *http.Request) {
 func (h *hserv) httpRoleGet(w http.ResponseWriter, r *http.Request) {
 	apiItems, err := parseURL(w, r, 0, apc.URLPathRoles.L)
 	if err != nil {
+		return
+	}
+	if err := h.validateAdminPerms(w, r); err != nil {
 		return
 	}
 	if len(apiItems) > 1 {
