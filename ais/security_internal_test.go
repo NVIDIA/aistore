@@ -778,7 +778,7 @@ func TestAuth_Manager_RevokedTokenList(t *testing.T) {
 
 func TestAuth_Manager_ValidateToken_Revoked(t *testing.T) {
 	// Set up a token with valid claims but revoke it, should still fail
-	token := "revoked"
+	token := "revoked-jwt"
 	tkMap := newShardedTokenMap(2)
 	tkMap.set(token, validClaim)
 	am := &authManager{
@@ -788,7 +788,8 @@ func TestAuth_Manager_ValidateToken_Revoked(t *testing.T) {
 	}
 	am.updateRevokedList(t.Context(), &tokenList{Tokens: []string{token}})
 	_, err := am.validateToken(t.Context(), token)
-	tassert.Errorf(t, errors.Is(err, tok.ErrTokenRevoked), "expected ErrTokenRevoked, got %v", err)
+	tassert.Fatalf(t, errors.Is(err, tok.ErrTokenRevoked), "expected ErrTokenRevoked, got %v", err)
+	tassert.Errorf(t, !strings.Contains(err.Error(), token), "token in error: %v", err)
 }
 
 func TestAuth_Manager_ValidateToken_CachedValid(t *testing.T) {
@@ -814,7 +815,8 @@ func TestAuth_Manager_ValidateToken_CachedExpired(t *testing.T) {
 		tokenParser:   &mockTokenParser{},
 	}
 	_, err := am.validateToken(t.Context(), token)
-	tassert.Error(t, err != nil, "Expected error when token is expired")
+	tassert.Fatal(t, err != nil, "Expected error when token is expired")
+	tassert.Errorf(t, !strings.Contains(err.Error(), token), "token in error: %v", err)
 }
 
 func TestAuth_RevokedTokensMap_CheckVersion(t *testing.T) {

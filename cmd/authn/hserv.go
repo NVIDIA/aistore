@@ -203,7 +203,7 @@ func (h *hserv) httpRevokeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	code, err := h.mgr.revokeToken(msg.Token)
 	if err != nil {
-		h.failAction(w, r, "revoke token", msg.Token, err, code)
+		h.failAction(w, r, "revoke", "token", err, code)
 	}
 }
 
@@ -331,7 +331,7 @@ func (h *hserv) getClaims(r *http.Request) (*tok.AISClaims, error) {
 	claims, err := h.mgr.validateToken(r.Context(), tokenHdr.Token)
 	if err != nil {
 		if errors.Is(err, tok.ErrInvalidToken) {
-			return nil, fmt.Errorf("not authorized (%v): %q", err, tokenHdr.Token)
+			return nil, fmt.Errorf("not authorized: %w", err)
 		}
 		return nil, err
 	}

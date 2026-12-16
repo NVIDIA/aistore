@@ -134,6 +134,18 @@ func TestHttpSrvDelete(t *testing.T) {
 	})
 }
 
+func TestAuthErrOmitsToken(t *testing.T) {
+	srv, _ := newTestHserv(t)
+
+	const token = "not-a-valid-jwt"
+	req := httptest.NewRequest(http.MethodGet, apc.URLPathUsers.S, http.NoBody)
+	req.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+token)
+	w := httptest.NewRecorder()
+	srv.userHandler(w, req)
+	tassert.Errorf(t, w.Code == http.StatusUnauthorized, "expected %d, got %d", http.StatusUnauthorized, w.Code)
+	tassert.Errorf(t, !strings.Contains(w.Body.String(), token), "token in error: %s", w.Body.String())
+}
+
 func TestHttpRoleGetSkipsNilACLs(t *testing.T) {
 	srv, adminToken := newTestHserv(t)
 

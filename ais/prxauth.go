@@ -191,7 +191,7 @@ func (a *authManager) revokedTokenList() (allRevoked *tokenList) {
 // Caches and returns decoded token claims if it is valid
 func (a *authManager) validateToken(ctx context.Context, token string) (*tok.AISClaims, error) {
 	if a.revokedTokens.contains(token) {
-		return nil, fmt.Errorf("%w [err: %w]: %s", tok.ErrInvalidToken, tok.ErrTokenRevoked, token)
+		return nil, fmt.Errorf("%w [err: %w]", tok.ErrInvalidToken, tok.ErrTokenRevoked)
 	}
 	claims, ok := a.tokenMap.getClaims(token)
 	debug.Assert(!ok || claims != nil)
@@ -202,7 +202,7 @@ func (a *authManager) validateToken(ctx context.Context, token string) (*tok.AIS
 			// - claims are immutable once cached
 			// - we only delete expired claims, never modify them
 			a.tokenMap.delete(token)
-			return nil, fmt.Errorf("%w [err: %w]: %s", tok.ErrInvalidToken, tok.ErrTokenExpired, token)
+			return nil, fmt.Errorf("%w [err: %w]", tok.ErrInvalidToken, tok.ErrTokenExpired)
 		}
 		return claims, nil
 	}
@@ -608,7 +608,7 @@ func (r *RevokedTokensMap) cleanup(ctx context.Context, tkParser tok.Parser) (al
 			// Keep tokens if error validating that's not expiration
 			// We don't want to un-revoke this token in case expected claims revert to previous
 			allRevoked.Tokens = append(allRevoked.Tokens, token)
-			nlog.Errorf("Unexpected token validation error: %v (token: %s)", err, token)
+			nlog.Errorf("Unexpected token validation error: %v", err)
 		}
 	}
 	if len(allRevoked.Tokens) == 0 {

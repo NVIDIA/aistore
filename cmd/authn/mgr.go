@@ -755,10 +755,9 @@ func (m *mgr) generateRevokedTokenList(ctx context.Context) ([]string, int, erro
 	for _, token := range tokens {
 		_, err = m.validateTokenSignature(ctx, token)
 		if err != nil {
-			nlog.Infof("removing invalid token %q due to validation error %v", token, err)
-			_, err = m.db.Delete(revokedCollection, token)
-			if err != nil {
-				nlog.Errorf("failed to delete token %q due to error %v", token, err)
+			nlog.Infof("removing invalid revoked token due to validation error %v", err)
+			if code, err := m.db.Delete(revokedCollection, token); err != nil && code != http.StatusNotFound {
+				nlog.Errorf("failed to delete invalid revoked token: %v", err)
 			}
 			continue
 		}
