@@ -258,7 +258,7 @@ func (r *XactTCO) wiDone(txnUUID string) {
 }
 
 func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
-	debug.AssertFunc(func() bool { return cos.IsValidUUID(msg.TxnUUID) }, msg.TxnUUID) // (ref050724: in re: ais/plstcx)
+	debug.AssertFunc(func() bool { return cos.IsValidUUID(msg.TxnUUID) }, msg.TxnUUID) // (ref050724: in re: ais/plso)
 
 	r.pend.mtx.Lock()
 	wi, ok := r.pend.m[msg.TxnUUID]

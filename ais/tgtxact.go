@@ -357,7 +357,7 @@ func (t *target) httpxpost(w http.ResponseWriter, r *http.Request, items []strin
 	}
 }
 
-// client: proxy (via plstcx.go)
+// client: proxy (via plso.go)
 func (t *target) continueTCO(w http.ResponseWriter, r *http.Request) {
 	amsg, err := t.readActionMsg(w, r)
 	if err != nil {

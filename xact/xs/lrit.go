@@ -38,7 +38,7 @@ import (
 
 // TODO:
 // - R-flow pagination: support all lrit jobs (evict/delete, tcobjs, archive) and create-nbi
-// - DT to partition pages by target (vs broadcast)
+// - DT without workers runs its own GETs between LISTs, and all other targets wait (use at least one worker)
 
 const (
 	lrpList = iota + 1
@@ -87,12 +87,15 @@ type (
 
 type lrpages struct {
 	parent  core.Xact
-	lrit    *lrit
+	bck     *meta.Bck
 	config  *cmn.Config
 	smap    *meta.Smap
+	asmap   *meta.Smap // active targets
 	streams *bundle.Streams
 	recvCh  chan *cmn.LsoRes
 	dt      string
+	peers   meta.Nodes
+	batches map[string]cmn.LsoEntries
 	recvMu  sync.RWMutex
 	stopCh  cos.StopCh
 	startCh cos.StopCh
@@ -292,7 +295,7 @@ func (r *lrit) _range(wi lrwi, smap *meta.Smap) error {
 	return nil
 }
 
-// (compare with ais/plstcx)
+// (compare with ais/plso)
 func (r *lrit) _prefix(wi lrwi, smap *meta.Smap) error {
 	var (
 		lst     *cmn.LsoRes
@@ -315,6 +318,8 @@ func (r *lrit) _prefix(wi lrwi, smap *meta.Smap) error {
 	)
 	if nextPage == nil {
 		nextPage = r.lsoPage
+	} else {
+		lsmsg.SetFlag(apc.LsNameOnly)
 	}
 	for !r.done() {
 		var (
@@ -389,11 +394,14 @@ func (r *lrit) do(lom *core.LOM, wi lrwi, smap *meta.Smap) (bool /*this lom done
 	}
 	// (smap != nil) to filter non-locals
 	if smap != nil {
-		_, local, err := lom.HrwTarget(smap)
+		tsi, local, err := lom.HrwTarget(smap)
 		if err != nil {
 			return false, err
 		}
 		if !local {
+			if r.pageR != nil {
+				return false, fmt.Errorf("%s: %s received %s owned by %s", r.parent.Name(), core.T.String(), lom.Cname(), tsi.StringEx())
+			}
 			return true, nil
 		}
 	}
@@ -444,20 +452,22 @@ outer:
 }
 
 // R-flow for list-range-prefix (lrit) jobs: remote prefix listed by a single designated target (DT)
-// - DT: lists remote pages and broadcasts each page to all other participants
-// - participants: receive pages in order; each keeps its own (HRW) names
+// - DT: lists remote pages, keeps its own (HRW) names, and sends each peer only the names it owns
+// - DT: sends the batches of each page before it lists the next page
+// - participants: receive their batches in order; the last batch (empty token) ends the listing
 // - lrit: plugs in via `pageR` (in place of backend.ListObjects)
 // - two-phase startup (proxy): receivers first, DT second
-// - abort on: target membership change, listing/send/receive errors
+// - abort on: target membership or bucket placement change, listing/send/receive errors
 // - bound DT startup; backend LIST and retry keep their own timeout policy
 
 var _ meta.Slistener = (*lrpages)(nil)
 
-// must be called after lrit.init and parent's InitBase
-func newLrpages(lrit *lrit, config *cmn.Config, smap *meta.Smap, dt string) (*lrpages, error) {
+// must be called after parent's InitBase
+// bck is the lrit bucket (listing and name placement)
+func newLrpages(parent core.Xact, bck *meta.Bck, config *cmn.Config, smap *meta.Smap, dt string) (*lrpages, error) {
 	p := &lrpages{
-		parent: lrit.parent,
-		lrit:   lrit,
+		parent: parent,
+		bck:    bck,
 		config: config,
 		smap:   smap,
 		dt:     dt,
@@ -476,22 +486,30 @@ func (p *lrpages) isDT() bool { return p.dt == core.T.SID() }
 func (p *lrpages) init() error {
 	p.stopCh.Init()
 	p.startCh.Init()
-	// streams have the same participants as the proxy's startup waves
-	streamsSmap := *p.smap
-	streamsSmap.Tmap = p.smap.Tmap.ActiveMap()
 	if err := transport.Handle(p.String(), p.recv); err != nil {
 		return err
 	}
 	if p.isDT() {
+		// open streams only to active targets (a peer without a receiver aborts the job)
+		asmap := *p.smap
+		asmap.Tmap = p.smap.Tmap.ActiveMap()
 		p.streams = bundle.New(transport.NewIntraDataClient(), bundle.Args{
 			Trname: p.String(),
 			Extra: &transport.Extra{
 				Config:      p.config,
-				Smap:        &streamsSmap,
+				Smap:        &asmap,
 				SbundleMult: 1,
 				Parent:      &transport.Parent{Xact: p.parent},
 			},
 		})
+		p.asmap = &asmap
+		p.peers = make(meta.Nodes, 0, len(asmap.Tmap))
+		for _, tsi := range asmap.Tmap {
+			if tsi.ID() != p.dt {
+				p.peers = append(p.peers, tsi)
+			}
+		}
+		p.batches = make(map[string]cmn.LsoEntries, len(p.peers))
 	}
 	core.T.Sowner().Listeners().Reg(p)
 	p.ListenSmapChanged()
@@ -518,6 +536,7 @@ func (p *lrpages) cleanup() {
 	p.recvMu.Lock()
 	cos.DrainAnyChan(p.recvCh)
 	p.recvMu.Unlock()
+	p.batches = nil
 }
 
 // lrit.pageR
@@ -526,18 +545,17 @@ func (p *lrpages) next(bp core.Backend, msg *apc.LsoMsg, page *cmn.LsoRes) (int,
 		return 0, p.recvNext(page)
 	}
 	if !p.started {
-		if err := p.bcast(nil); err != nil {
+		if err := p.sendStarted(); err != nil {
 			return 0, err
 		}
 		p.started = true
 	}
 	msg.UUID = p.parent.ID()
-	ecode, err := p.lrit.lsoPage(bp, msg, page)
+	ecode, err := bp.ListObjects(p.parent.BackendCtx(), p.bck, msg, page)
 	if err != nil {
 		return ecode, err
 	}
-	page.UUID = p.parent.ID()
-	return 0, p.bcast(page)
+	return 0, p.route(page)
 }
 
 // receiver: bound startup separately from backend LIST and backpressure
@@ -565,49 +583,108 @@ func (p *lrpages) recvNext(page *cmn.LsoRes) error {
 	}
 }
 
-// one encoded page in flight
-// the receive queue and lrit workers apply backpressure
-// nil page announces DT startup before the first LIST
-func (p *lrpages) bcast(page *cmn.LsoRes) error {
+// keep own names in the page, and send the others to their owners (DT)
+func (p *lrpages) route(page *cmn.LsoRes) error {
 	var (
-		sgl *memsys.SGL
-		roc cos.ReadOpenCloser
+		sid = core.T.SID()
+		j   int
 	)
-	if page != nil {
-		mm := core.T.PageMM()
-		buf, slab := mm.AllocSize(cmn.MsgpLsoBufSize)
-		sgl = mm.NewSGL(memsys.DefaultBufSize)
-		mw := msgp.NewWriterBuf(sgl, buf)
-		err := page.EncodeMsg(mw)
-		if err == nil {
-			err = mw.Flush()
-		}
-		slab.Free(buf)
+	for _, en := range page.Entries {
+		tsi, err := p.asmap.HrwObjName2T(p.bck, en.Name)
 		if err != nil {
-			sgl.Free()
 			return err
 		}
-		roc = memsys.NewReader(sgl)
+		if tid := tsi.ID(); tid != sid {
+			p.batches[tid] = append(p.batches[tid], en)
+			continue
+		}
+		page.Entries[j] = en
+		j++
 	}
+	clear(page.Entries[j:])
+	page.Entries = page.Entries[:j]
+	return p.flush(page.ContinuationToken)
+}
+
+// send the batches of one page and wait for the sends (DT)
+func (p *lrpages) flush(token string) error {
+	var (
+		sent = make(chan error, len(p.peers))
+		n    int
+	)
+	for _, tsi := range p.peers {
+		tid := tsi.ID()
+		batch := p.batches[tid]
+		if len(batch) == 0 && token != "" {
+			continue
+		}
+		page := &cmn.LsoRes{UUID: p.parent.ID(), Entries: batch, ContinuationToken: token}
+		sgl, err := p.encode(page)
+		if err != nil {
+			return err
+		}
+		clear(batch)
+		p.batches[tid] = batch[:0]
+
+		o := transport.AllocSend()
+		o.Hdr.Bck = p.parent.Bck().Clone()
+		o.Hdr.ObjName = p.parent.Name()
+		o.Hdr.ObjAttrs.Size = sgl.Len()
+		o.SentCB = func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
+			sgl.Free()
+			if err != nil {
+				p.parent.Abort(err)
+			}
+			sent <- err
+		}
+		n++
+		if err := p.streams.Send(o, memsys.NewReader(sgl), tsi); err != nil {
+			return err
+		}
+	}
+	for range n {
+		select {
+		case err := <-sent:
+			if err != nil {
+				return err
+			}
+		case <-p.parent.ChanAbort():
+			return p.parent.AbortErr()
+		}
+	}
+	return nil
+}
+
+func (*lrpages) encode(page *cmn.LsoRes) (*memsys.SGL, error) {
+	mm := core.T.PageMM()
+	buf, slab := mm.AllocSize(cmn.MsgpLsoBufSize)
+	sgl := mm.NewSGL(int64(page.Msgsize()))
+	mw := msgp.NewWriterBuf(sgl, buf)
+	err := page.EncodeMsg(mw)
+	if err == nil {
+		err = mw.Flush()
+	}
+	slab.Free(buf)
+	if err != nil {
+		sgl.Free()
+		return nil, err
+	}
+	return sgl, nil
+}
+
+func (p *lrpages) sendStarted() error {
 	sent := make(chan error, 1)
 	o := transport.AllocSend()
 	o.Hdr.Bck = p.parent.Bck().Clone()
 	o.Hdr.ObjName = p.parent.Name()
-	if page == nil {
-		o.Hdr.Opcode = transport.OpcStarted
-	} else {
-		o.Hdr.ObjAttrs.Size = sgl.Len()
-	}
+	o.Hdr.Opcode = transport.OpcStarted
 	o.SentCB = func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
-		if sgl != nil {
-			sgl.Free()
-		}
 		if err != nil {
 			p.parent.Abort(err)
 		}
 		sent <- err
 	}
-	if err := p.streams.Send(o, roc); err != nil {
+	if err := p.streams.Send(o, nil); err != nil {
 		return err
 	}
 	select {

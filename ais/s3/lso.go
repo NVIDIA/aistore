@@ -169,7 +169,7 @@ func (r *ListObjectResult) FromLsoResult(lst *cmn.LsoRes, token string) {
 //	base64url( [ver] uuid \x00 orig )
 //
 // The UUID is x-list ID - it is what makes a paged S3 listing a _single_ listing: without it
-// the proxy starts a brand-new xaction for every page (see ais/plstcx.go, `newls`).
+// the proxy starts a brand-new xaction for every page (see ais/plso.go, `newls`).
 //
 // `orig` is the original token as produced by the flow underneath;
 // on the A-flow it is an object name, on the R-flow the remote backend's own opaque string.

@@ -167,7 +167,7 @@ func newPrefetch(xargs *xreg.Args, kind string, bck *meta.Bck, args *xreg.Prefet
 		r.pebl.init(r)
 	}
 	if args.DT != "" && r.lrp == lrpPrefix {
-		if r.pages, err = newLrpages(&r.lrit, r.config, smap, args.DT); err != nil {
+		if r.pages, err = newLrpages(r, r.lrit.bck, r.config, smap, args.DT); err != nil {
 			return nil, err
 		}
 		r.lrit.pageR = r.pages.next

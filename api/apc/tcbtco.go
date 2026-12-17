@@ -84,7 +84,7 @@ type (
 	// objects are selected via ListRange. See cmn.TCOMsg for the full
 	// request that wraps this with a destination bucket.
 	TCOMsg struct {
-		TxnUUID string // Internal plstcx client transaction ID (one control message).
+		TxnUUID string // Internal transaction ID (one control message).
 		ListRange
 		TCBMsg
 	}

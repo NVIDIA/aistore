@@ -41,6 +41,9 @@ import (
 const (
 	lsoCtxStress    = 3
 	lsoCtxRetryWait = 4 * time.Second
+
+	lsoCtxBatchNames = 500 // names per page
+	lsoCtxBatchGate  = 15 * time.Second
 )
 
 // fake remote AIS behavior, per bucket
@@ -62,6 +65,7 @@ const (
 	lsoCtxSlowPrefetch         // repeated pages, object GETs block until canceled
 	lsoCtxPrefetchPages        // one object per page
 	lsoCtxRetryOnce            // first LIST returns 429
+	lsoCtxBatches              // full pages, last page ends the listing
 )
 
 type (
@@ -70,8 +74,10 @@ type (
 		mode            int
 		calls, canceled atomic.Int64
 		gets            atomic.Int64
+		stalls          atomic.Int64
 		ready           chan struct{}
 		entries         cmn.LsoEntries
+		pages           int64
 	}
 	lsoCtxRemote struct {
 		srv        *httptest.Server
@@ -79,6 +85,7 @@ type (
 		smap       meta.Smap
 		mu         sync.Mutex
 		handshakes atomic.Int64
+		nat        int
 	}
 )
 
@@ -282,8 +289,12 @@ func TestPrefetchDT(t *testing.T) {
 		{"empty-pages", lsoCtxFinalPages, lsoCtxStress + 1},
 		{"objects", lsoCtxPrefetchPages, lsoCtxStress},
 		{"generic-start", lsoCtxLastPage, 1},
+		{"batches", lsoCtxBatches, int64(4 * nat)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == lsoCtxBatches {
+				tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2})
+			}
 			b := remote.addBck(t, bp, tc.name, tc.mode)
 			var (
 				xid string
@@ -306,6 +317,13 @@ func TestPrefetchDT(t *testing.T) {
 				tassert.Fatalf(t, len(all) == 1 && all[0].IsFinished() && !all[0].IsAborted() && all[0].Err == "", "target %s: %+v", tid, all)
 			}
 			tassert.Errorf(t, b.calls.Load() == tc.calls, "expected %d backend LISTs, got %d", tc.calls, b.calls.Load())
+			if tc.mode == lsoCtxBatches {
+				total := b.pages * lsoCtxBatchNames
+				count, _, _ := snaps.ObjCounts(xid)
+				tassert.Errorf(t, count == total, "expected %d prefetched objects, got %d", total, count)
+				tassert.Errorf(t, b.gets.Load() == total, "expected %d backend GETs, got %d", total, b.gets.Load())
+				tassert.Errorf(t, b.stalls.Load() == 0, "a LIST waited %v for the GETs of the previous pages", lsoCtxBatchGate)
+			}
 			if tc.mode == lsoCtxPrefetchPages {
 				count, _, _ := snaps.ObjCounts(xid)
 				tassert.Errorf(t, count == lsoCtxStress, "expected %d prefetched objects, got %d", lsoCtxStress, count)
@@ -406,6 +424,19 @@ func TestPrefetchDT(t *testing.T) {
 			assertLsoCtxStable(t, &b.calls, int(previous), 200*time.Millisecond)
 		})
 	}
+	t.Run("maintenance", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3})
+		b := remote.addBck(t, bp, "prefetch-maintenance", lsoCtxPrefetchPages)
+		smap := tools.GetClusterMap(t, bp.URL)
+		startLsoCtxMaintenance(t, bp, smap, smap.Tmap.ActiveNodes()[0])
+
+		xid, err := api.Prefetch(bp, b.bck, &apc.PrefetchMsg{})
+		tassert.CheckFatal(t, err)
+		status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.EvictPrefetchTimeout})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, status.IsFinished() && !status.IsAborted() && status.ErrMsg == "", "prefetch did not finish cleanly: %+v", status)
+		tassert.Errorf(t, b.gets.Load() == lsoCtxStress, "expected %d backend GETs, got %d", lsoCtxStress, b.gets.Load())
+	})
 	t.Run("membership-change", func(t *testing.T) {
 		tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2})
 		b := remote.addBck(t, bp, "prefetch-membership", lsoCtxBlock)
@@ -415,21 +446,12 @@ func TestPrefetchDT(t *testing.T) {
 		smap := tools.GetClusterMap(t, bp.URL)
 		dt, err := smap.HrwTargetTask(xid)
 		tassert.CheckFatal(t, err)
-		args := &apc.ActValRmNode{SkipRebalance: true}
 		for _, tsi := range smap.Tmap.ActiveNodes() {
 			if tsi.ID() != dt.ID() {
-				args.DaemonID = tsi.ID()
+				startLsoCtxMaintenance(t, bp, smap, tsi)
 				break
 			}
 		}
-		_, err = startMaintenanceRetry(t, bp, args)
-		tassert.CheckFatal(t, err)
-		t.Cleanup(func() {
-			_, err := stopMaintenanceRetry(t, bp, args)
-			tassert.CheckError(t, err)
-			_, err = tools.WaitForClusterState(bp.URL, "restore prefetch target", smap.Version, smap.CountActivePs(), nat)
-			tassert.CheckError(t, err)
-		})
 		waitLsoCtxCount(t, &b.canceled, 1)
 		status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.EvictPrefetchTimeout})
 		tassert.CheckFatal(t, err)
@@ -504,9 +526,27 @@ func TestPrefetchListRetryPolicy(t *testing.T) {
 	}
 }
 
+// put target in maintenance and restore it on cleanup
+func startLsoCtxMaintenance(t *testing.T, bp api.BaseParams, smap *meta.Smap, tsi *meta.Snode) {
+	t.Helper()
+	args := &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true}
+	_, err := startMaintenanceRetry(t, bp, args)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		_, err := stopMaintenanceRetry(t, bp, args)
+		tassert.CheckError(t, err)
+		_, err = tools.WaitForClusterState(bp.URL, "restore prefetch target", smap.Version, smap.CountActivePs(), smap.CountActiveTs())
+		tassert.CheckError(t, err)
+	})
+	_, err = tools.WaitForClusterState(bp.URL, "put prefetch target in maintenance", smap.Version,
+		smap.CountActivePs(), smap.CountActiveTs()-1)
+	tassert.CheckFatal(t, err)
+}
+
 func attachLsoCtxRemote(t *testing.T, bp api.BaseParams, nat int) *lsoCtxRemote {
 	t.Helper()
 	remote := newLsoCtxRemote()
+	remote.nat = nat
 	alias := tools.MockRemoteAISAliasPrefix + strings.ToLower(cos.GenTie())
 	t.Cleanup(func() {
 		for _, b := range remote.bcks {
@@ -536,8 +576,11 @@ func (remote *lsoCtxRemote) addBck(t *testing.T, bp api.BaseParams, name string,
 		bck:  cmn.Bck{Name: name + "-" + strings.ToLower(cos.GenTie()), Provider: apc.AIS, Ns: cmn.Ns{UUID: remote.smap.UUID}},
 		mode: mode,
 	}
-	if mode == lsoCtxSlowPrefetch {
+	switch mode {
+	case lsoCtxSlowPrefetch:
 		b.ready = make(chan struct{})
+	case lsoCtxBatches:
+		b.pages = int64(4 * remote.nat)
 	}
 	remote.mu.Lock()
 	remote.bcks[b.bck.Name] = b
@@ -604,7 +647,7 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		b.canceled.Add(1)
 		return
 	}
-	if b.mode == lsoCtxPrefetchPages && strings.HasPrefix(r.URL.Path, apc.URLPathObjects.S+"/") {
+	if (b.mode == lsoCtxPrefetchPages || b.mode == lsoCtxBatches) && strings.HasPrefix(r.URL.Path, apc.URLPathObjects.S+"/") {
 		b.gets.Add(1)
 		_, _ = w.Write([]byte("x"))
 		return
@@ -631,6 +674,24 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			token = strconv.FormatInt(n, 10)
 		}
 		servePage(w, fmt.Sprintf("obj-%d", n), token)
+	case lsoCtxBatches:
+		want, deadline := (n-1)*lsoCtxBatchNames, time.Now().Add(lsoCtxBatchGate)
+		for b.stalls.Load() == 0 && b.gets.Load() < want && r.Context().Err() == nil {
+			if time.Now().After(deadline) {
+				b.stalls.Add(1)
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		lst := &cmn.LsoRes{Entries: make(cmn.LsoEntries, lsoCtxBatchNames)}
+		for i := range lst.Entries {
+			lst.Entries[i] = &cmn.LsoEnt{Name: fmt.Sprintf("obj-%06d", (n-1)*lsoCtxBatchNames+int64(i))}
+		}
+		if n < b.pages {
+			lst.ContinuationToken = strconv.FormatInt(n, 10)
+		}
+		w.Header().Set(cos.HdrContentType, cos.ContentMsgPack)
+		_ = msgp.Encode(w, lst)
 	case lsoCtxSlowPrefetch:
 		select {
 		case <-b.ready:
