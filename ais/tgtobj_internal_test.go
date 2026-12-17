@@ -971,7 +971,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		// Do not call Reset here: get() must reset on the miss and run cold PUT itself.
 		w := httptest.NewRecorder()
 		goi := getOI{t: mockTarget, lom: lom, w: w, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}
-		_, err = goi.getObject()
+		_, err = goi.getObject(false /*hasConds*/)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, goi.cold && bp.calls == 1, "expected exactly one cold GET, got %d backend reads", bp.calls)
 		tassert.Fatalf(t, w.Code == http.StatusOK && w.Body.String() == coldGetResetContent, "incorrect cold GET response")
@@ -993,7 +993,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		}
 		w = httptest.NewRecorder()
 		goi = getOI{t: mockTarget, lom: fresh, w: w, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}
-		_, err = goi.getObject()
+		_, err = goi.getObject(false /*hasConds*/)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, !goi.cold && bp.calls == 1, "warm GET unexpectedly contacted the backend")
 		tassert.Fatalf(t, w.Body.String() == coldGetResetContent, "incorrect warm GET response")

@@ -57,9 +57,9 @@ func (a *rsphdr) set() {
 	// 2. dialect
 	if a.s3 {
 		if a.v != nil {
-			s3.SetS3HeadersWith(a.hdr, src, *a.v)
+			s3.SetS3Headers(a.hdr, src, *a.v)
 		} else {
-			s3.SetS3Headers(a.hdr, src)
+			s3.SetS3Headers(a.hdr, src, s3.GetValidators(src))
 		}
 		return
 	}

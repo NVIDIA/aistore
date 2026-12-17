@@ -754,10 +754,10 @@ func (poi *putOI) validateCksum(c *cmn.CksumConf) (v bool) {
 // GET(object)
 //
 
-func (goi *getOI) getObject() (ecode int, err error) {
+func (goi *getOI) getObject(hasConds bool) (ecode int, err error) {
 	debug.Assert(!goi.unlocked)
 	goi.lom.Lock(false)
-	ecode, err = goi.get()
+	ecode, err = goi.get(hasConds)
 	if !goi.unlocked {
 		goi.lom.Unlock(false)
 	}
@@ -765,7 +765,7 @@ func (goi *getOI) getObject() (ecode int, err error) {
 }
 
 // is under rlock
-func (goi *getOI) get() (ecode int, err error) {
+func (goi *getOI) get(hasConds bool) (ecode int, err error) {
 	var (
 		uplock      *_uplock
 		cs          fs.CapStatus
@@ -874,7 +874,7 @@ do: // retry uplock or ec-recovery, the latter only once
 			goto do // repeat
 		}
 
-		if ecode, err = goi.coldGet(bp, config); err != nil || goi.unlocked {
+		if ecode, err = goi.coldGet(bp, config, hasConds); err != nil || goi.unlocked {
 			return ecode, err
 		}
 	}
@@ -882,7 +882,7 @@ do: // retry uplock or ec-recovery, the latter only once
 	// read locally and stream back
 fin:
 	var fqn string
-	fqn, ecode, err = goi.txfini()
+	fqn, ecode, err = goi.txfini(hasConds)
 	if err == nil {
 		err = goi.expostfacto(fqn)
 	} else if goi.retry {
@@ -934,8 +934,6 @@ func (goi *getOI) isStreamingColdGet() bool {
 		return false
 	case goi.ranges.Range != "":
 		return false
-	case goi.dpq.isS3 && s3.HasReadConds(goi.req.Header): // evaluated prior to transmitting (see txfini)
-		return false
 	case goi.lom.ValidateColdGet():
 		return false
 	case goi.lom.Bprops().Chunks.AutoEnabled():
@@ -946,7 +944,7 @@ func (goi *getOI) isStreamingColdGet() bool {
 
 // enter with the write lock; return with a read lock, or unlocked on error or after streaming
 // - user GET only (native and S3); jobs (prefetch, copy, ETL) choose their own: blob download or sequential
-func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (int, error) {
+func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config, hasConds bool) (int, error) {
 	goi.lom.SetAtimeUnix(goi.atime)
 	// zero-out prev. version custom metadata, if any
 	goi.lom.SetCustomMD(nil)
@@ -989,7 +987,8 @@ func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (int, error) {
 	}
 	goi.cold = true
 
-	if goi.isStreamingColdGet() {
+	// evaluate preconditions in txfini before transmitting
+	if !hasConds && goi.isStreamingColdGet() {
 		err := goi.coldStream(&res)
 		goi.unlocked = true
 		return 0, err
@@ -1265,7 +1264,7 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 	return false
 }
 
-func (goi *getOI) txfini() (fqn string, ecode int, err error) {
+func (goi *getOI) txfini(hasConds bool) (fqn string, ecode int, err error) {
 	var (
 		lmfh cos.LomReader
 		hrng *htrange
@@ -1273,8 +1272,13 @@ func (goi *getOI) txfini() (fqn string, ecode int, err error) {
 		lom  = goi.lom
 	)
 	// S3 preconditions: before range, and before opening
-	if dpq.isS3 && s3.HasReadConds(goi.req.Header) && s3ReadConds(goi.w, goi.req, lom) {
-		return lom.FQN, 0, nil
+	var validators *s3.Validators
+	if hasConds {
+		v := s3.GetValidators(lom)
+		if s3ReadConds(goi.w, goi.req, lom, v) {
+			return lom.FQN, 0, nil
+		}
+		validators = &v
 	}
 
 	// open
@@ -1315,11 +1319,11 @@ func (goi *getOI) txfini() (fqn string, ecode int, err error) {
 		if hrng, ecode, err = goi.rngToHeader(whdr, rsize); err != nil {
 			break
 		}
-		err = goi._txrng(fqn, lmfh, whdr, hrng)
+		err = goi._txrng(fqn, lmfh, whdr, hrng, validators)
 	case dpq.isArch():
 		err = goi._txarch(fqn, lmfh, whdr)
 	default:
-		err = goi._txreg(fqn, lmfh, whdr)
+		err = goi._txreg(fqn, lmfh, whdr, validators)
 	}
 
 	cos.Close(lmfh)
@@ -1330,7 +1334,7 @@ const (
 	checksumRangeSizeThreshold = 4 * cos.MiB // see goi._txrng
 )
 
-func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng *htrange) (err error) {
+func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng *htrange, v *s3.Validators) (err error) {
 	var (
 		r     io.Reader
 		sgl   *memsys.SGL
@@ -1357,7 +1361,7 @@ func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng 
 			}
 			return err
 		}
-		goi.setwhdr(whdr, cksum, size)
+		goi.setwhdr(whdr, cksum, size, v)
 		goi.w.WriteHeader(http.StatusPartialContent)
 
 		// note: must be LimitedReader (not SectionReader)
@@ -1375,7 +1379,7 @@ func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng 
 			return err
 		}
 	}
-	goi.setwhdr(whdr, cksum, size)
+	goi.setwhdr(whdr, cksum, size, v)
 	goi.w.WriteHeader(http.StatusPartialContent)
 
 	buf, slab := goi.t.gmm.AllocSize(_txsize(size))
@@ -1462,8 +1466,8 @@ func _txsize(size int64) int64 {
 
 // GET response header: warm, cold (both regular and streaming), and range reads
 // (cksum: range checksum, or nil for the object's own)
-func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64) {
-	rsphdr := rsphdr{hdr: whdr, lom: goi.lom, cksum: cksum, size: size, s3: goi.dpq.isS3, ctype: true}
+func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64, v *s3.Validators) {
+	rsphdr := rsphdr{hdr: whdr, lom: goi.lom, cksum: cksum, size: size, s3: goi.dpq.isS3, ctype: true, v: v}
 	rsphdr.set()
 
 	// when applicable, retire the kTLS-armed connection _after_ this response
@@ -1471,11 +1475,11 @@ func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64) {
 }
 
 // in particular, setup reader and writer and set headers
-func (goi *getOI) _txreg(fqn string, lmfh cos.LomReader, whdr http.Header) (err error) {
+func (goi *getOI) _txreg(fqn string, lmfh cos.LomReader, whdr http.Header, v *s3.Validators) (err error) {
 	// set response header
 	size := goi.lom.Lsize()
 	sendfile := goi.canSendfile(lmfh, size)
-	goi.setwhdr(whdr, goi.lom.Checksum(), size)
+	goi.setwhdr(whdr, goi.lom.Checksum(), size, v)
 
 	// stalled client vs. (rlock, open file, goroutine)
 	// TODO: range, arch, cold-stream

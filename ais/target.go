@@ -949,12 +949,13 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		thresholdStr = r.Header.Get(apc.HdrBlobThreshold)
 	)
 
-	// two special flows
-	switch {
-	case dpq.get(apc.QparamETLName) != "":
+	if dpq.get(apc.QparamETLName) != "" {
 		t.inlineETL(w, r, dpq, lom)
 		return lom, 0, nil
-	case (blobDownload || thresholdStr != "") && (!dpq.isS3 || !s3.HasReadConds(r.Header)):
+	}
+
+	hasConds := dpq.s3conds(r.Header)
+	if (blobDownload || thresholdStr != "") && !hasConds {
 		// (S3 preconditions are evaluated by regular GET prior to transmitting - see txfini)
 		if done, ecode, err := t.getBlob(w, r, dpq, lom, blobDownload, thresholdStr); done {
 			return lom, ecode, err
@@ -1002,7 +1003,7 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 	}
 
 	// do
-	if ecode, err := goi.getObject(); err != nil {
+	if ecode, err := goi.getObject(hasConds); err != nil {
 		// stats
 		vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
 		switch {

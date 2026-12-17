@@ -376,7 +376,7 @@ func (t *target) getPartMptS3(w http.ResponseWriter, r *http.Request, bck *meta.
 	}
 
 	// preconditions apply to the (whole) object - evaluate under rlock, once the part is known to exist
-	if s3.HasReadConds(r.Header) && s3ReadConds(w, r, lom) {
+	if dpq.s3conds(r.Header) && s3ReadConds(w, r, lom, s3.GetValidators(lom)) {
 		return
 	}
 

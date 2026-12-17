@@ -351,8 +351,28 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
-	exists := true
-	err = lom.Load(true /*cache it*/, false /*locked*/)
+
+	var (
+		hdr    = w.Header()
+		op     cmn.ObjAttrs
+		v      s3.Validators
+		conds  = s3.HasReadConds(r.Header)
+		exists = true
+	)
+	// with preconditions: load and read validators under rlock (same object version)
+	if conds {
+		lom.Lock(false)
+	}
+	err = lom.Load(true /*cache it*/, conds /*locked*/)
+	if err == nil {
+		op = *lom.ObjAttrs()
+		if conds {
+			v = s3.GetValidators(lom)
+		}
+	}
+	if conds {
+		lom.Unlock(false)
+	}
 	if err != nil {
 		exists = false
 		if !cos.IsNotExist(err) {
@@ -366,13 +386,7 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		}
 	}
 
-	var (
-		hdr = w.Header()
-		op  cmn.ObjAttrs
-	)
-	if exists {
-		op = *lom.ObjAttrs()
-	} else {
+	if !exists {
 		// cold HEAD
 		objAttrs, ecode, err := t.HeadCold(context.Background(), lom, r)
 		if err != nil {
@@ -385,13 +399,15 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		}
 		op = *objAttrs
 		lom.SetCustomMD(op.GetCustomMD())
+		if conds {
+			v = s3.GetValidators(lom)
+		}
 	}
 
 	// set s3 response headers
 	rsphdr := rsphdr{hdr: hdr, lom: lom, size: op.Size, s3: true, ctype: true}
-	if s3.HasReadConds(r.Header) {
-		v := s3.GetValidators(lom)
-		if s3ReadCondsWith(w, r, lom, v) {
+	if conds {
+		if s3ReadConds(w, r, lom, v) {
 			return
 		}
 		rsphdr.v = &v // respond with the validators that passed
@@ -407,16 +423,14 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 	}
 }
 
-// GET and HEAD: when a precondition does not hold, write 304 or 412 and return true
-func s3ReadConds(w http.ResponseWriter, r *http.Request, oah s3.OAH) bool {
-	return s3ReadCondsWith(w, r, oah, s3.GetValidators(oah))
-}
+// S3 request with preconditions (If-Match et al.)
+func (dpq *dpq) s3conds(rhdr http.Header) bool { return dpq.isS3 && s3.HasReadConds(rhdr) }
 
-// same as above, with validators already read (and to be used for the 200 response as well)
-func s3ReadCondsWith(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators) bool {
+// GET and HEAD: when a precondition does not hold, write 304 or 412 and return true
+func s3ReadConds(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators) bool {
 	switch s3.EvalReadConds(r.Header, v) {
 	case http.StatusNotModified:
-		s3.SetS3HeadersWith(w.Header(), oah, v)
+		s3.SetS3Headers(w.Header(), oah, v)
 		w.WriteHeader(http.StatusNotModified)
 	case http.StatusPreconditionFailed:
 		s3.WriteErr(w, r, s3.PreconditionFailed())

@@ -136,7 +136,7 @@ func (goi *getOI) coldStream(res *core.GetReaderResult) error {
 	)
 
 	// response header (same as warm GET)
-	goi.setwhdr(whdr, nil /*cksum*/, res.Size)
+	goi.setwhdr(whdr, nil /*cksum*/, res.Size, nil /*validators*/)
 
 	written, err = cos.CopyBuffer(mw, res.R, buf)
 	cmn.CloseRemote(res.R, lom, 4, cos.ModAIS)

@@ -20,6 +20,10 @@ import (
 // - order and outcomes: RFC 9110, section 13.2.2 (as Amazon S3 does)
 // - see also: conditional writes (docs/s3compat.md)
 
+// TODO:
+// - cold GET: evaluate against backend attributes prior to downloading,
+//   to keep streaming cold GET and blob download (currently disabled when preconditions are present)
+
 const errPreconditionFailed = "at least one of the preconditions you specified did not hold"
 
 // Last-Modified and (unquoted) ETag, read once per request so that the

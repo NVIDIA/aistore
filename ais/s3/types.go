@@ -177,12 +177,9 @@ var (
 	_ OAH = (*cmn.ObjAttrs)(nil)
 )
 
-// - attrs: Last-Modified, ETag, x-amz-version-id, x-amz-meta-*
+// - attrs: Last-Modified, ETag (see GetValidators), x-amz-version-id, x-amz-meta-*
 // - callers: see rsphdr
-func SetS3Headers(hdr http.Header, oah OAH) { SetS3HeadersWith(hdr, oah, GetValidators(oah)) }
-
-// same as above, with validators already read (see EvalReadConds)
-func SetS3HeadersWith(hdr http.Header, oah OAH, v Validators) {
+func SetS3Headers(hdr http.Header, oah OAH, v Validators) {
 	// 1. Last-Modified
 	if v.LastModified != "" {
 		hdr.Set(cos.HdrLastModified, v.LastModified)
