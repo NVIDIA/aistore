@@ -811,6 +811,9 @@ func (bp *ocibp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (*
 	if v, ok := h.EncodeCksum(resp.ContentMd5); ok {
 		oa.SetCustomKey(cmn.MD5ObjMD, v)
 	}
+	if mtime := resp.LastModified; mtime != nil {
+		oa.SetCustomKey(cos.HdrLastModified, fmtHdrTime(mtime.Time))
+	}
 
 	oa.Cksum = ociSetMetadata(oa, resp.OpcMeta, resp.ContentType)
 
@@ -997,6 +1000,10 @@ func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length
 		}
 		if v, ok := h.EncodeCksum(resp.ContentMd5); ok {
 			lom.SetCustomKey(cmn.MD5ObjMD, v)
+		}
+		if mtime := resp.LastModified; mtime != nil {
+			lom.SetCustomKey(cmn.LsoLastModified, fmtLsoTime(mtime.Time))
+			lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(mtime.Time))
 		}
 		expCksum := ociSetMetadata(lom.ObjAttrs(), resp.OpcMeta, resp.ContentType)
 

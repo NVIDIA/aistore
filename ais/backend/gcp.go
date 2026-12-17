@@ -467,6 +467,24 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		}
 		return res
 	}
+	// an overwrite between Attrs and NewReader can give us metadata for different bytes
+	if attrs.Generation != rc.Attrs.Generation || attrs.Metageneration != rc.Attrs.Metageneration {
+		var err error
+		attrs, err = o.Generation(rc.Attrs.Generation).Attrs(ctx)
+		switch {
+		case err == nil && attrs.Metageneration == rc.Attrs.Metageneration:
+		case err == nil || errors.Is(err, storage.ErrObjectNotExist):
+			// (not-exist: the generation being read has since been overwritten)
+			cmn.CloseRemote(rc, lom, 4, cos.ModBackend)
+			res.ErrCode = http.StatusServiceUnavailable
+			res.Err = fmt.Errorf("%s: object changed during backend GET", lom.Cname())
+			return res
+		default:
+			cmn.CloseRemote(rc, lom, 4, cos.ModBackend)
+			res.ErrCode, res.Err = gcpErrorToAISError(err, cloudBck)
+			return res
+		}
+	}
 	// custom metadata
 	lom.SetCustomKey(cmn.SourceObjMD, apc.GCP)
 	if cksumType, ok := attrs.Metadata[gcpChecksumType]; ok {
@@ -481,8 +499,8 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 	if res.ExpCksum == nil {
 		res.ExpCksum = expCksum
 	}
-	// only fan out when metadata and the GET describe the same stored bytes
-	if attrs.Generation == rc.Attrs.Generation && attrs.Metageneration == rc.Attrs.Metageneration && !rc.Attrs.Decompressed {
+	// only fan out when GET returns the stored bytes
+	if !rc.Attrs.Decompressed {
 		res.Pin.Init(apc.GCP, lom.ObjAttrs())
 	}
 

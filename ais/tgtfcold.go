@@ -8,6 +8,7 @@ package ais
 import (
 	"io"
 
+	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
@@ -105,7 +106,7 @@ func (goi *getOI) _cleanup(revert string, lmfh io.Closer, buf []byte, slab *mems
 // Streaming cold GET feature (`feat.StreamingColdGET`) puts response header on the wire _prior_
 // to finalizing in-cluster object. Use it at your own risk.
 // (under wlock)
-func (goi *getOI) coldStream(res *core.GetReaderResult) error {
+func (goi *getOI) coldStream(res *core.GetReaderResult, v *s3.Validators) error {
 	var (
 		t, lom = goi.t, goi.lom
 		revert string
@@ -136,7 +137,10 @@ func (goi *getOI) coldStream(res *core.GetReaderResult) error {
 	)
 
 	// response header (same as warm GET)
-	goi.setwhdr(whdr, nil /*cksum*/, res.Size, nil /*validators*/)
+	if v != nil {
+		v.FillMissing(lom)
+	}
+	goi.setwhdr(whdr, nil /*cksum*/, res.Size, v)
 
 	written, err = cos.CopyBuffer(mw, res.R, buf)
 	cmn.CloseRemote(res.R, lom, 4, cos.ModAIS)

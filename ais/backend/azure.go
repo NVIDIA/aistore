@@ -449,13 +449,6 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		return res
 	}
 
-	// Get checksum
-	respProps, err := client.GetProperties(ctx, nil)
-	if err != nil {
-		res.ErrCode, res.Err = azureErrorToAISError(err, cloudBck, lom.ObjName)
-		return res
-	}
-
 	// (0, 0) range indicates "whole object"
 	var opts blob.DownloadStreamOptions
 	opts.Range.Count = length
@@ -491,18 +484,24 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			lom.ObjAttrs().SetContentType(*resp.ContentType)
 		}
 		lom.SetCustomKey(cmn.SourceObjMD, apc.Azure)
-		etag, _ := h.EncodeETag(string(*respProps.ETag))
-		lom.SetCustomKey(cmn.ETag, etag)
-
-		lom.SetVersion(etag) // TODO #200224
-
-		if md5, _ := h.EncodeCksum(respProps.ContentMD5); md5 != "" {
-			lom.SetCustomKey(cmn.MD5ObjMD, md5)
-			res.ExpCksum = cos.NewCksum(cos.ChecksumMD5, md5)
+		if resp.ETag != nil {
+			if etag, ok := h.EncodeETag(string(*resp.ETag)); ok {
+				lom.SetCustomKey(cmn.ETag, etag)
+				lom.SetVersion(etag) // TODO #200224
+				res.Pin.Init(apc.Azure, lom.ObjAttrs())
+			}
 		}
-		// a changed response cannot seed parallel reads from the earlier properties
-		if resp.ETag != nil && *resp.ETag == *respProps.ETag {
-			res.Pin.Init(apc.Azure, lom.ObjAttrs())
+		if mtime := resp.LastModified; mtime != nil {
+			lom.SetCustomKey(cmn.LsoLastModified, fmtLsoTime(*mtime))
+			lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(*mtime))
+		}
+		md5 := resp.BlobContentMD5
+		if len(md5) == 0 {
+			md5 = resp.ContentMD5
+		}
+		if cksum, ok := h.EncodeCksum(md5); ok {
+			lom.SetCustomKey(cmn.MD5ObjMD, cksum)
+			res.ExpCksum = cos.NewCksum(cos.ChecksumMD5, cksum)
 		}
 	}
 

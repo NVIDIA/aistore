@@ -702,3 +702,20 @@ func TestEvalReadCondsDates(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalColdReadConds(t *testing.T) {
+	const date = "Mon, 01 Jun 2026 12:00:00 GMT"
+	rhdr := http.Header{cos.HdrIfModifiedSince: {date}}
+	v := Validators{ETag: "backend"}
+	if _, ready := EvalColdReadConds(rhdr, v); ready {
+		t.Fatal("missing Last-Modified must defer a date condition")
+	}
+	rhdr.Set(cos.HdrIfMatch, "other")
+	if status, ready := EvalColdReadConds(rhdr, v); !ready || status != http.StatusPreconditionFailed {
+		t.Fatalf("failed If-Match takes precedence, got status=%d ready=%t", status, ready)
+	}
+	rhdr.Set(cos.HdrIfMatch, v.ETag)
+	if _, ready := EvalColdReadConds(rhdr, v); ready {
+		t.Fatal("passing If-Match still needs Last-Modified for If-Modified-Since")
+	}
+}

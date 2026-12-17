@@ -21,8 +21,7 @@ import (
 // - see also: conditional writes (docs/s3compat.md)
 
 // TODO:
-// - cold GET: evaluate against backend attributes prior to downloading,
-//   to keep streaming cold GET and blob download (currently disabled when preconditions are present)
+// - blob download: evaluate prior to downloading (currently disabled when preconditions are present)
 
 const errPreconditionFailed = "at least one of the preconditions you specified did not hold"
 
@@ -40,6 +39,16 @@ func GetValidators(oah OAH) (v Validators) {
 	return v
 }
 
+// fill response validators that were unavailable before reading the object
+func (v *Validators) FillMissing(oah OAH) {
+	if v.LastModified == "" {
+		v.LastModified, v.mtime = oah.LastModifiedStr()
+	}
+	if v.ETag == "" {
+		v.ETag = oah.ETag(v.mtime, false /*allow syscall*/)
+	}
+}
+
 // parse Last-Modified only when needed (date preconditions)
 func (v *Validators) modTime() time.Time {
 	if v.mtime.IsZero() && v.LastModified != "" {
@@ -51,6 +60,25 @@ func (v *Validators) modTime() time.Time {
 func HasReadConds(rhdr http.Header) bool {
 	return hdrList(rhdr, cos.HdrIfMatch) != "" || hdrList(rhdr, cos.HdrIfNoneMatch) != "" ||
 		rhdr.Get(cos.HdrIfModifiedSince) != "" || rhdr.Get(cos.HdrIfUnmodifiedSince) != ""
+}
+
+// ready is false when the outcome depends on a validator unavailable before caching
+func EvalColdReadConds(rhdr http.Header, v Validators) (status int, ready bool) {
+	status = EvalReadConds(rhdr, v)
+	ready = v.hasCondValidator(rhdr, cos.HdrIfMatch, cos.HdrIfUnmodifiedSince) &&
+		(status == http.StatusPreconditionFailed || v.hasCondValidator(rhdr, cos.HdrIfNoneMatch, cos.HdrIfModifiedSince))
+	return status, ready
+}
+
+func (v *Validators) hasCondValidator(rhdr http.Header, etagHdr, dateHdr string) bool {
+	if list := hdrList(rhdr, etagHdr); list != "" {
+		return list == "*" || v.ETag != ""
+	}
+	if date := rhdr.Get(dateHdr); date != "" {
+		_, err := http.ParseTime(date)
+		return err != nil || !v.modTime().IsZero()
+	}
+	return true
 }
 
 // return 0 to proceed, http.StatusPreconditionFailed, or http.StatusNotModified

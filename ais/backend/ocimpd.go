@@ -47,6 +47,7 @@ type ociMPDStruct struct {
 	etag            string // initial response's unquoted ETag
 	objectSize      int64
 	nextStart       int64 // == .objectSize once all children have been launched
+	started         bool
 	closeInProgress bool
 	childList       *list.List
 }
@@ -67,7 +68,7 @@ func (r *ociReadCloser) Close() error {
 // object data. Up to bp.mpdMaxThreads such parts will be GET simultaneously and delivered (in
 // the proper sequence) via the returned io.ReadCloser (res.R).
 //
-// The initial (up to) bp.mpdMaxThreads are launched via a call to launchChildren(). Each child
+// The first Read launches the initial children via launchChildren(). Each child
 // performs their particular ranged GET and, upon completion or failure, will call launchChildren().
 // Upon return, if there are no currently executing children, we know we are launching children,
 // but note that those children remain in context in order to deliver, in sequence, the data of
@@ -138,11 +139,8 @@ func (bp *ocibp) getObjReaderViaMPD(ctx context.Context, cancel context.CancelFu
 		childList:  list.New(),
 	}
 
-	mpd.Lock()
 	mpdFirstChild.mpd = mpd
 	mpdFirstChild.le = mpd.childList.PushBack(mpdFirstChild)
-	mpd.launchChildren()
-	mpd.Unlock()
 
 	res.R = mpd
 	res.Size = objectSize
@@ -247,6 +245,10 @@ func (mpd *ociMPDStruct) Read(p []byte) (int, error) {
 	defer mpd.Unlock()
 	if err := context.Cause(mpd.ctx); err != nil {
 		return 0, err
+	}
+	if !mpd.started {
+		mpd.started = true
+		mpd.launchChildren()
 	}
 
 	le := mpd.childList.Front()

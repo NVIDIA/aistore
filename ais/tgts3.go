@@ -353,7 +353,9 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 	}
 
 	var (
-		hdr    = w.Header()
+		hdr           = w.Header()
+		resp          = rsphdr{hdr: hdr, lom: lom, s3: true, ctype: true}
+		source s3.OAH = lom
 		op     cmn.ObjAttrs
 		v      s3.Validators
 		conds  = s3.HasReadConds(r.Header)
@@ -398,21 +400,21 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 			return
 		}
 		op = *objAttrs
-		lom.SetCustomMD(op.GetCustomMD())
+		source, resp.oa = &op, &op
 		if conds {
-			v = s3.GetValidators(lom)
+			v = s3.GetValidators(source)
 		}
 	}
 
 	// set s3 response headers
-	rsphdr := rsphdr{hdr: hdr, lom: lom, size: op.Size, s3: true, ctype: true}
+	resp.size = op.Size
 	if conds {
-		if s3ReadConds(w, r, lom, v) {
+		if s3ReadConds(w, r, source, v) {
 			return
 		}
-		rsphdr.v = &v // respond with the validators that passed
+		resp.v = &v // respond with the validators that passed
 	}
-	rsphdr.set()
+	resp.set()
 
 	// - https://docs.aws.amazon.com/AmazonS3/latest/dev/UsingMetadata.html
 	// - https://docs.aws.amazon.com/AmazonS3/latest/API/RESTCommonResponseHeaders.html
@@ -428,7 +430,11 @@ func (dpq *dpq) s3conds(rhdr http.Header) bool { return dpq.isS3 && s3.HasReadCo
 
 // GET and HEAD: when a precondition does not hold, write 304 or 412 and return true
 func s3ReadConds(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators) bool {
-	switch s3.EvalReadConds(r.Header, v) {
+	return writeS3ReadCond(w, r, oah, v, s3.EvalReadConds(r.Header, v))
+}
+
+func writeS3ReadCond(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators, status int) bool {
+	switch status {
 	case http.StatusNotModified:
 		s3.SetS3Headers(w.Header(), oah, v)
 		w.WriteHeader(http.StatusNotModified)

@@ -106,7 +106,7 @@ type (
 		latestVer  bool       // QparamLatestVer || 'versioning.*_warm_get'
 		isIOErr    bool       // to count GET error as a "IO error"; see `Trunner._softErrs()`
 		rget       bool       // when reading remote source via backend.GetObjReader, scenarios including: cold-GET, copy, transform, blob
-		txerr      txerrType  // client-side transmit error, if any (see target.getObject)
+		txerr      txerrType  // client-side transmit error (one byte {client-gone, etc.} enum)
 	}
 	_uplock struct {
 		timeout time.Duration
@@ -769,12 +769,14 @@ func (goi *getOI) get(hasConds bool) (ecode int, err error) {
 	var (
 		uplock      *_uplock
 		cs          fs.CapStatus
+		validators  *s3.Validators
 		doubleCheck bool
 		retried     bool
 		cold        bool
 	)
 do: // retry uplock or ec-recovery, the latter only once
 	goi.verchanged = false
+	validators = nil
 
 	err = goi.lom.Load(true /*cache it*/, true /*locked*/)
 	if err != nil {
@@ -874,7 +876,7 @@ do: // retry uplock or ec-recovery, the latter only once
 			goto do // repeat
 		}
 
-		if ecode, err = goi.coldGet(bp, config, hasConds); err != nil || goi.unlocked {
+		if validators, ecode, err = goi.coldGet(bp, config, hasConds); err != nil || goi.unlocked {
 			return ecode, err
 		}
 	}
@@ -882,7 +884,7 @@ do: // retry uplock or ec-recovery, the latter only once
 	// read locally and stream back
 fin:
 	var fqn string
-	fqn, ecode, err = goi.txfini(hasConds)
+	fqn, ecode, err = goi.txfini(hasConds, validators)
 	if err == nil {
 		err = goi.expostfacto(fqn)
 	} else if goi.retry {
@@ -942,65 +944,105 @@ func (goi *getOI) isStreamingColdGet() bool {
 	return true
 }
 
-// enter with the write lock; return with a read lock, or unlocked on error or after streaming
+// enter with the write lock; return with a read lock for local transmission, or unlocked on error or after responding
 // - user GET only (native and S3); jobs (prefetch, copy, ETL) choose their own: blob download or sequential
-func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config, hasConds bool) (int, error) {
-	goi.lom.SetAtimeUnix(goi.atime)
+func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config, hasConds bool) (*s3.Validators, int, error) {
+	lom := goi.lom
+	lom.SetAtimeUnix(goi.atime)
 	// zero-out prev. version custom metadata, if any
-	goi.lom.SetCustomMD(nil)
+	lom.SetCustomMD(nil)
 
 	// get remote reader (compare w/ t.GetCold)
 	goi.rget = true
 	res, stopFirst := goi.coldReader(bp)
 	if stopFirst != nil {
 		defer stopFirst()
-		if res.Err == nil {
-			goi.cold = true
-			used, code, er := goi.coldRangePut(bp, &res, stopFirst)
-			switch {
-			case !used:
-			case er == nil:
-				return 0, nil
-			case cos.IsErrPreconditionFailed(er):
-				// remote object changed and nothing has been sent: refetch it sequentially
-				nlog.Warningln(goi.lom.Cname(), "changed during parallel cold GET, refetching:", er)
-				res = goi.coldRefetch(bp)
-			case core.RR.Throttle(goi.lom.Bprops(), config, code, er):
-				// ditto, when throttled by the remote backend
-				nlog.Warningln(goi.lom.Cname(), "throttled during parallel cold GET, refetching sequentially:", er)
-				res = goi.coldRefetch(bp)
-			default:
-				goi.lom.Unlock(true)
-				goi.unlocked = true
-				return code, er
+	}
+
+	for {
+		if res.Err != nil {
+			lom.Unlock(true)
+			goi.unlocked = true
+			if !cos.IsNotExist(res.Err, res.ErrCode) {
+				core.RR.Throttle(lom.Bprops(), config, res.ErrCode, res.Err)
+				nlog.Infoln(ftcg, "(read)", lom.Cname(), res.Err, res.ErrCode)
+			}
+			return nil, res.ErrCode, res.Err
+		}
+		goi.cold = true
+		var validators *s3.Validators
+		if hasConds {
+			var handled bool
+			validators, handled = goi.coldReadConds(bp, res.R, stopFirst)
+			if handled {
+				return nil, 0, nil
 			}
 		}
-	}
-	if res.Err != nil {
-		goi.lom.Unlock(true)
-		goi.unlocked = true
-		if !cos.IsNotExist(res.Err, res.ErrCode) {
-			core.RR.Throttle(goi.lom.Bprops(), config, res.ErrCode, res.Err)
-			nlog.Infoln(ftcg, "(read)", goi.lom.Cname(), res.Err, res.ErrCode)
+
+		if stopFirst != nil {
+			used, code, err := goi.coldRangePut(bp, &res, stopFirst)
+			if used {
+				switch {
+				case err == nil:
+					return validators, 0, nil
+				case cos.IsErrPreconditionFailed(err):
+					nlog.Warningln(lom.Cname(), "changed during parallel cold GET, refetching:", err)
+				case core.RR.Throttle(lom.Bprops(), config, code, err):
+					nlog.Warningln(lom.Cname(), "throttled during parallel cold GET, refetching sequentially:", err)
+				default:
+					lom.Unlock(true)
+					goi.unlocked = true
+					return nil, code, err
+				}
+				// no response has been sent; evaluate the sequential GET against its own metadata
+				res, stopFirst = goi.coldRefetch(bp), nil
+				continue
+			}
 		}
-		return res.ErrCode, res.Err
-	}
-	goi.cold = true
 
-	// evaluate preconditions in txfini before transmitting
-	if !hasConds && goi.isStreamingColdGet() {
-		err := goi.coldStream(&res)
-		goi.unlocked = true
-		return 0, err
+		if (!hasConds || validators != nil) && goi.isStreamingColdGet() {
+			err := goi.coldStream(&res, validators)
+			goi.unlocked = true
+			return nil, 0, err
+		}
+
+		// txfini evaluates any conditions that need validators derived after caching
+		code, err := goi.coldPut(&res, config)
+		if err != nil {
+			goi.unlocked = true
+		}
+		return validators, code, err
+	}
+}
+
+// check preconditions against backend metadata before reading the body
+// return:
+// - validators
+// - whether handled (reader closed, write lock released, response sent)
+func (goi *getOI) coldReadConds(bp core.Backend, reader io.ReadCloser, cancel context.CancelFunc) (v *s3.Validators, handled bool) {
+	var (
+		lom           = goi.lom
+		validators    = s3.GetValidators(lom.ObjAttrs())
+		status, ready = s3.EvalColdReadConds(goi.req.Header, validators)
+	)
+	switch {
+	case !ready:
+		return nil, false
+	case status == 0:
+		return &validators, false
 	}
 
-	// regular path
-	code, err := goi.coldPut(&res, config)
-	if err != nil {
-		goi.unlocked = true
-		return code, err
+	if cancel != nil {
+		cancel()
 	}
-	return code, nil
+	cmn.CloseRemote(reader, lom, 4, cos.ModAIS)
+	lom.Unlock(true)
+	goi.unlocked = true
+
+	writeS3ReadCond(goi.w, goi.req, lom, validators, status)
+	// backend GET without payload
+	goi.t.rgetstats(bp, lom.Bck().Cname(""), "" /*xkind*/, 0, mono.SinceNano(goi.ltime))
+	return nil, true
 }
 
 // drop the previous attempt's metadata (as in the initial cold GET) and read sequentially
@@ -1264,7 +1306,7 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 	return false
 }
 
-func (goi *getOI) txfini(hasConds bool) (fqn string, ecode int, err error) {
+func (goi *getOI) txfini(hasConds bool, validators *s3.Validators) (fqn string, ecode int, err error) {
 	var (
 		lmfh cos.LomReader
 		hrng *htrange
@@ -1272,13 +1314,16 @@ func (goi *getOI) txfini(hasConds bool) (fqn string, ecode int, err error) {
 		lom  = goi.lom
 	)
 	// S3 preconditions: before range, and before opening
-	var validators *s3.Validators
 	if hasConds {
-		v := s3.GetValidators(lom)
-		if s3ReadConds(goi.w, goi.req, lom, v) {
-			return lom.FQN, 0, nil
+		if validators == nil {
+			v := s3.GetValidators(lom)
+			if s3ReadConds(goi.w, goi.req, lom, v) {
+				return lom.FQN, 0, nil
+			}
+			validators = &v
+		} else {
+			validators.FillMissing(lom)
 		}
-		validators = &v
 	}
 
 	// open

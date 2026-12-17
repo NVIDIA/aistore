@@ -1003,6 +1003,110 @@ func TestGetObjectColdMissReset(t *testing.T) {
 	}
 }
 
+type coldCondBackend struct {
+	coldGetResetBackend
+	r    *coldCondReader
+	etag string
+}
+
+const coldCondModified = "Mon, 01 Jun 2026 12:00:00 GMT"
+
+func (bp *coldCondBackend) GetObjReader(ctx context.Context, lom *core.LOM, off, length int64, pin ...*core.ObjPin) core.GetReaderResult {
+	res := bp.coldGetResetBackend.GetObjReader(ctx, lom, off, length, pin...)
+	if res.Err == nil {
+		cmn.CloseRemote(res.R, lom, 4, cos.ModAIS)
+		res.R = bp.r
+		bp.r.fqn = lom.FQN
+		lom.SetCustomKey(cos.HdrLastModified, coldCondModified)
+		if bp.etag != "" {
+			lom.SetCustomKey(cmn.ETag, bp.etag)
+		}
+	}
+	return res
+}
+
+type coldCondReader struct {
+	*strings.Reader
+	fqn      string
+	reads    int
+	closes   int
+	streamed bool
+}
+
+func (r *coldCondReader) Read(b []byte) (int, error) {
+	if r.reads == 0 {
+		r.streamed = cos.Stat(r.fqn) == nil
+	}
+	r.reads++
+	return r.Reader.Read(b)
+}
+
+func (r *coldCondReader) Close() error {
+	r.closes++
+	return nil
+}
+
+func TestS3ColdGetPreconditions(t *testing.T) {
+	bp := &coldCondBackend{coldGetResetBackend: coldGetResetBackend{oldBMD: mockTarget.owner.bmd.get(), oldBackends: mockTarget.bps}}
+	t.Cleanup(bp.restore)
+	mockTarget.bps = backends{apc.AIS: bp}
+	bck := meta.NewBck("cold-get-conditions", apc.AIS, cmn.Ns{UUID: "remote"})
+	bmd := bp.oldBMD.clone()
+	bmd.add(bck, &cmn.Bprops{Cksum: cmn.CksumConf{Type: cos.ChecksumNone}, Features: feat.StreamingColdGET})
+	mockTarget.owner.bmd.put(bmd)
+	for _, err := range fs.CreateBucket(bck.Bucket(), false /*nilbmd*/) {
+		tassert.CheckFatal(t, err)
+	}
+
+	const etag = "backend-etag"
+	for _, tc := range []struct {
+		name, header, value, etag, byteRange string
+		status                               int
+		read, stream                         bool
+	}{
+		{"not-modified", cos.HdrIfNoneMatch, etag, etag, "", http.StatusNotModified, false, false},
+		{"precondition-failed", cos.HdrIfMatch, "other", etag, "", http.StatusPreconditionFailed, false, false},
+		{"modified-since", cos.HdrIfModifiedSince, coldCondModified, etag, "", http.StatusNotModified, false, false},
+		{"wildcard-without-etag", cos.HdrIfNoneMatch, "*", "", "", http.StatusNotModified, false, false},
+		{"stream", cos.HdrIfMatch, etag, etag, "", http.StatusOK, true, true},
+		{"range", cos.HdrIfMatch, etag, etag, "bytes=0-2", http.StatusPartialContent, true, false},
+		{"defer-missing-etag", cos.HdrIfMatch, etag, "", "", http.StatusPreconditionFailed, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bp.objName, bp.etag, bp.calls = tc.name, tc.etag, 0
+			bp.r = &coldCondReader{Reader: strings.NewReader(coldGetResetContent)}
+			lom := &core.LOM{ObjName: bp.objName}
+			req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			req.Header.Set(tc.header, tc.value)
+			req.Header.Set(cos.HdrRange, tc.byteRange)
+			w := httptest.NewRecorder()
+			lom, _, err := mockTarget.getObject(w, req, &dpq{isS3: true}, bck, lom)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, w.Code == tc.status, "status %d, want %d: %s", w.Code, tc.status, w.Body)
+			tassert.Fatalf(t, bp.calls == 1 && bp.r.closes == 1, "backend calls %d, closes %d", bp.calls, bp.r.closes)
+			tassert.Fatalf(t, (bp.r.reads > 0) == tc.read && bp.r.streamed == tc.stream,
+				"backend reads %d, streamed %t", bp.r.reads, bp.r.streamed)
+			tassert.Fatalf(t, lom.IsLocked() == apc.LockNone, "cold GET leaked the object lock")
+			tassert.Fatalf(t, (cos.Stat(lom.FQN) == nil) == tc.read, "unexpected cache state")
+			if tc.status == http.StatusPreconditionFailed {
+				return
+			}
+			tassert.Errorf(t, w.Header().Get(cos.HdrLastModified) == coldCondModified, "incorrect Last-Modified")
+			if tc.etag != "" {
+				tassert.Errorf(t, w.Header().Get(cos.HdrETag) == cmn.QuoteETag(tc.etag), "incorrect ETag")
+			}
+			switch tc.status {
+			case http.StatusOK:
+				tassert.Errorf(t, w.Body.String() == coldGetResetContent, "incorrect response body")
+			case http.StatusPartialContent:
+				tassert.Errorf(t, w.Body.String() == coldGetResetContent[:3], "incorrect range body")
+			case http.StatusNotModified:
+				tassert.Errorf(t, w.Body.Len() == 0, "304 included a response body")
+			}
+		})
+	}
+}
+
 //
 // GET transmit error classification
 //
