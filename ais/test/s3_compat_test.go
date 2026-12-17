@@ -1940,25 +1940,46 @@ func TestS3MultipartErrorHandling(t *testing.T) {
 		Credentials:  getS3Credentials(t),
 	})
 
-	// Call UploadPart with invalid upload ID
-	_, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
-		Bucket:        aws.String(bck.Name),
-		Key:           aws.String("test-object"),
-		PartNumber:    aws.Int32(1),
-		UploadId:      aws.String("invalid-upload-id"),
-		Body:          strings.NewReader(testData),
-		ContentLength: aws.Int64(int64(len(testData))),
-	})
+	// invalid upload IDs, including a long one with dots (see ais/tgtmpt.go ufestID)
+	for _, uploadID := range []string{"invalid-upload-id", strings.Repeat("Ab3.x_Z-9", 29)[:255]} {
+		_, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
+			Bucket:        aws.String(bck.Name),
+			Key:           aws.String("test-object"),
+			PartNumber:    aws.Int32(1),
+			UploadId:      aws.String(uploadID),
+			Body:          strings.NewReader(testData),
+			ContentLength: aws.Int64(int64(len(testData))),
+		})
+		checkNoSuchUpload(t, "upload-part", uploadID, err)
 
-	// Check that the error code is NoSuchUpload
+		_, err = s3Client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+			Bucket:   aws.String(bck.Name),
+			Key:      aws.String("test-object"),
+			UploadId: aws.String(uploadID),
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: aws.String("etag")}},
+			},
+		})
+		checkNoSuchUpload(t, "complete", uploadID, err)
+
+		_, err = s3Client.AbortMultipartUpload(t.Context(), &s3.AbortMultipartUploadInput{
+			Bucket:   aws.String(bck.Name),
+			Key:      aws.String("test-object"),
+			UploadId: aws.String(uploadID),
+		})
+		checkNoSuchUpload(t, "abort", uploadID, err)
+	}
+}
+
+func checkNoSuchUpload(t *testing.T, op, uploadID string, err error) {
+	t.Helper()
 	var s3Err smithy.APIError
 	tassert.Errorf(t, errors.As(err, &s3Err) && s3Err.ErrorCode() == "NoSuchUpload",
-		"expected NoSuchUpload error, got: %v", err)
+		"%s [len(upload ID)=%d]: expected NoSuchUpload error, got: %v", op, len(uploadID), err)
 
-	// Check that the status code is 404
 	var httpErr *smithyhttp.ResponseError
-	tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == 404,
-		"expected HTTP 404, got: %v", err)
+	tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusNotFound,
+		"%s [len(upload ID)=%d]: expected HTTP 404, got: %v", op, len(uploadID), err)
 }
 
 func TestS3MultipartUploadObjectBinding(t *testing.T) {

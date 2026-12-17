@@ -44,23 +44,6 @@ func ParseMptMaxUploads(value string) (int, error) {
 	return maxUploads, nil
 }
 
-func ListUploads(all []*core.Ufest, params ListMptUploadsParams) *ListMptUploadsResult {
-	results := make([]UploadInfoResult, 0, len(all))
-
-	// filter by bucket
-	for _, manifest := range all {
-		lom := manifest.Lom()
-		if params.BckName == "" || lom.Bck().Name == params.BckName {
-			results = append(results, UploadInfoResult{
-				Key:       lom.ObjName,
-				UploadID:  manifest.ID(),
-				Initiated: manifest.Created(),
-			})
-		}
-	}
-	return PageUploads(results, params)
-}
-
 // PageUploads merges target-local multipart upload listings and applies S3
 // filtering and pagination to the cluster-wide result.
 func PageUploads(results []UploadInfoResult, params ListMptUploadsParams) *ListMptUploadsResult {

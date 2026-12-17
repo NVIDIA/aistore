@@ -400,6 +400,13 @@ func (lom *LOM) IsChunked(special ...bool) bool { // same convention as Lsize
 	return lom.md.lid.haslmfl(lmflChunk)
 }
 
+// the manifest was created for this object
+// see also: lom.CompleteUfest (core/ufest)
+func (lom *LOM) Has(u *Ufest) bool {
+	return u.lom.ObjName == lom.ObjName &&
+		u.lom.Bck().Equal(lom.Bck(), true /*same BID*/, true /*same backend*/)
+}
+
 // ------------------------- Custom MD ownership rules ----------------------
 // - disk reads and dirty cache loads give the LOM a private map
 // - loading from lcache - produces a shared map

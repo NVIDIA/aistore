@@ -258,7 +258,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 	lom.OwnCustomMD(!poi.locked) // ups.start and ups.complete modify custom MD
 	if uploadID, err = poi.t.ups.start(poi.oreq, lom, poi.skipBackend); err != nil {
 		if uploadID != "" {
-			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
+			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 		}
 		return http.StatusInternalServerError, err
 	}
@@ -292,7 +292,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		}
 		etag, ec, er := poi.t.ups.putPart(&args)
 		if er != nil {
-			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
+			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 			return ec, er
 		}
 
@@ -321,7 +321,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 	}
 	_, ecode, err = poi.t.ups.complete(&cargs)
 	if err != nil && !cargs.uploadClosed {
-		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
+		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 	}
 	return ecode, err
 }

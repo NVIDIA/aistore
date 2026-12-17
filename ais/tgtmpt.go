@@ -7,6 +7,8 @@ package ais
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,10 +31,13 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
+
+	onexxh "github.com/OneOfOne/xxhash"
 )
 
 const (
 	iniCapUploads = 8
+	prefixUfestID = "~mpt-"
 )
 
 type (
@@ -41,7 +47,7 @@ type (
 	}
 	ups struct {
 		t *target
-		m map[string]up
+		m map[string]up // keyed by the client-facing upload ID
 		sync.RWMutex
 	}
 	partArgs struct {
@@ -81,8 +87,26 @@ type (
 	}
 )
 
+// map client-facing upload ID to chunk-manifest ID:
+// - return the upload ID as is when valid and dot-free (all AIS-generated IDs)
+// - otherwise (e.g., Amazon S3 IDs: too long, may contain dots) return prefix + hex(xxhash)
+func ufestID(uploadID string) string {
+	if !strings.HasPrefix(uploadID, prefixUfestID) && strings.IndexByte(uploadID, '.') < 0 &&
+		cos.ValidateManifestID(uploadID) == nil {
+		return uploadID
+	}
+	var (
+		buf [len(prefixUfestID) + 2*cos.SizeofI64]byte
+		b8  [cos.SizeofI64]byte
+	)
+	binary.BigEndian.PutUint64(b8[:], onexxh.Checksum64S(cos.UnsafeB(uploadID), cos.MLCG32))
+	copy(buf[:], prefixUfestID)
+	hex.Encode(buf[len(prefixUfestID):], b8[:])
+	return string(buf[:])
+}
+
 func (ups *ups) init(id string, lom *core.LOM) error {
-	manifest, err := core.NewUfest(id, lom, false /*must-exist*/)
+	manifest, err := core.NewUfest(ufestID(id), lom, false /*must-exist*/)
 	if err != nil {
 		return err
 	}
@@ -91,9 +115,6 @@ func (ups *ups) init(id string, lom *core.LOM) error {
 	// snapshot the initiating LOM, including encoded remote metadata (see _start)
 	metadata := maps.Clone(lom.GetCustomMD())
 	ups.Lock()
-	if ups.m == nil {
-		ups.m = make(map[string]up, iniCapUploads)
-	}
 	err = ups._add(id, manifest, metadata)
 	ups.Unlock()
 	return err
@@ -105,6 +126,9 @@ func (ups *ups) _add(id string, manifest *core.Ufest, metadata map[string]string
 		err = fmt.Errorf("duplicated upload ID: %q", id)
 		debug.AssertNoErr(err)
 		return
+	}
+	if ups.m == nil {
+		ups.m = make(map[string]up, iniCapUploads)
 	}
 	ups.m[id] = up{manifest, metadata}
 	return
@@ -123,8 +147,7 @@ func (ups *ups) get(id string, lom *core.LOM) (manifest *core.Ufest, metadata ma
 	ups.RUnlock()
 	if ok {
 		manifest = up.u
-		debug.AssertFunc(func() bool { return id == manifest.ID() })
-		if !manifest.BelongsTo(lom) {
+		if !lom.Has(manifest) {
 			return nil, nil
 		}
 		return manifest, up.metadata
@@ -132,43 +155,54 @@ func (ups *ups) get(id string, lom *core.LOM) (manifest *core.Ufest, metadata ma
 	if !lom.IsFeatureSet(feat.ResumeInterruptedMPU) {
 		return
 	}
-	manifest, _ = ups.loadPartial(id, lom, true)
+	manifest, _ = ups.loadPartial(id, lom)
 	return
 }
 
-// NOTE: must be called with ups and lom both unlocked
-func (ups *ups) loadPartial(id string, lom *core.LOM, add bool) (manifest *core.Ufest, err error) {
-	debug.Func(func() { debug.Assert(lom.IsLocked() == apc.LockNone, "expecting not locked: ", lom.Cname()) })
-
-	manifest, err = core.NewUfest(id, lom, true /*must-exist*/)
-	if err != nil {
-		return nil, err
-	}
-
+// load and register a partial manifest
+// - call without holding the upload registry or lom lock
+func (ups *ups) loadPartial(id string, lom *core.LOM) (*core.Ufest, error) {
 	lom.Lock(false)
 	defer lom.Unlock(false)
-	if err = manifest.LoadPartial(lom); err != nil {
-		return nil, err
-	}
+	manifest, err := _loadPartial(id, lom)
 
-	if add {
-		ups.Lock()
-		if _, ok := ups.m[id]; !ok {
-			ups._add(id, manifest, nil /*start-mpt metadata not persisted*/)
+	ups.Lock()
+	up, ok := ups.m[id]
+	if !ok && err == nil {
+		ups._add(id, manifest, nil /*start-mpt metadata not persisted*/)
+	}
+	ups.Unlock()
+	if ok {
+		// another request registered the upload while we were loading it
+		if !lom.Has(up.u) {
+			return nil, cos.NewErrNotFound(lom, id)
 		}
-		ups.Unlock()
+		return up.u, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	return manifest, nil
 }
 
-func (ups *ups) toSlice() (all []*core.Ufest) {
-	ups.RLock()
-	all = make([]*core.Ufest, 0, len(ups.m))
-	for _, up := range ups.m {
-		all = append(all, up.u)
+// NOTE: must be called with lom locked
+func _loadPartial(id string, lom *core.LOM) (*core.Ufest, error) {
+	manifest, err := core.NewUfest(ufestID(id), lom, true /*must-exist*/)
+	if err != nil {
+		return nil, err
 	}
-	ups.RUnlock()
-	return
+	err = manifest.LoadPartial(lom)
+	if cos.IsNotExist(err) && strings.IndexByte(id, '.') >= 0 {
+		// fallback: an older (dotted) partial manifest on disk
+		if legacy, e := core.NewUfest(id, lom, true /*must-exist*/); e == nil {
+			manifest = legacy
+			err = manifest.LoadPartial(lom)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return manifest, nil
 }
 
 func (ups *ups) del(id string) {
@@ -277,6 +311,9 @@ func (ups *ups) start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadI
 	uploadID, err = ups._start(r, lom, skipBackend)
 	if err != nil {
 		return
+	}
+	if uploadID == "" {
+		return "", errors.New("backend returned an empty multipart upload ID")
 	}
 	return uploadID, ups.init(uploadID, lom)
 }
@@ -615,11 +652,13 @@ func (ups *ups) _completeRemote(r *http.Request, lom *core.LOM, uploadID string,
 // MPU callers retain local state on backend failure (to maybe retry)
 // internal PUT/copy:
 // - `force` - proceed to abort locally even if backend abort fails
-func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string, force, skipBackend bool) (int, error) {
-	if err := cos.ValidateManifestID(uploadID); err != nil {
-		return http.StatusBadRequest, err
+// - `locked` - caller already holds the lom write lock
+func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string, force, skipBackend, locked bool) (int, error) {
+	if uploadID == "" {
+		return http.StatusBadRequest, errors.New("empty multipart upload ID")
 	}
-	if lom.Bck().IsRemote() && !skipBackend {
+	remote := lom.Bck().IsRemote() && !skipBackend
+	if remote {
 		ctx := mptRequestContext(r)
 		if force {
 			// Preserve best-effort internal cleanup after request cancellation.
@@ -628,7 +667,7 @@ func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string, force, sk
 		ecode, err := ups.t.Backend(lom.Bck()).AbortMpt(ctx, lom, r, uploadID)
 
 		if force || err == nil || ecode == http.StatusNotFound {
-			if e := ups._abort(uploadID, lom); e != nil && !cos.IsNotExist(e) {
+			if e := ups._abort(uploadID, lom, locked); e != nil && !cos.IsNotExist(e) {
 				nlog.Warningln("failed to abort: [", uploadID, lom.Cname(), e, "]")
 			}
 		}
@@ -638,7 +677,7 @@ func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string, force, sk
 		return ecode, err
 	}
 
-	if err := ups._abort(uploadID, lom); err != nil {
+	if err := ups._abort(uploadID, lom, locked); err != nil {
 		if cos.IsNotExist(err) {
 			return http.StatusNotFound, err
 		}
@@ -650,29 +689,33 @@ func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string, force, sk
 	return 0, nil
 }
 
-func (ups *ups) _abort(id string, lom *core.LOM) error {
-	var (
-		manifest *core.Ufest
-	)
+func (ups *ups) _abort(id string, lom *core.LOM, locked bool) error {
+	// exclude partial reload from registry removal through disk cleanup
+	if !locked {
+		lom.Lock(true)
+		defer lom.Unlock(true)
+	}
+	debug.Func(func() { debug.Assert(lom.IsLocked() == apc.LockWrite, lom.Cname()) })
+
 	ups.Lock()
 	up, ok := ups.m[id]
-	if !ok {
+	if ok && !lom.Has(up.u) {
 		ups.Unlock()
-		m, err := ups.loadPartial(id, lom, false /*add*/)
-		if err != nil {
+		return cos.NewErrNotFound(lom, id)
+	}
+	delete(ups.m, id)
+	ups.Unlock()
+
+	manifest := up.u
+	if !ok {
+		var err error
+		if manifest, err = _loadPartial(id, lom); err != nil {
 			return err // may be a wrapped NotFound
 		}
-		manifest = m
-	} else {
-		manifest = up.u
-		if !manifest.BelongsTo(lom) {
-			ups.Unlock()
-			return cos.NewErrNotFound(lom, id)
-		}
-		delete(ups.m, id)
-		ups.Unlock()
 	}
-
+	if manifest.Completed() {
+		return cos.NewErrNotFound(lom, id)
+	}
 	manifest.Abort(lom)
 	return nil
 }

@@ -33,46 +33,25 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
-// The `Ufest` structure (below) is the persistent manifest for a chunked object.
-// It records an ordered list of chunks (`Uchunk`) with their respective sizes,
-// paths, checksums, and optional S3-compat fields (MD5/ETag).
+// persistent manifest for a chunked object: ordered chunks with sizes, paths,
+// checksums, and optional S3 MD5s and ETags
 //
-// Like all persistent metadata in AIStore, each manifest is meta-versioned
-// and checksummed (with the checksum written last). On disk, manifests are
-// also lz4-compressed (in memory they, of course, remain uncompressed).
+// on disk: versioned, LZ4-compressed metadata with a trailing checksum
 //
-// Lifecycle:
-//   * Partial manifests are created during upload and checkpointed every N
-//     chunks (configurable). Multiple parallel uploads are supported, each with
-//     its own manifest ID.
-//   * Once all chunks are present, `CompleteUfest()` atomically finalizes the
-//     manifest, marks the LOM as chunked, and persists the association.
-//   * At any time there is only one "completed" manifest per object. Old
-//     manifests and orphaned chunks are cleaned up automatically (or by
-//     CLI `space-cleanup`).
+// lifecycle:
+// - each upload has its own partial manifest, checkpointed at the configured interval
+// - completion requires parts 1 through count and publishes one completed manifest per object
+// - parts can arrive out of order, and the latest copy of a part number wins
+// - old manifests and orphaned chunks are eligible for space cleanup
 //
-// Chunks:
-//   * Strong numbering (numbered chunks can be added in any order)
-//   * No limit on number of chunks (maximum size is 5GiB).
-//   * Whole-object checksum and S3 multipart ETag derivable from chunks.
-//   * Chunked and monolithic formats are transparently interchangeable for
-//     reads, including range reads and archive reads.
+// chunks:
+// - up to MaxChunkCount parts, with a configured chunk size capped at 5 GiB
+// - whole-object checksum and S3 multipart ETag can be computed from part metadata
+// - chunked and monolithic objects support the same reads, including ranges and archives
 //
-// Completion:
-//   * Completion rules follow S3 semantics with one clarification: we require
-//     the complete `[1..count]` set to finalize.
-//   * Chunks (a.k.a., parts) may arrive **unordered**; duplicates are tolerated,
-//     and the most recent copy of a given `partNumber` (chunk number) wins.
-//   * Partial completion is rejected.
-//
-// Concurrency / locking:
-//   * Each manifest instance has its own binary mutex (not RW), used to facilitate
-//     concurrent access vs internal state changes.
-//   * LOM locks are always outermost; manifest locks nest inside. For example,
-//     `CompleteUfest` =>  `storeCompleted` holds object wlock, then manifest mutex.
-//   * Readers (`UfestReader` below) and writers coordinate via these locks.
-//
-// See methods: Add(), StorePartial(), LoadCompleted(), NewUfestReader().
+// locking:
+// - each manifest has its own mutex
+// - acquire the LOM lock before the manifest mutex when both are needed
 //
 // TODO: add stats counters; (eventually) remove debug.AssertFunc, (try-lock + err-busy)
 
@@ -82,23 +61,23 @@ const (
 
 const (
 	iniChunksCap = 32
-	// MaxChunkCount is the maximum number of chunks allowed per object (limited by uint16 chunk numbering)
+	// maximum number of chunks per object
 	MaxChunkCount = 9999
 )
 
 const (
 	sizeStore = memsys.MaxPageSlabSize // SGL buffer sizing for store
 
-	// Estimated worst-case packed size per chunk:
-	// - Fixed fields: 8 (size) + 2 (num) + 2 (flags) = 12 bytes
-	// - Path: 2 + 256 (very long object/bucket names) = 258 bytes
-	// - Checksum: 2+6 (type) + 2+128 (sha512 hex) = 138 bytes
+	// estimated packed size per chunk:
+	// - fixed fields: 8 (size) + 2 (num) + 2 (flags) = 12 bytes
+	// - path: 2 + 256 (long object/bucket names) = 258 bytes
+	// - checksum: 2+6 (type) + 2+128 (SHA-512 hex) = 138 bytes
 	// - MD5: 2 + 16 = 18 bytes
 	// - ETag: 2 + 100 (complex S3 multipart) = 102 bytes
-	// Total per chunk: ~512 bytes
+	// total per chunk: ~512 bytes
 	estPackedChunkSize = 512
 
-	// Buffer size for manifest load: must fit MaxChunkCount chunks
+	// load buffer for MaxChunkCount chunks
 	sizeLoad = MaxChunkCount * estPackedChunkSize
 )
 
@@ -200,36 +179,33 @@ func (u *Ufest) ID() string         { return u.id }
 func (u *Ufest) Lock()   { u.mu.Lock() }
 func (u *Ufest) Unlock() { u.mu.Unlock() }
 
-// Streaming checksum methods (for in-order part arrival optimization)
+// streaming checksum for in-order parts
 
-// InitStreamingChecksum initializes the streaming checksum with the given type.
-// Must be called before the first part is added.
+// initialize the streaming checksum before adding the first part
 func (u *Ufest) InitStreamingChecksum(cksumType string) {
 	if cksumType != "" && cksumType != cos.ChecksumNone {
 		u.streamCksum = cos.NewCksumHash(cksumType)
 	}
 }
 
-// CheckInOrder checks if the given part number is the expected next part.
-// Returns (inOrder, streamWriter) - caller must call StreamWriteDone() after write if inOrder is true.
+// reserve the streaming checksum writer for the next part
+// - if inOrder is true, call StreamWriteDone after writing
 func (u *Ufest) CheckInOrder(partNum int) (bool, hash.Hash) {
 	u.Lock()
 	defer u.Unlock()
 
-	// Streaming not available or already abandoned
 	if u.streamCksum == nil {
 		return false, nil
 	}
 
-	// Out-of-order - abandon streaming
+	// an out-of-order part invalidates the streaming checksum
 	if uint16(partNum) != u.expectedPartNum {
 		u.streamCksum = nil
 		return false, nil
 	}
 
-	// Try to acquire exclusive write access atomically
 	if !u.streamInUse.CAS(false, true) {
-		// Another writer is active - abandon streaming
+		// overlapping writes invalidate the streaming checksum
 		u.streamCksum = nil
 		return false, nil
 	}
@@ -238,19 +214,12 @@ func (u *Ufest) CheckInOrder(partNum int) (bool, hash.Hash) {
 	return true, u.streamCksum.H
 }
 
-func (u *Ufest) BelongsTo(lom *LOM) bool {
-	return u.lom.ObjName == lom.ObjName &&
-		u.lom.Bck().Equal(lom.Bck(), true /*same BID*/, true /*same backend*/)
-}
-
-// StreamWriteDone marks the streaming checksum as no longer in use.
-// Must be called after the part write completes if CheckInOrder returned true.
+// release the streaming checksum writer after the part write
 func (u *Ufest) StreamWriteDone() {
 	u.streamInUse.Store(false)
 }
 
-// FinalizeStreamChecksum finalizes the streaming checksum if valid.
-// Returns the checksum or nil if abandoned/not initialized.
+// return the streaming checksum, or nil if unavailable
 func (u *Ufest) FinalizeStreamChecksum() *cos.Cksum {
 	if u.streamCksum == nil {
 		return nil
@@ -359,7 +328,7 @@ func (u *Ufest) newChunk2N(num int, lom *LOM) (*Uchunk, error) {
 	}, nil
 }
 
-// (when manifest may be shared: locking is caller's responsibility)
+// add or replace a chunk and checkpoint the partial manifest as configured
 func (u *Ufest) Add(c *Uchunk, size, num int64) error {
 	// validate
 	if err := _nolom(u.lom); err != nil {
@@ -427,7 +396,8 @@ func (u *Ufest) _add(c *Uchunk) error {
 	return nil
 }
 
-// (when manifest may be shared: locking is caller's responsibility)
+// find a chunk by part number
+// - hold the manifest mutex when accessing a shared, mutable manifest
 func (u *Ufest) GetChunk(num int) (*Uchunk, error) {
 	debug.Assert(num > 0, num)
 	l := len(u.chunks)
@@ -474,7 +444,8 @@ func (u *Ufest) removeChunks(lom *LOM, exceptFirst bool) {
 	clear(u.chunks)
 }
 
-// (never called on a live completed manifest; may undo publication - see CompleteUfest rollback)
+// remove staged chunks and the partial manifest
+// - can also undo publication during completion rollback
 func (u *Ufest) Abort(lom *LOM) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -564,10 +535,7 @@ func (u *Ufest) LoadPartial(lom *LOM) error {
 	return err
 }
 
-// load the given LOM's manifest into memory
-// 1) find and read the manifest file from file system based on the given LOM's FQN
-// 2) decompress the manifest data using LZ4 and deserialize it into the `Ufest` struct
-// 3) validate the compressed data checksum
+// load and validate the on-disk manifest
 func (u *Ufest) load(completed bool) error {
 	csgl := g.pmm.NewSGL(sizeLoad)
 	defer csgl.Free()
@@ -594,10 +562,10 @@ func (u *Ufest) _load(csgl *memsys.SGL) error {
 	checksumOffset := totalSize - int64(cos.SizeXXHash64)
 	givenID := u.id
 
-	// Compressed data (excluding trailing checksum)
+	// exclude the trailing checksum from the compressed stream
 	compressedReader := io.LimitReader(csgl, checksumOffset)
 
-	// Calculate checksum WHILE decompressing using TeeReader
+	// checksum the compressed bytes during decompression
 	h := onexxh.NewS64(cos.MLCG32)
 	err := u._decompress(io.TeeReader(compressedReader, h))
 	if err != nil {
@@ -627,7 +595,7 @@ func (u *Ufest) _decompress(compressedReader io.Reader) error {
 }
 
 func (u *Ufest) _validate(csgl io.Reader, h *onexxh.XXHash64, givenID string) error {
-	// Read the expected checksum from last 8 bytes
+	// the last eight bytes hold the checksum of the compressed data
 	var checksumBuf [cos.SizeXXHash64]byte
 	if _, err := io.ReadFull(csgl, checksumBuf[:]); err != nil {
 		return fmt.Errorf("failed to read expected checksum: %w", err)
@@ -798,7 +766,7 @@ func (u *Ufest) _store(lom *LOM, sgl *memsys.SGL, completed bool) error {
 
 	debug.AssertFunc(func() bool { return sgl.Size() > 0 }, "compressed manifest is empty")
 
-	// Write trailing checksum
+	// append the checksum of the compressed data
 	checksum := h.Sum64()
 	debug.Assert(checksum != 0, "manifest checksum is zero")
 
@@ -930,9 +898,8 @@ func (u *Ufest) fread(sgl *memsys.SGL, completed bool) error {
 	return nil
 }
 
-// locking rules:
-// - there's always manifest mutex
-// - if the caller is completing this manifest there must be LOM wlock
+// write the manifest under its mutex
+// - writing a completed manifest also requires the LOM write lock
 func (u *Ufest) fwrite(lom *LOM, sgl *memsys.SGL, completed bool) error {
 	debug.AssertFunc(func() bool { return u.Completed() == completed })
 	debug.Func(func() { debug.Assert(!completed || lom.IsLocked() == apc.LockWrite, "expecting w-locked", lom.Cname()) })
@@ -957,7 +924,7 @@ func (u *Ufest) fwrite(lom *LOM, sgl *memsys.SGL, completed bool) error {
 }
 
 //
-// checksum and size of the _WHOLE_ ---------------------------------------------------------------
+// whole-object checksum and ETag
 //
 
 func (u *Ufest) ETagS3() (string, error) {
@@ -990,31 +957,23 @@ func (u *Ufest) ETagS3() (string, error) {
 			return "", err
 		}
 	}
-	// S3 compliant multipart ETag has the following format:
-	// note:
-	// - returning with `"` quotes
-	// - should there be a special case for u.count == 1?
+	// return the quoted S3 multipart ETag
 	sum := h.Sum(nil)
 	s := hex.EncodeToString(sum)
 	return cmn.QuoteETag(s + cmn.AwsMultipartDelim + strconv.Itoa(int(u.count))), nil
 }
 
-// WholeChecksum returns the whole-object checksum using the best available method:
-// 1. Streaming checksum (if parts arrived in order)
-// 2. CRC32C combination (if all chunks have CRC32C)
-// 3. Re-read all chunks (last resort)
+// compute the whole-object checksum
 func (u *Ufest) WholeChecksum() (*cos.Cksum, error) {
-	// Try streaming checksum first (if parts arrived in order and not abandoned)
 	if cksum := u.FinalizeStreamChecksum(); cksum != nil {
 		return cksum, nil
 	}
 
-	// Fall back to CRC32C combination
 	if cksum, err := u.CombineCRC32C(); err == nil {
 		return cksum, nil
 	}
 
-	// Last resort: re-read all chunks
+	// reread the payload if part metadata cannot supply a complete checksum
 	cksumH := cos.NewCksumHash(cos.ChecksumCRC32C)
 	if err := u.computeWholeChecksum(cksumH); err != nil {
 		return nil, err
@@ -1095,7 +1054,7 @@ func (u *Ufest) pack(w io.Writer) {
 	// meta-version
 	w.Write([]byte{umetaver})
 
-	// ID
+	// manifest ID
 	_packStr(w, u.id)
 
 	// creation time
@@ -1192,7 +1151,7 @@ func (u *Ufest) unpack(r io.Reader) (err error) {
 	}
 	u.flags = binary.BigEndian.Uint16(buf2[:])
 
-	// Read chunks
+	// chunks
 	u.chunks = make([]Uchunk, u.count)
 	u.size = 0
 	for i := range u.count {
@@ -1253,7 +1212,7 @@ func _unpackStr(r io.Reader, buf2 []byte) (s string, err error) {
 }
 
 func _unpackBytes(r io.Reader, buf2 []byte) ([]byte, error) {
-	// Read 2-byte length
+	// read the two-byte length
 	if _, err := io.ReadFull(r, buf2); err != nil {
 		return nil, fmt.Errorf("failed to read length: %w", err)
 	}
@@ -1263,7 +1222,6 @@ func _unpackBytes(r io.Reader, buf2 []byte) ([]byte, error) {
 		return nil, nil
 	}
 
-	// Read the actual bytes
 	data := make([]byte, l)
 	if _, err := io.ReadFull(r, data); err != nil {
 		return nil, fmt.Errorf("failed to read %d bytes: %w", l, err)
@@ -1287,7 +1245,7 @@ func _unpackCksum(r io.Reader, buf2 []byte) (cksum *cos.Cksum, err error) {
 }
 
 ///////////
-// lom.CompleteUfest (and its local context `ucmpl`)
+// lom.CompleteUfest (and its local context `ucmpl`) ----------------------------------------------------------
 ///////////
 
 type ucmpl struct {
@@ -1305,10 +1263,10 @@ type ucmpl struct {
 	publishing   bool
 }
 
-// runs under lom wlock - entire operation:
-// on error, the manifest is aborted and the caller must not reuse it
-// (nor the LOM's in-memory metadata);
-// the one exception is "already completed" (idempotence: the caller checks u.Completed())
+// publish the completed manifest under the LOM write lock
+// - set locked if the caller already holds the write lock
+// - on failure, discard the manifest and in-memory object metadata
+// - an already-completed manifest remains intact
 func (lom *LOM) CompleteUfest(u *Ufest, locked bool) (err error) {
 	if !locked {
 		lom.Lock(true)
@@ -1383,7 +1341,7 @@ func (lom *LOM) CompleteUfest(u *Ufest, locked bool) (err error) {
 	return err
 }
 
-// mutations only; returns upon the first error (and the caller rolls back)
+// apply publication changes and return the first error for rollback
 func (ctx *ucmpl) do() (err error) {
 	debug.AssertFunc(func() bool {
 		var total int64
@@ -1516,12 +1474,11 @@ func _renameWarn(src, dst string) (err error) {
 }
 
 /////////////////
-// UfestReader //
+// UfestReader  ---------------------------------------------------------------------------------------------
 /////////////////
 
-// - is a LomReader
-// - not thread-safe on purpose and by design
-// - usage pattern: (construct -- read -- close) in a single goroutine
+// read a chunked object through the LomReader interface
+// - create, read, and close in one goroutine
 
 type (
 	UfestReader struct {
@@ -1632,8 +1589,7 @@ func (r *UfestReader) Close() error {
 	return nil
 }
 
-// helper:
-// - map a global offset (off) to (chunk index, offset within chunk)
+// map an object offset to a chunk index and offset within that chunk
 // - off == u.size maps to EOF position: idx == len(chunks), coff == 0
 func (u *Ufest) _locate(off int64) (idx int, coff int64, err error) {
 	if off < 0 {
@@ -1675,10 +1631,8 @@ func (r *UfestReader) seekTo(off int64) error {
 	return nil
 }
 
-// consistent with io.ReaderAt semantics:
-// - do not use or modify reader's offset (r.goff) or any other state
-// - open the needed chunk(s) transiently and close them immediately
-// - return io.EOF when less than len(p)
+// read from off without moving the reader's position
+// - return io.EOF on a short read
 func (r *UfestReader) ReadAt(p []byte, off int64) (n int, err error) {
 	// locate
 	var (
@@ -1731,12 +1685,9 @@ func (r *UfestReader) ReadAt(p []byte, off int64) (n int, err error) {
 	return n, err
 }
 
-// Relocate a chunked object to its canonical location(s) without making extra copies;
-// must be called under LOM write-lock.
-// Relocate is a single-threaded operation: the caller must NOT share this Ufest instance
-// across goroutines.
-// See also:
-// - lom.Copy2FQN()
+//
+// relocation
+//
 
 type (
 	// work
@@ -1762,6 +1713,9 @@ func (recs moveRecs) cleanup() {
 	}
 }
 
+// move a chunked object to its canonical locations without keeping extra copies
+// - hold the LOM write lock and use the manifest from one goroutine
+// see also: lom.Copy2FQN()
 func (u *Ufest) Relocate(hrwMi *fs.Mountpath, buf []byte) (*LOM, error) {
 	lom := u.lom
 
