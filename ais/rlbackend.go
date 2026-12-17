@@ -71,7 +71,10 @@ func (bp *rlbackend) HeadObj(ctx context.Context, lom *core.LOM, origReq *http.R
 	//
 	// pace the request when the limiter is active - here and elsewhere
 	//
-	arl := bp.acquire(lom.Bck(), http.MethodHead)
+	arl, err := bp.acquire(ctx, lom.Bck(), http.MethodHead)
+	if err != nil {
+		return nil, 0, err
+	}
 	oa, ecode, err = bp.Backend.HeadObj(ctx, lom, origReq)
 	if err == nil || arl == nil || !cmn.IsErrTooManyRequests(err) {
 		return
@@ -91,8 +94,10 @@ func (bp *rlbackend) HeadObj(ctx context.Context, lom *core.LOM, origReq *http.R
 // - (*XactNBI).Run (xact/xs/create_nbi.go): native bucket inventory
 // - (*backendDlJob).getNextObjs (ext/dload/job.go): backend download
 func (bp *rlbackend) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode int, err error) {
-	arl := bp.acquire(bck, apc.ActList)
-
+	arl, err := bp.acquire(ctx, bck, apc.ActList)
+	if err != nil {
+		return 0, err
+	}
 	ecode, err = bp.Backend.ListObjects(ctx, bck, msg, lst)
 	if err == nil || arl == nil || !cmn.IsErrTooManyRequests(err) {
 		return
@@ -106,7 +111,10 @@ func (bp *rlbackend) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.Ls
 }
 
 func (bp *rlbackend) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, origReq *http.Request) (int, error) {
-	arl := bp.acquire(lom.Bck(), http.MethodGet)
+	arl, err := bp.acquire(ctx, lom.Bck(), http.MethodGet)
+	if err != nil {
+		return 0, err
+	}
 	ecode, err := bp.Backend.GetObj(ctx, lom, owt, origReq)
 	if err == nil || arl == nil || !cmn.IsErrTooManyRequests(err) {
 		return ecode, err
@@ -130,7 +138,11 @@ func (bp *rlbackend) GetObjReader(ctx context.Context, lom *core.LOM, offset, le
 		}
 	}
 
-	arl := bp.acquire(lom.Bck(), http.MethodGet)
+	arl, err := bp.acquire(ctx, lom.Bck(), http.MethodGet)
+	if err != nil {
+		res.Err = err
+		return res
+	}
 	res = bp.Backend.GetObjReader(ctx, lom, offset, length, pin...)
 	if res.Err == nil || arl == nil || !cmn.IsErrTooManyRequests(res.Err) {
 		return res
@@ -152,7 +164,11 @@ func (bp *rlbackend) GetObjReader(ctx context.Context, lom *core.LOM, offset, le
 }
 
 func (bp *rlbackend) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, origReq *http.Request) (int, error) {
-	arl := bp.acquire(lom.Bck(), http.MethodPut)
+	arl, err := bp.acquire(ctx, lom.Bck(), http.MethodPut)
+	if err != nil {
+		cos.Close(r)
+		return 0, err
+	}
 	ecode, err := bp.Backend.PutObj(ctx, r, lom, origReq)
 	if err == nil || arl == nil || !cmn.IsErrTooManyRequests(err) {
 		return ecode, err
@@ -191,7 +207,10 @@ func (bp *rlbackend) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM,
 
 // note: not counting stats
 func (bp *rlbackend) DeleteObj(ctx context.Context, lom *core.LOM) (int, error) {
-	arl := bp.acquire(lom.Bck(), http.MethodDelete)
+	arl, err := bp.acquire(ctx, lom.Bck(), http.MethodDelete)
+	if err != nil {
+		return 0, err
+	}
 	ecode, err := bp.Backend.DeleteObj(ctx, lom)
 	if err == nil || arl == nil || !cmn.IsErrTooManyRequests(err) {
 		return ecode, err
@@ -214,10 +233,10 @@ func rateKey(bck *meta.Bck, verb string) backendRateKey {
 	return backendRateKey{uname: bck.HashUname(verb), interval: conf.Interval, maxTokens: conf.MaxTokens, retries: conf.NumRetries}
 }
 
-func (bp *rlbackend) acquire(bck *meta.Bck, verb string) (arl *cos.AdaptRateLim) {
+func (bp *rlbackend) acquire(ctx context.Context, bck *meta.Bck, verb string) (arl *cos.AdaptRateLim, _ error) {
 	conf := &bck.Props.RateLimit.Backend
 	if !conf.On() {
-		return nil
+		return nil, nil
 	}
 	var (
 		key   = rateKey(bck, verb)
@@ -233,12 +252,9 @@ func (bp *rlbackend) acquire(bck *meta.Bck, verb string) (arl *cos.AdaptRateLim)
 	// on-demand: not pacing until activated (see retry)
 	if !conf.Enabled && !arl.IsActive() {
 		arl.Touch()
-		return arl
+		return arl, nil
 	}
-
-	// TODO: make acquisition context-aware so cancellation interrupts token waits
-	arl.RetryAcquire(time.Second)
-	return arl
+	return arl, arl.RetryAcquire(ctx, time.Second)
 }
 
 // retry: back off and repeat `cb` while the remote keeps responding 429/503

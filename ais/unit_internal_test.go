@@ -1200,6 +1200,12 @@ func TestRLBackendOnDemand(t *testing.T) {
 	backend := &throttleBackend{}
 	bp := &rlbackend{Backend: backend, t: mockTarget}
 
+	acquire := func(verb string) *cos.AdaptRateLim {
+		arl, err := bp.acquire(t.Context(), lom.Bck(), verb)
+		tassert.CheckFatal(t, err)
+		return arl
+	}
+
 	// one-token limiters (minBtwn = 1s): TryAcquire succeeds iff acquire did not take the token
 	oneToken := func(verb string) *cos.AdaptRateLim {
 		arl, err := cos.NewAdaptRateLim(1, 1, time.Second)
@@ -1213,18 +1219,18 @@ func TestRLBackendOnDemand(t *testing.T) {
 	// not pacing until the first 429/503
 	unpaced := oneToken(http.MethodHead)
 	for range 3 {
-		tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodHead) == unpaced, "expected the shared (bucket, verb) limiter")
+		tassert.Fatalf(t, acquire(http.MethodHead) == unpaced, "expected the shared (bucket, verb) limiter")
 	}
 	tassert.Fatalf(t, !unpaced.IsActive() && unpaced.TryAcquire(), "paced before the first 429")
 
 	// pacing once active
 	paced := oneToken(http.MethodPut)
 	paced.Activate()
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodPut) == paced, "expected the shared (bucket, verb) limiter")
+	tassert.Fatalf(t, acquire(http.MethodPut) == paced, "expected the shared (bucket, verb) limiter")
 	tassert.Fatalf(t, !paced.TryAcquire(), "not pacing after activation")
 
 	// the first 429 activates the limiter and gets retried
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == arl && !arl.IsActive(), "expected inactive (bucket, verb) limiter")
+	tassert.Fatalf(t, acquire(http.MethodGet) == arl && !arl.IsActive(), "expected inactive (bucket, verb) limiter")
 	_, err = bp.GetObj(t.Context(), lom, cmn.OwtGet, nil)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, arl.IsActive(), "429 did not activate the limiter")
@@ -1232,9 +1238,9 @@ func TestRLBackendOnDemand(t *testing.T) {
 
 	// switching on-demand off and back on retains the activated limiter
 	conf.OnDemand = false
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == nil, "expected no limiter when not configured")
+	tassert.Fatalf(t, acquire(http.MethodGet) == nil, "expected no limiter when not configured")
 	conf.OnDemand = true
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == arl && arl.IsActive(), "expected the same activated limiter")
+	tassert.Fatalf(t, acquire(http.MethodGet) == arl && arl.IsActive(), "expected the same activated limiter")
 }
 
 func TestRLBackendHeadReturnsRetryError(t *testing.T) {
@@ -1452,6 +1458,37 @@ func TestRLBackendListObjectsCanceled(t *testing.T) {
 	tassert.Fatalf(t, errors.Is(err, context.Canceled), "expected %v, got %v", context.Canceled, err)
 	tassert.Fatalf(t, ecode == 0, "expected code 0, got %d", ecode)
 	tassert.Fatalf(t, backend.calls == 1, "expected no retry call, got %d calls", backend.calls)
+}
+
+func TestRLBackendAcquireCanceled(t *testing.T) {
+	bck := meta.NewBck("rate-limit-acquire-canceled", apc.AIS, cmn.NsGlobal)
+	bck.Props = &cmn.Bprops{}
+	bck.Props.RateLimit.Backend.Enabled = true
+	// one token per hour, already taken
+	arl, err := cos.NewAdaptRateLim(1, 1, time.Hour)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, arl.TryAcquire(), "expected the only token")
+	key := rateKey(bck, apc.ActList)
+	mockTarget.ratelim.Store(key, arl)
+	defer mockTarget.ratelim.Delete(key)
+
+	backend := &listBackend{results: []listResult{{}}}
+	bp := &rlbackend{Backend: backend, t: mockTarget}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := bp.ListObjects(ctx, bck, &apc.LsoMsg{}, &cmn.LsoRes{})
+		done <- err
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("token wait ignored the canceled context")
+	}
+	tassert.Fatalf(t, errors.Is(err, context.Canceled), "expected %v, got %v", context.Canceled, err)
+	tassert.Fatalf(t, backend.calls == 0, "expected no backend call, got %d calls", backend.calls)
 }
 
 type conditionalWriteBackend struct {

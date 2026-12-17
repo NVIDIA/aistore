@@ -130,6 +130,7 @@ remote:
 
 	// GetObjReader and return remote (object) reader and the respective cmn.ObjAttrs
 	// (compare w/ T.GetCold)
+	// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 	res := T.Backend(bck).GetObjReader(context.Background(), lom, 0, 0)
 
 	if res.Err != nil {

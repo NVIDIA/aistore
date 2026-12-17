@@ -79,14 +79,14 @@ func TestAdaptRateLim(t *testing.T) {
 			for i := range test.maxTokens * 2 {
 				randSleep := time.Duration(rand.Int64N(int64(sleep)))
 				time.Sleep(randSleep)
-				if err := arl.Acquire(); err != nil {
+				if err := arl.Acquire(t.Context()); err != nil {
 					if test.retries > 0 {
 						t.Errorf("expecting to acquire when retries (%d) is positive: iter %d: %v\n", test.retries, i, err)
 						continue
 					}
 					// simulate 429 retry
 					arl.OnErr(0)
-					if err := arl.Acquire(); err != nil {
+					if err := arl.Acquire(t.Context()); err != nil {
 						t.Errorf("expecting to acquire after OnErr: iter %d: %v\n", i, err)
 						continue
 					}
@@ -149,7 +149,7 @@ func TestAdaptRateLimBackoff(t *testing.T) {
 			arl, err := cos.NewAdaptRateLim(tc.tokens, cos.DfltRateMaxRetries, time.Second)
 			tassert.CheckFatal(t, err)
 			for attempt := range 10 {
-				tassert.CheckFatal(t, arl.Acquire())
+				tassert.CheckFatal(t, arl.Acquire(t.Context()))
 				if attempt < tc.errors {
 					arl.OnErr(0)
 				}
@@ -168,7 +168,7 @@ func TestAdaptRateLimRetrySequence(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
 	arl, err := cos.NewAdaptRateLim(int(cos.DfltRateMinIval/cos.DfltRateMinBtwn), cos.DfltRateMaxRetries, cos.DfltRateMinIval)
 	tassert.CheckFatal(t, err)
-	tassert.CheckFatal(t, arl.Acquire())
+	tassert.CheckFatal(t, arl.Acquire(t.Context()))
 	var sleep time.Duration
 	for range cos.DfltRateMaxRetries {
 		base := min(max(sleep, cos.DfltRateMinBtwn)<<1, cos.DfltRateMaxWait/cos.DfltRateMaxRetries)
@@ -177,7 +177,7 @@ func TestAdaptRateLimRetrySequence(t *testing.T) {
 		upper := base + base/32
 		tassert.Fatalf(t, sleep >= lower && sleep <= upper, "backoff = %v, want [%v, %v]", sleep, lower, upper)
 	}
-	tassert.CheckFatal(t, arl.Acquire())
+	tassert.CheckFatal(t, arl.Acquire(t.Context()))
 	sleep = arl.OnErr(0)
 	base := cos.DfltRateMinBtwn << 1
 	tassert.Fatalf(t, sleep >= base-base/32 && sleep <= base+base/32,

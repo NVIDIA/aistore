@@ -843,6 +843,7 @@ func (wi *archwi) do(lom *core.LOM, lrit *lrit, _ []byte) {
 
 	if coldGet {
 		// cold
+		// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 		if ecode, err := core.T.GetCold(context.Background(), lom, wi.r.Kind(), cmn.OwtGetLock); err != nil {
 			if lrit.lrp != lrpList && cos.IsNotExist(err, ecode) {
 				return // range or prefix, not found

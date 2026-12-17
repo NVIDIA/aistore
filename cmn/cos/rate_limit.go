@@ -6,6 +6,7 @@
 package cos
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"runtime"
@@ -179,7 +180,7 @@ func NewAdaptRateLim(maxTokens, retries int, tokenIval time.Duration) (*AdaptRat
 	return arl, arl.RateLim.init(arltag, maxTokens, tokenIval)
 }
 
-func (arl *AdaptRateLim) Acquire() error {
+func (arl *AdaptRateLim) Acquire(ctx context.Context) error {
 	var sleep time.Duration
 	for i := 0; ; i++ {
 		arl.mu.Lock()
@@ -206,7 +207,11 @@ func (arl *AdaptRateLim) Acquire() error {
 		}
 		sleep = ClampDuration(sleep+sleep>>1, arl.minBtwn, arl.minBtwn<<2)
 		arl.mu.Unlock()
-		time.Sleep(sleep)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(sleep):
+		}
 		if i > 0 {
 			// poor-man's jitter
 			runtime.Gosched()
@@ -294,13 +299,19 @@ func (arl *AdaptRateLim) SleepMore(sleep time.Duration) error {
 	return nil
 }
 
-func (arl *AdaptRateLim) RetryAcquire(sleep time.Duration) {
+// on max wait proceed without a token (nil error)
+func (arl *AdaptRateLim) RetryAcquire(ctx context.Context, sleep time.Duration) error {
 	for ; sleep < DfltRateMaxWait; sleep += sleep >> 1 {
-		if arl.Acquire() == nil {
-			return
+		if arl.Acquire(ctx) == nil {
+			return nil
 		}
-		time.Sleep(sleep)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(sleep):
+		}
 	}
+	return nil
 }
 
 func (arl *AdaptRateLim) _str() string {

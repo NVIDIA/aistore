@@ -2745,6 +2745,71 @@ func TestCopyAbortRateLim(t *testing.T) {
 	}
 }
 
+func TestPrefetchAbortBackendRateLim(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true, Long: true})
+	const (
+		numPerTarget = 6
+		abortWait    = 10 * time.Second
+	)
+	var (
+		proxyURL  = tools.RandomProxyURL(t)
+		bp        = tools.BaseAPIParams(proxyURL)
+		remoteBP  = tools.BaseAPIParams(tools.RemoteCluster.URL)
+		smap      = tools.GetClusterMap(t, proxyURL)
+		nt        = smap.CountActiveTs()
+		remoteBck = cmn.Bck{Name: "pf-rl-abort-" + cos.GenTie(), Provider: apc.AIS}
+		bck       = remoteBck
+		objNames  = make([]string, 0, nt*numPerTarget)
+	)
+	tools.CreateBucket(t, remoteBP.URL, remoteBck, nil, true /*cleanup*/)
+	bck.Ns.UUID = tools.RemoteCluster.UUID
+	for _, tsi := range smap.Tmap.ActiveNodes() {
+		for i := range numPerTarget {
+			name := tools.GenerateObjectNameOnTarget(fmt.Sprintf("rl-%d-", i), bck, smap, tsi)
+			tassert.CheckFatal(t, tools.PutObjRR(remoteBP, remoteBck, name, cos.KiB, cos.ChecksumOneXxh))
+			objNames = append(objNames, name)
+		}
+	}
+	_, err := api.HeadBucket(bp, bck, false /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { tassert.CheckError(t, api.EvictRemoteBucket(bp, bck, false /*keepMD*/)) })
+
+	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{RateLimit: &cmn.RateLimitConfToSet{
+		Backend: &cmn.AdaptiveToSet{RateLimitBaseToSet: cmn.RateLimitBaseToSet{
+			Enabled: apc.Ptr(true), MaxTokens: apc.Ptr(nt), Interval: apc.Ptr(cos.Duration(time.Hour)),
+		}},
+	}})
+	tassert.CheckFatal(t, err)
+
+	var msg apc.PrefetchMsg
+	msg.ObjNames = objNames
+	xid, err := prefetch(bp, bck, &msg)
+	tassert.CheckFatal(t, err)
+
+	args := &xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: time.Minute}
+	_, err = api.WaitForSnaps(bp, args, func(snaps xact.MultiSnap) (bool, bool, error) {
+		locObjs, _, _ := snaps.ObjCounts(xid)
+		return locObjs >= int64(nt), false, nil
+	})
+	tassert.CheckFatal(t, err)
+
+	tlog.Logfln("aborting %s[%s]", apc.ActPrefetchObjects, xid)
+	started := time.Now()
+	tassert.CheckFatal(t, api.AbortXaction(bp, &xact.ArgsMsg{ID: xid}))
+
+	args.Timeout = abortWait
+	snaps, err := api.WaitForSnaps(bp, args, func(snaps xact.MultiSnap) (bool, bool, error) {
+		return allTargetsFinished(snaps, nt), false, nil
+	})
+	tlog.Logfln("%s[%s]: %v from abort to finish on all targets", apc.ActPrefetchObjects, xid, time.Since(started))
+	tassert.Fatalf(t, err == nil, "%s[%s] did not finish within %v after the abort: %v", apc.ActPrefetchObjects, xid, abortWait, err)
+
+	for tid, ts := range snaps {
+		tassert.Errorf(t, len(ts) == 1 && ts[0].IsAborted() && ts[0].AbortErr == cmn.ErrXactUserAbort.Error(),
+			"%s[%s]: expected user abort on target %s", apc.ActPrefetchObjects, xid, tid)
+	}
+}
+
 func testCopyBucketStats(t *testing.T, srcBck cmn.Bck, m *ioContext) {
 	dstBck := cmn.Bck{Name: "cpybck_dst" + cos.GenTie(), Provider: apc.AIS}
 

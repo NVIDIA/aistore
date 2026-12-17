@@ -482,6 +482,7 @@ func (*redirectComm) ProcessDownloadJob(_ *ETLObjDownloadCtx) (cos.ReadCloseSize
 func lomLoad(lom *core.LOM, xKind string) (ecode int, err error) {
 	if err = lom.Load(false /*cacheIt*/, false /*locked*/); err != nil {
 		if cos.IsNotExist(err) && lom.Bucket().IsRemote() {
+			// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 			return core.T.GetCold(context.Background(), lom, xKind, cmn.OwtGetLock)
 		}
 	}
