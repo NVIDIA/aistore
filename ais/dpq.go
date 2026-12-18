@@ -203,11 +203,10 @@ func (dpq *dpq) parse(rawQuery string) error {
 			}
 			var v string
 			if v, err = _unescape(value); err == nil {
-				if v == "" {
-					err = strconv.ErrSyntax
-				} else {
-					dpq.m[key] = v
+				if err := apc.ValidateOpaqueID(key, v); err != nil {
+					return fmt.Errorf("%s: %w", dpqTag, err)
 				}
+				dpq.m[key] = v
 			}
 
 		// Parameters that don't need unescaping

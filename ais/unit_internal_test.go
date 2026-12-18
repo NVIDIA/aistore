@@ -528,6 +528,8 @@ func TestDpqVersionUploadID(t *testing.T) {
 		}{
 			{raw: key + "=abc.d%2Fe", val: "abc.d/e", ok: true},
 			{raw: key + "=a+b", val: "a b", ok: true},
+			{raw: key + "=" + strings.Repeat("%2F", cos.KiB), val: strings.Repeat("/", cos.KiB), ok: true},
+			{raw: key + "=" + strings.Repeat("%2F", cos.KiB+1), ok: false},
 			{raw: key + "=", ok: false},
 			{raw: key, ok: false},
 			{raw: key + "=a&" + key + "=a", ok: false},

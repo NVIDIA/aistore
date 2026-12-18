@@ -423,6 +423,7 @@ var _ = Describe("ParseCopyObjSrc", func() {
 		Entry("escaped slash", "bkt%2Fobj", "bkt", "obj", ""),
 		Entry("malformed escape: raw", "bkt/100%", "bkt", "100%", ""),
 		Entry("version ID", "/bkt/key?versionId=v1", "bkt", "key", "v1"),
+		Entry("maximum version ID", "/bkt/key?versionId="+strings.Repeat("%2B", cos.KiB), "bkt", "key", strings.Repeat("+", cos.KiB)),
 		Entry("version ID, escaped question mark", "/bkt/k%3Fq?versionId=v1", "bkt", "k?q", "v1"),
 		Entry("version ID, escaped value", "/bkt/key?versionId=a%2Bb", "bkt", "key", "a+b"),
 	)
@@ -443,6 +444,8 @@ var _ = Describe("ParseCopyObjSrc", func() {
 		Entry("consecutive slashes, trailing", "/bkt/obj//"),
 		Entry("escaped consecutive slashes", "bkt%2F%2Fobj"),
 		Entry("empty version ID", "/bkt/key?versionId="),
+		Entry("long version ID", "/bkt/key?versionId="+strings.Repeat("%2B", cos.KiB+1)),
+		Entry("duplicate version ID", "/bkt/key?versionId=v1&versionId=v2"),
 		Entry("unexpected query param", "/bkt/key?foo=bar"),
 		Entry("version ID and unexpected query param", "/bkt/key?versionId=v1&foo=bar"),
 		Entry("malformed query", "/bkt/key?versionId=%zz"),

@@ -312,8 +312,8 @@ func (ups *ups) start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadI
 	if err != nil {
 		return
 	}
-	if uploadID == "" {
-		return "", errors.New("backend returned an empty multipart upload ID")
+	if err := apc.ValidateOpaqueID("backend multipart upload ID", uploadID); err != nil {
+		return "", err
 	}
 	return uploadID, ups.init(uploadID, lom)
 }

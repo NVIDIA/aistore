@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
@@ -139,8 +140,12 @@ func ParseCopyObjSrc(src string) (bucket, object, versionID string, err error) {
 				return "", "", "", fmt.Errorf("invalid %s query %q: unexpected %q", cos.S3HdrObjSrc, query, k)
 			}
 		}
-		if versionID = vals.Get(QparamVersionID); versionID == "" {
-			return "", "", "", fmt.Errorf("invalid %s query %q: empty %s", cos.S3HdrObjSrc, query, QparamVersionID)
+		if len(vals[QparamVersionID]) > 1 {
+			return "", "", "", fmt.Errorf("%s: duplicate %s", cos.S3HdrObjSrc, QparamVersionID)
+		}
+		versionID = vals.Get(QparamVersionID)
+		if err := apc.ValidateOpaqueID(QparamVersionID, versionID); err != nil {
+			return "", "", "", fmt.Errorf("%s: %w", cos.S3HdrObjSrc, err)
 		}
 	}
 	if unescaped, e := url.PathUnescape(src); e == nil {
