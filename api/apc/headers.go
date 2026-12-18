@@ -152,9 +152,6 @@ const (
 const lais = len(HdrPrefixAIS)
 
 // internal (json) obj prop => canonical http header
-// usage:
-// - target InitObjProps2Hdr
-// - api/object
 func PropToHeader(prop string) string {
 	debug.AssertFunc(func() bool { return !strings.HasPrefix(prop, HdrPrefixAIS) }, "already converted: ", prop)
 	if prop[0] == '.' || prop[0] == '_' {

@@ -86,11 +86,12 @@ type fernCodeSample struct {
 }
 
 type oaParameter struct {
-	Name        string          `yaml:"name"`
-	In          string          `yaml:"in"`
-	Description string          `yaml:"description,omitempty"`
-	Required    bool            `yaml:"required,omitempty"`
-	Schema      *schemaProperty `yaml:"schema,omitempty"`
+	Name            string          `yaml:"name"`
+	In              string          `yaml:"in"`
+	Description     string          `yaml:"description,omitempty"`
+	Required        bool            `yaml:"required,omitempty"`
+	AllowEmptyValue bool            `yaml:"allowEmptyValue,omitempty"`
+	Schema          *schemaProperty `yaml:"schema,omitempty"`
 }
 
 type oaRequestBody struct {
@@ -283,10 +284,12 @@ func buildOperation(ep *endpoint, actionMap, globalPayloads map[string]string, s
 			in = "query"
 		}
 		op.Parameters = append(op.Parameters, oaParameter{
-			Name:        p.Value,
-			In:          in,
-			Description: p.Description,
-			Schema:      &schemaProperty{Type: mapParamType(p.Type)},
+			Name:            p.Value,
+			In:              in,
+			Description:     p.Description,
+			Required:        p.Required,
+			AllowEmptyValue: p.AllowEmptyValue,
+			Schema:          &schemaProperty{Type: mapParamType(p.Type)},
 		})
 	}
 

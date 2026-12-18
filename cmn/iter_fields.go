@@ -45,8 +45,7 @@ const (
 
 	// Explicit opt-in promotion => parent keys.
 	// Unlike encoding/json, IterFields does _not_ implicitly promote bare anonymous
-	// structs into the parent tag namespace. Some callers rely on this distinction;
-	// for example, ObjectProps.ObjAttrs must remain excluded from object-header tag matching.
+	// structs into the parent tag namespace.
 	tagInline = "inline"
 )
 

@@ -27,6 +27,8 @@ Namely:
 Downloadable source can be both an Internet link (or links) or a remote bucket accessible via the corresponding backend implementation.
 You can, for instance, download a Google Cloud bucket via its Internet location that would look something like: `https://www.googleapis.com/storage/.../bucket-name/...`.
 
+For a native AIS gateway source, include `props=size` in the object URL (e.g., `https://G/v1/objects/src/shard.tar?props=size`). The downloader uses HEAD to compare the source with an existing destination.
+
 > HTTPS sources are verified using each target node's system CA trust store.
 > Install private CA certificates on every target before downloading from internally signed endpoints.
 

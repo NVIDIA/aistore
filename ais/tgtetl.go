@@ -364,7 +364,7 @@ func (t *target) putObjectETL(w http.ResponseWriter, r *http.Request, dpq *dpq, 
 // Handles HEAD requests from ETL containers (K8s Pods).
 func (t *target) headObjectETL(w http.ResponseWriter, r *http.Request, dpq *dpq, bck *meta.Bck, objName string) {
 	lom := core.AllocLOM(objName)
-	ecode, err := t.objHead(r, w.Header(), dpq, bck, lom)
+	ecode, err := t.objHeadV2(r, w.Header(), dpq, bck, lom)
 	core.FreeLOM(lom)
 	if err != nil {
 		// always silent (compare w/ httpobjhead)

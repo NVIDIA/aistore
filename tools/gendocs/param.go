@@ -31,11 +31,13 @@ const (
 )
 
 type param struct {
-	Name        string
-	Type        string
-	Description string
-	Value       string
-	In          string // "query" or "header"
+	Name            string
+	Type            string
+	Description     string
+	Value           string
+	In              string // "query" or "header"
+	Required        bool
+	AllowEmptyValue bool
 }
 
 // paramSet is a map of parameter names to their definitions.

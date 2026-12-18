@@ -63,19 +63,6 @@ func CopyReservedCust(from, to cos.StrKVs) {
 var supportedRemAttrs = [...]string{VersionObjMD, CRC32CObjMD, MD5ObjMD, ETag, cos.HdrLastModified, cos.HdrContentType}
 
 type (
-	// ObjectProps is the legacy native object HEAD v1 response.
-	//
-	// Deprecated: Use ObjectPropsV2 for native object HEAD responses.
-	ObjectProps struct {
-		Bck Bck `json:"bucket"`
-		ObjAttrs
-		Name     string `json:"name"`
-		Location string `json:"location"` // see also `GetPropsLocation`
-		Mirror   Mirror `json:"mirror"`
-		EC       EC     `json:"ec"`
-		Present  bool   `json:"present"` // true if object is in-cluster
-	}
-
 	// NOTE: pointer fields are _advanced_ - included only when explicitly requested
 	ObjectPropsV2 struct {
 		EC           *EC     `json:"ec,omitempty"`
@@ -89,9 +76,7 @@ type (
 		ObjAttrs
 		Present bool `json:"present"`
 	}
-)
 
-type (
 	// see also apc.HdrObjAtime et al. @ api/apc/const.go (and note that naming must be consistent)
 	ObjAttrs struct {
 		Cksum    *cos.Cksum `json:"checksum,omitempty"`  // object checksum (cloned)
@@ -116,49 +101,10 @@ type (
 	}
 )
 
-type headerSerializer interface {
-	ToHeader(http.Header)
-	FromHeader(http.Header) error
-}
-
-// validateToHeaderCoverage ensures ToHeader() and FromHeader() methods cover all struct fields.
-// This runs at init time to catch missing updates when new fields are added.
-func validateToHeaderCoverage(v headerSerializer, prefix string) {
-	hdr := make(http.Header, 4)
-	v.ToHeader(hdr)
-
-	// 1. Verify ToHeader sets all fields
-	// Note: IterFields on standalone struct returns "generation", but props2hdr has "ec.generation"
-	err := IterFields(v, func(tag string, _ IterField) (error, bool) {
-		fullTag := prefix + "." + tag
-		headerName := props2hdr[fullTag]
-		if hdr.Get(headerName) == "" {
-			debug.Assert(false, "ToHeader method missing field: ", fullTag,
-				" (header: ", headerName, ") - update ", prefix, ".ToHeader()")
-		}
-		return nil, false
-	}, IterOpts{OnlyRead: true})
-	debug.AssertNoErr(err)
-
-	// 2. Verify FromHeader parses all fields (round-trip test)
-	if err := v.FromHeader(hdr); err != nil {
-		debug.Func(func() { debug.Assert(false, "FromHeader failed: ", err.Error(), " - update ", prefix, ".FromHeader()") })
-	}
-}
-
 // interface guard
-var (
-	_ cos.OAH          = (*ObjAttrs)(nil)
-	_ headerSerializer = (*EC)(nil)
-	_ headerSerializer = (*Mirror)(nil)
-	_ headerSerializer = (*Chunks)(nil)
-)
+var _ cos.OAH = (*ObjAttrs)(nil)
 
-// static map: [internal (json) obj prop => canonical http header]
 var (
-	props2hdr cos.StrKVs
-
-	// Fixed header names are also needed by clients before InitObjProps2Hdr.
 	hdrECGeneration  = apc.PropToHeader("ec.generation")
 	hdrECData        = apc.PropToHeader("ec.data")
 	hdrECParity      = apc.PropToHeader("ec.parity")
@@ -168,46 +114,8 @@ var (
 	hdrChunksCount   = apc.PropToHeader("chunks.count")
 	hdrChunksMaxSize = apc.PropToHeader("chunks.max_chunk_size")
 	HdrObjPresent    = apc.PropToHeader("present")
-	hdrObjLocation   = apc.PropToHeader(apc.GetPropsLocation)
+	HdrObjLocation   = apc.PropToHeader(apc.GetPropsLocation)
 )
-
-func InitObjProps2Hdr() {
-	props2hdr = make(cos.StrKVs, 24)
-
-	// Register V1 property tags
-	op := &ObjectProps{}
-	err := IterFields(op, func(tag string, _ IterField) (error, bool) {
-		name := apc.PropToHeader(tag)
-		props2hdr[tag] = name // internal (json) obj prop => canonical http header
-		return nil, false
-	}, IterOpts{OnlyRead: false})
-	debug.AssertNoErr(err)
-
-	// Register V2-specific property tags (e.g., chunks.*)
-	opV2 := &ObjectPropsV2{}
-	err = IterFields(opV2, func(tag string, _ IterField) (error, bool) {
-		if _, exists := props2hdr[tag]; !exists {
-			name := apc.PropToHeader(tag)
-			props2hdr[tag] = name
-		}
-		return nil, false
-	}, IterOpts{OnlyRead: false})
-	debug.AssertNoErr(err)
-
-	// Validate ToHeader methods cover all fields - create fake instances, then verify all fields are in the resulting headers
-	debug.Func(func() {
-		validateToHeaderCoverage(&EC{Generation: 1, DataSlices: 2, ParitySlices: 1, IsECCopy: true}, "ec")
-		validateToHeaderCoverage(&Mirror{Copies: 2, Paths: []string{"/tmp"}}, "mirror")
-		validateToHeaderCoverage(&Chunks{ChunkCount: 10, MaxChunkSize: 1024}, "chunks")
-	})
-}
-
-// (compare with apc.PropToHeader)
-func PropToHeader(prop string) string {
-	headerName, ok := props2hdr[prop]
-	debug.Assert(ok, "unknown obj prop: ", prop) // NOTE: assuming, InitObjProps2Hdr captures all statically
-	return headerName
-}
 
 //
 // ToHeader methods - serialize struct fields to HTTP headers without reflection
@@ -215,22 +123,22 @@ func PropToHeader(prop string) string {
 //
 
 func (ec *EC) ToHeader(hdr http.Header) {
-	hdr.Set(PropToHeader("ec.generation"), strconv.FormatInt(ec.Generation, 10))
-	hdr.Set(PropToHeader("ec.data"), strconv.Itoa(ec.DataSlices))
-	hdr.Set(PropToHeader("ec.parity"), strconv.Itoa(ec.ParitySlices))
-	hdr.Set(PropToHeader("ec.replicated"), strconv.FormatBool(ec.IsECCopy))
+	hdr.Set(hdrECGeneration, strconv.FormatInt(ec.Generation, 10))
+	hdr.Set(hdrECData, strconv.Itoa(ec.DataSlices))
+	hdr.Set(hdrECParity, strconv.Itoa(ec.ParitySlices))
+	hdr.Set(hdrECReplicated, strconv.FormatBool(ec.IsECCopy))
 }
 
 func (m *Mirror) ToHeader(hdr http.Header) {
-	hdr.Set(PropToHeader("mirror.copies"), strconv.Itoa(m.Copies))
+	hdr.Set(hdrMirrorCopies, strconv.Itoa(m.Copies))
 	if len(m.Paths) > 0 {
-		hdr.Set(PropToHeader("mirror.paths"), strings.Join(m.Paths, ","))
+		hdr.Set(hdrMirrorPaths, strings.Join(m.Paths, ","))
 	}
 }
 
 func (c *Chunks) ToHeader(hdr http.Header) {
-	hdr.Set(PropToHeader("chunks.count"), strconv.Itoa(c.ChunkCount))
-	hdr.Set(PropToHeader("chunks.max_chunk_size"), strconv.FormatInt(c.MaxChunkSize, 10))
+	hdr.Set(hdrChunksCount, strconv.Itoa(c.ChunkCount))
+	hdr.Set(hdrChunksMaxSize, strconv.FormatInt(c.MaxChunkSize, 10))
 }
 
 //
@@ -621,7 +529,7 @@ func (op *ObjectPropsV2) FromHeaders(hdr http.Header, props string) error {
 		}
 		switch prop {
 		case apc.GetPropsLocation:
-			v := hdr.Get(hdrObjLocation)
+			v := hdr.Get(HdrObjLocation)
 			op.Location = &v
 		case apc.GetPropsCopies:
 			op.Mirror = &Mirror{}

@@ -851,6 +851,11 @@ func (t *target) _verifyUnsigned(r *http.Request, dpq *dpq, net reqNet) (ecode i
 		case http.MethodPut, http.MethodDelete, http.MethodPost, http.MethodPatch:
 			err = fmt.Errorf("%s: %s(obj) is expected to be redirected", t.si, r.Method)
 			return http.StatusBadRequest, err
+		case http.MethodHead:
+			// same as gateway (see p.httpobjhead)
+			if !dpq.isS3 && !dpq.has(apc.QparamHeadProps) {
+				return http.StatusBadRequest, errHeadNoProps(t.si)
+			}
 		}
 		return 0, nil // legacy direct read access (GET, HEAD)
 	}
@@ -1400,8 +1405,8 @@ func (t *target) _checkLocked(w http.ResponseWriter, r *http.Request, bck *meta.
 
 // Native HEAD /v1/objects/<bucket-name>/<object-name>
 //
-// Deprecation notice: requests without a nonempty `props` query select the deprecated v1 response;
-// specify `props` to select object HEAD v2. S3 compatibility HEAD(object) uses its own handler.
+// `props` is required by the gateway and by direct target access (see _verifyUnsigned);
+// intra-cluster probes may omit it
 func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
@@ -1416,203 +1421,12 @@ func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *api
 		return
 	}
 
-	var (
-		err   error
-		ecode int
-		lom   = core.AllocLOM(objName)
-	)
-	switch {
-	case apireq.dpq.get(apc.QparamProps) != "":
-		ecode, err = t.objHeadV2(r, w.Header(), apireq.dpq, apireq.bck, lom)
-	default:
-		ecode, err = t.objHead(r, w.Header(), apireq.dpq, apireq.bck, lom)
-	}
+	lom := core.AllocLOM(objName)
+	ecode, err := t.objHeadV2(r, w.Header(), apireq.dpq, apireq.bck, lom)
 	core.FreeLOM(lom)
 	if err != nil {
 		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
-}
-
-// Deprecated: legacy native HEAD v1 implementation; use objHeadV2 for new callers.
-//
-// NOTE: sets whdr.ContentLength = obj-size, with no response body
-//
-// Returns non-standard HTTP status codes:
-// - 409 (Conflict): local and remote object metadata mismatch when latest=true
-// - 410 (Gone): remote backend returned 404 when latest=true (object was deleted remotely)
-// - 429 (TooManyRequests): remote backend is throttling requests
-// - 503 (ServiceUnavailable): remote backend is temporarily unavailable
-func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.Bck, lom *core.LOM) (int, error) {
-	var (
-		started     = mono.NanoTime()
-		versionID   = dpq.get(apc.QparamVersionID)
-		fltPresence int
-		exists      bool
-		err         error
-	)
-	if tmp := dpq.get(apc.QparamFltPresence); tmp != "" {
-		var erp error
-		fltPresence, erp = strconv.Atoi(tmp)
-		debug.AssertNoErr(erp)
-	}
-
-	// 1. initialize bucket and load LOM
-	if err = lom.InitBck(bck); err != nil {
-		if cmn.IsErrBucketNought(err) {
-			return http.StatusNotFound, err
-		}
-		return 0, err
-	}
-
-	err = lom.Load(true /*cache it*/, false /*locked*/)
-	switch {
-	case err == nil:
-		exists = true
-		if fltPresence == apc.FltExistsOutside {
-			return 0, fmt.Errorf(fmtOutside, lom.Cname(), fltPresence)
-		}
-		if apc.IsFltNoProps(fltPresence) && versionID == "" {
-			return 0, nil // early return: found locally, no props needed
-		}
-	case cmn.IsErrObjNought(err):
-		// object not found locally - try restore if requested
-		if fltPresence == apc.FltPresentCluster {
-			// try to fix local placement if present-on-this-node-but-misplaced
-			exists = lom.RestoreToLocation()
-		}
-	default:
-		return 0, err
-	}
-
-	// 2. handle not-found-locally for AIS buckets or presence-required filters
-	if !exists && (bck.IsAIS() || apc.IsFltPresent(fltPresence)) {
-		return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
-	}
-
-	// version ID: when the in-cluster copy is absent or differs, respond with the matching remote object
-	var voa *cmn.ObjAttrs
-	if versionID != "" {
-		if exists && versionMatches(lom.Bck(), lom, versionID) {
-			if apc.IsFltNoProps(fltPresence) {
-				return 0, nil
-			}
-		} else {
-			if apc.IsFltPresent(fltPresence) {
-				return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
-			}
-			oa, ecode, err := t.headColdVersion(lom, r, versionID, dpq.latestVer)
-			if err != nil {
-				return ecode, err
-			}
-			if apc.IsFltNoProps(fltPresence) {
-				return 0, nil
-			}
-			voa, exists = oa, false
-		}
-	}
-
-	// 3. build object properties from local data
-	var (
-		op    = cmn.ObjectProps{Name: lom.ObjName, Bck: *lom.Bucket(), Present: exists}
-		hasEC bool
-	)
-	if exists {
-		op.ObjAttrs = *lom.ObjAttrs()
-
-		op.Location = lom.Location()
-		op.Mirror.Copies = lom.NumCopies()
-		op.Mirror.Paths = lom.MirrorPaths()
-		if lom.ECEnabled() {
-			if md, err := ec.ObjectMetadata(lom.Bck(), lom.ObjName); err == nil {
-				hasEC = true
-				op.EC.DataSlices = md.Data
-				op.EC.ParitySlices = md.Parity
-				op.EC.IsECCopy = md.IsCopy
-				op.EC.Generation = md.Generation
-			}
-		}
-	}
-
-	// 4. Cold HEAD: check remote backend if object not found locally or if latest version requested
-	latest := dpq.latestVer
-	switch {
-	case voa != nil:
-		op.ObjAttrs = *voa
-		op.ObjAttrs.Atime = 0
-	case versionID != "":
-		// in-cluster copy is the requested version
-	case !exists || latest:
-		oa, ecode, err := t.HeadCold(context.Background(), lom, r)
-		if err != nil {
-			switch {
-			case ecode == http.StatusTooManyRequests || ecode == http.StatusServiceUnavailable:
-				debug.Func(func() { debug.Assertf(cmn.IsErrTooManyRequests(err), "expecting err-remote-retriable, got %T", err) })
-			case ecode != http.StatusNotFound:
-				err = cmn.NewErrFailedTo(t, "HEAD", lom.Cname(), err)
-			case latest:
-				ecode = http.StatusGone
-			}
-			return ecode, err
-		}
-		if apc.IsFltNoProps(fltPresence) {
-			return 0, nil // early return: found remotely, no props needed
-		}
-
-		// reconcile local vs remote attrs
-		switch {
-		case exists && latest:
-			// verify local matches remote (compare with lom.CheckRemoteMD)
-			if e := op.ObjAttrs.CheckEq(oa); e != nil {
-				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
-			}
-		case !exists:
-			// NOTE: Present stays false after cold HEAD (not cached locally)
-			op.ObjAttrs = *oa // use remote attrs
-			op.ObjAttrs.Atime = 0
-		}
-	}
-
-	// 5. serialize to response headers
-	_opToHeader(&op, whdr, hasEC)
-
-	// 6. stats
-	delta := mono.SinceNano(started)
-	vlabs := bvlabs(bck)
-	t.statsT.IncWith(stats.HeadCount, vlabs)
-	t.statsT.AddWith(
-		cos.NamedVal64{Name: stats.HeadLatencyTotal, Value: delta, VarLabs: vlabs},
-	)
-	return 0, nil
-}
-
-// serialize ObjectProps to response headers
-// - note `hasEC` special case
-// - using "Content-Length" to deliver object size (attribute)
-// - https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html
-func _opToHeader(op *cmn.ObjectProps, hdr http.Header, hasEC bool) {
-	hdr.Set(cos.HdrContentLength, strconv.FormatInt(op.ObjAttrs.Size, 10))
-	cmn.ToHeader(&op.ObjAttrs, hdr, op.ObjAttrs.Checksum())
-	cmn.ETagToHeader(&op.ObjAttrs, hdr)
-	if op.ObjAttrs.Cksum == nil {
-		op.ObjAttrs.Cksum = cos.NoneCksum
-	}
-
-	errIter := cmn.IterFields(op, func(tag string, field cmn.IterField) (error, bool) {
-		if !hasEC && strings.HasPrefix(tag, "ec.") {
-			return nil, false
-		}
-		if tag[0] == '.' {
-			return nil, false
-		}
-		v := field.String()
-		if v == "" {
-			return nil, false
-		}
-		name := cmn.PropToHeader(tag)
-		hdr.Set(name, v)
-		return nil, false
-	})
-	debug.AssertNoErr(errIter)
 }
 
 // PATCH /v1/objects/<bucket-name>/<object-name>

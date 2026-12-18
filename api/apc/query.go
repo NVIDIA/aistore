@@ -21,6 +21,8 @@ const (
 
 	QparamProps = "props" // e.g. "checksum, size"|"atime, size"|"cached"|"bucket, size"| ...
 
+	QparamHeadProps = QparamProps // Comma-separated object properties (e.g. name,size or checksum,version). An empty value selects name and size.
+
 	QparamTransient = "transient" // transient - in-memory only
 
 	QparamUUID  = "uuid"  // Transaction/xaction UUID identifier

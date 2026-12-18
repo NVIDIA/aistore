@@ -519,7 +519,7 @@ func TestArchMultiObjMime(t *testing.T) {
 		}
 		flt := xact.ArgsMsg{ID: xid, Kind: apc.ActArchive, Timeout: tools.RebalanceTimeout}
 		tassert.CheckFatal(t, api.WaitForXaction(baseParams, &flt))
-		_, err = api.HeadObject(baseParams, bck, test.archName, api.HeadArgs{FltPresence: apc.FltPresent})
+		_, err = api.HeadObjectV2(baseParams, bck, test.archName, "", api.HeadArgs{FltPresence: apc.FltPresent})
 		tassert.CheckFatal(t, err)
 	}
 }
@@ -1100,7 +1100,7 @@ func testArchKilledPeer(t *testing.T, ext string, allDone, waitRm bool) {
 		a.checkOrig(t, archName, orig, half)
 		return
 	}
-	_, err = api.HeadObject(baseParams, a.bckTo, archName, api.HeadArgs{FltPresence: apc.FltPresent})
+	_, err = api.HeadObjectV2(baseParams, a.bckTo, archName, "", api.HeadArgs{FltPresence: apc.FltPresent})
 	tassert.Errorf(t, cmn.IsStatusNotFound(err), "%s: expected no shard (a truncated object), have %v", cname, err)
 }
 

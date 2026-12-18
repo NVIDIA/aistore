@@ -55,7 +55,7 @@ The URL path for the endpoint. Can include:
 ### 3. Parameters (Optional)
 Parameters are specified in square brackets `[param1=type,param2=type]`. Each parameter has:
 - **Name**: The parameter name (should match definitions in `../api/apc/query.go`)
-- **Type**: The parameter type (`string`, `int`, `bool`, etc.)
+- **Type**: The parameter type (`string`, `int`, `bool`, etc.). Append `required` to require the key and `allowEmptyValue` for a query parameter that accepts an empty value.
 
 ### 4. Actions vs Models: When to use which
 

@@ -212,7 +212,7 @@ $ curl -s -L --head 'http://G/v1/objects/mybucket/myobject?props=name,size&prese
 $ curl -s -L --head 'http://G/v1/buckets/mybucket'
 ```
 
-> **Deprecated: native object HEAD v1.** Omitting the `props` query parameter selects the legacy response. Specify a nonempty `props` value for object HEAD v2, as in the examples above. This does not affect S3-compatible HEAD requests.
+> **Native object HEAD requires `props` as of v5.3.** Omitting the parameter returns HTTP 400 at the gateway and on direct reads from the owning target. Use `?props=` to get the object size in `Content-Length`. The request URI supplies the object name. S3-compatible HEAD accepts requests without `props`.
 
 ### Listing
 

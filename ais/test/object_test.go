@@ -2820,7 +2820,7 @@ func TestMultipartUploadObjectBinding(t *testing.T) {
 			tassert.Fatalf(t, herr != nil && herr.Status == test.wantStatus,
 				"expected HTTP %d for upload bound to %s/%s, got: %v", test.wantStatus, srcBck.Name, srcObj, err)
 
-			_, err = api.HeadObject(baseParams, test.requestBck, requestObj, api.HeadArgs{})
+			_, err = api.HeadObjectV2(baseParams, test.requestBck, requestObj, "", api.HeadArgs{})
 			expectStatus(t, err, http.StatusNotFound)
 
 			err = api.CompleteMultipartUpload(&api.CompleteMptArgs{

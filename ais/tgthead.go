@@ -26,8 +26,9 @@ import (
 	"github.com/NVIDIA/aistore/stats"
 )
 
-// HEAD(object) V2 with selective property retrieval via the `props` query param;
-// cold-HEAD + latest: may call lom.Persist iff detected change (see _syncHEAD)
+// HEAD(object) with selective property retrieval via the `props` query param
+// - empty or absent `props`: name and size only (e.g., intra-cluster presence probes)
+// - cold-HEAD + latest: may call lom.Persist iff detected change (see _syncHEAD)
 func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.Bck, lom *core.LOM) (int, error) {
 	var (
 		started     = mono.NanoTime()
@@ -219,7 +220,7 @@ func _objHeadV2(lom *core.LOM, exists bool, attrs *cmn.ObjAttrs, requestedProps 
 			// extended attrs
 			case apc.GetPropsLocation:
 				if exists {
-					hdr.Set(cmn.PropToHeader("location"), lom.Location())
+					hdr.Set(cmn.HdrObjLocation, lom.Location())
 				}
 			case apc.GetPropsCopies:
 				if exists {

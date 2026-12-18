@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/core/meta"
 )
@@ -121,6 +122,13 @@ var (
 
 // BMD uuid errs
 var errNoBMD = errors.New("no bucket metadata")
+
+// HEAD(object) without `props` (gateway, direct target access)
+func errHeadNoProps(node fmt.Stringer) error {
+	const tip = "use Go api.HeadObjectV2, Python SDK v2.0+, or a current CLI"
+	return fmt.Errorf("%s: HEAD(object) v2 requires the %q query parameter\n"+
+		"Note: HEAD(object) v1 was deprecated in v4.2 and is not supported since v5.3 - %s", node, apc.QparamHeadProps, tip)
+}
 
 // recognize admission failure separately from an unreachable primary
 func isErrKaliveRejected(err error) bool {

@@ -279,8 +279,6 @@ func initDaemon(version, buildTime string) cos.Runner {
 	// init distributed tracing
 	tracing.Init(config.Tracing, t.si, nil, version)
 
-	cmn.InitObjProps2Hdr()
-
 	// check ulimits
 	checkUlimits(apc.UlimitTarget, config.TestingEnv())
 

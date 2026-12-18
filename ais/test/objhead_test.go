@@ -259,11 +259,35 @@ func TestObjHeadV2Selective(t *testing.T) {
 
 	tlog.Logf("Created object %s with size %d and custom metadata\n", objName, objSize)
 
+	t.Run("GatewayProps", func(t *testing.T) {
+		path := proxyURL + apc.URLPathObjects.Join(bck.Name, objName)
+		for _, query := range []string{"", "?props="} {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, path+query, http.NoBody)
+			tassert.CheckFatal(t, err)
+			api.SetAuxHeaders(req, &baseParams)
+			resp, err := baseParams.Client.Do(req)
+			tassert.CheckFatal(t, err)
+			resp.Body.Close()
+			if query == "" {
+				herr := cmn.Str2HTTPErr(resp.Header.Get(apc.HdrError))
+				tassert.Fatalf(t, resp.Request.Response == nil && resp.StatusCode == http.StatusBadRequest && herr != nil && strings.Contains(herr.Message, apc.QparamProps),
+					"expected missing-props error, got %d (%v)", resp.StatusCode, herr)
+				continue
+			}
+			tassert.Fatalf(t, resp.Request.Response != nil && resp.Request.Response.StatusCode == http.StatusTemporaryRedirect,
+				"expected gateway redirect for empty props, got %d", resp.StatusCode)
+			tassert.Fatalf(t, resp.StatusCode == http.StatusOK && resp.ContentLength == objSize,
+				"empty props: %d %v", resp.StatusCode, resp.Header)
+		}
+	})
+
 	t.Run("DefaultProps", func(t *testing.T) {
 		opV2, err := api.HeadObjectV2(baseParams, bck, objName, "", api.HeadArgs{})
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, opV2 != nil, "props should not be nil")
 		tassert.Fatalf(t, opV2.Size == objSize, "size mismatch: expected %d, got %d", objSize, opV2.Size)
+
+		tassert.Fatalf(t, opV2.Name == objName, "expected object name %q, got %q", objName, opV2.Name)
 
 		// These fields should NOT be populated (not requested)
 		tassert.Fatalf(t, opV2.LastModified == "", "last-modified should be empty")

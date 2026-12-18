@@ -478,7 +478,7 @@ func TestRemaisColdGetRanges(t *testing.T) {
 				n := peak.Load()
 				tassert.Fatalf(t, n >= 2 && n <= 4, "expected two to four concurrent readers, got %d", n)
 				tassert.Fatalf(t, ranges.Load() == cos.DivCeil(size, chunk)-1, "unexpected range count %d", ranges.Load())
-				op, err := api.HeadObject(bp, bck, objName, api.HeadArgs{FltPresence: apc.FltPresent})
+				op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsChecksum, api.HeadArgs{FltPresence: apc.FltPresent})
 				tassert.CheckFatal(t, err)
 				if tc.cksum == cos.ChecksumNone {
 					tassert.Fatalf(t, cos.NoneC(op.Cksum), "checksum=none stored %v", op.Cksum)

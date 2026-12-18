@@ -669,6 +669,8 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 				continue
 			}
 			fullKey, typ := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			typ, flags, _ := strings.Cut(typ, " ")
+			options := strings.Fields(flags)
 			desc := ""
 			value := ""
 			in := inQuery
@@ -680,11 +682,13 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 				}
 			}
 			params = append(params, param{
-				Name:        fullKey,
-				Type:        typ,
-				Description: desc,
-				Value:       value,
-				In:          in,
+				Required:        slices.Contains(options, "required"),
+				AllowEmptyValue: slices.Contains(options, "allowEmptyValue"),
+				Name:            fullKey,
+				Type:            typ,
+				Description:     desc,
+				Value:           value,
+				In:              in,
 			})
 		}
 	}

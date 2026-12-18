@@ -2627,10 +2627,21 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 	}
 }
 
-// +gen:endpoint HEAD /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string,\
-// apc.QparamSilent=bool]
+// +gen:endpoint HEAD /v1/objects/{bucket-name}/{object-name}[apc.QparamHeadProps=string required allowEmptyValue,apc.QparamProvider=string,\
+// apc.QparamNamespace=string,apc.QparamSilent=bool]
 // Get object metadata and properties
 func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request) {
+	apireq := apiReqAlloc(2, apc.URLPathObjects.L, false /*dpq*/)
+	if err := p.parseReq(w, r, apireq); err != nil {
+		apiReqFree(apireq)
+		return
+	}
+	// reject HEAD(object) v1
+	if !apireq.query.Has(apc.QparamHeadProps) {
+		apiReqFree(apireq)
+		p.writeErr(w, r, errHeadNoProps(p), http.StatusBadRequest)
+		return
+	}
 	bckArgs := allocBctx()
 	{
 		bckArgs.p = p
@@ -2638,8 +2649,12 @@ func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request) {
 		bckArgs.r = r
 		bckArgs.perms = apc.AceObjHEAD
 		bckArgs.createAIS = false
+		bckArgs.bck, bckArgs.query = apireq.bck, apireq.query
 	}
-	bck, objName, err := p._parseReqTry(w, r, bckArgs)
+	objName := apireq.items[1]
+	bck, err := bckArgs.initAndTry()
+	apiReqFree(apireq)
+	freeBctx(bckArgs)
 	if err != nil {
 		return
 	}

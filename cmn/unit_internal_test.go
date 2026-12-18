@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -606,5 +607,44 @@ func TestHasSpecialSymbols(t *testing.T) {
 	}
 	if HasSpecialSymbols("/v1/objects/bck/train/n01440764_10026.JPEG") {
 		t.Fatal("false positive")
+	}
+}
+
+func TestObjPropHeaders(t *testing.T) {
+	type serializer interface {
+		ToHeader(http.Header)
+		FromHeader(http.Header) error
+	}
+	tests := []struct {
+		prefix   string
+		src, dst serializer
+	}{
+		{"ec", &EC{Generation: 1, DataSlices: 2, ParitySlices: 3, IsECCopy: true}, &EC{}},
+		{"mirror", &Mirror{Copies: 2, Paths: []string{"/mp1", "/mp2"}}, &Mirror{}},
+		{"chunks", &Chunks{ChunkCount: 3, MaxChunkSize: 1024}, &Chunks{}},
+	}
+	for _, test := range tests {
+		t.Run(test.prefix, func(t *testing.T) {
+			hdr := make(http.Header)
+			test.src.ToHeader(hdr)
+			err := IterFields(test.src, func(tag string, f IterField) (error, bool) {
+				if reflect.ValueOf(f.Value()).IsZero() {
+					t.Errorf("set %q to a nonzero value to exercise the decoder", tag)
+				}
+				if key := apc.PropToHeader(test.prefix + "." + tag); hdr.Get(key) == "" {
+					t.Errorf("missing header %q", key)
+				}
+				return nil, false
+			}, IterOpts{OnlyRead: true, IncludeOmitEmpty: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := test.dst.FromHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(test.src, test.dst) {
+				t.Errorf("decoded %+v, expected %+v", test.dst, test.src)
+			}
+		})
 	}
 }
