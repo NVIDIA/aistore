@@ -1008,7 +1008,8 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 		}
 		return
 	}
-	if fs.IsShortFntl(lom.ObjName) {
+	short := fs.IsFntl(lom.ObjName) || fs.IsShortFntl(lom.ObjName)
+	if short {
 		if err := lom.Load(false /*cache it*/, false /*locked*/); err != nil || lom.IsFntl() {
 			xcln.stats.skipFntl.Inc()
 			return
@@ -1018,7 +1019,7 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 	lom.Uncache()
 	// and load
 	if errLoad := lom.Load(false /*cache it*/, false /*locked*/); errLoad != nil {
-		if fs.IsShortFntl(lom.ObjName) {
+		if short {
 			// literal or unresolved FNTL - can't tell, keep
 			xcln.stats.skipFntl.Inc()
 			return

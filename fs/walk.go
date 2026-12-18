@@ -10,6 +10,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
@@ -83,6 +84,44 @@ func Walk(opts *WalkOpts) error {
 		return err
 	}
 	return useWalker.walk(fqns, opts)
+}
+
+// walk the entire bucket (opts.Bck, opts.CTs) and visit only:
+// - directories on the way to (or under) `prefix`, and the files therein;
+// - root-level shortened (FNTL) names - callers must check those after resolving the original name
+// (compare w/ WalkOpts.Prefix that walks bdir/prefix only)
+func WalkPrefix(opts *WalkOpts, prefix string) error {
+	if prefix == "" {
+		return Walk(opts)
+	}
+	debug.Assert(opts.Prefix == "" && opts.Bck.Name != "" && len(opts.CTs) > 0)
+	var (
+		bdirs   = make([]string, len(opts.CTs))
+		pfxs    = make([]string, len(opts.CTs))
+		scoped  = *opts
+		visitCb = opts.Callback
+	)
+	for i, ct := range opts.CTs {
+		bdirs[i] = opts.Mi.MakePathCT(&opts.Bck, ct)
+		pfxs[i] = bdirs[i] + string(filepath.Separator) + prefix // (not filepath.Join: keep trailing '/')
+	}
+	scoped.Callback = func(fqn string, de DirEntry) error {
+		for i, bdir := range bdirs {
+			if !strings.HasPrefix(fqn, bdir) {
+				continue
+			}
+			if de.IsDir() {
+				if !cmn.DirHasOrIsPrefix(fqn, pfxs[i]) {
+					return filepath.SkipDir
+				}
+			} else if !strings.HasPrefix(fqn, pfxs[i]) && !IsShortFntl(fqn[len(bdir)+1:]) {
+				return nil
+			}
+			break
+		}
+		return visitCb(fqn, de)
+	}
+	return Walk(&scoped)
 }
 
 func resolveFQNs(opts *WalkOpts) (fqns []string, err error) {

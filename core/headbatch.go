@@ -484,7 +484,7 @@ func (ent *HdbEnt) Unchanged(lom *LOM) bool {
 func (ent *HdbEnt) init(lom *LOM, b *cmn.Bck) {
 	ent.bck = cmn.Bck{Name: b.Name, Provider: b.Provider, Ns: b.Ns}
 	ent.LIF = lom.LIF()
-	ent.name = lom.OrigObjName()
+	ent.name = lom.ObjName
 	ent.ver = lom.Version()
 	if ck := lom.Checksum(); ck != nil {
 		ent.cksum = *ck

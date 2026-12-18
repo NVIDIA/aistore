@@ -35,6 +35,8 @@ where:
 | Content type | `%ob` | `%ob` | Content kind: objects, EC slices, chunks, manifests |
 | Object | `images/dog.jpeg` | `images/dog.jpeg` | Object name (preserves virtual directory structure) |
 
+For [long object names (FNTL)](/docs/long_names.md#storage-and-maintenance), the entry under `%ob` is a shortened filename. The object metadata retains the original full path.
+
 ### Content types
 
 Within each bucket directory, AIS organizes content by type:

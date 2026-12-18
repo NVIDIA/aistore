@@ -179,7 +179,7 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 	_, custom := r.Header[apc.HdrObjCustomMD]
 	switch {
 	case poi.owt == cmn.OwtCopy:
-		// replace, with or without source custom MD (compare w/ Copy2FQN and lom.CopyAttrs; finalize restores orig_fntl)
+		// replace, with or without source custom MD (compare w/ lom.CopyTo and lom.CopyAttrs; finalize restores orig_fntl)
 		poi.lom.SetCustomMD(nil)
 	case custom:
 		// merge user-specified custom MD with the existing one, if any
@@ -2414,7 +2414,9 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 	if poi.owt == cmn.OwtCopy {
 		// preserve src metadata when copying (vs. transforming)
 		dst.CopyVersion(lom)
-		dst.SetCustomMD(maps.Clone(lom.GetCustomMD())) // (source is rlocked via GetROC)
+		custom := maps.Clone(lom.GetCustomMD()) // (source is rlocked via GetROC)
+		delete(custom, cmn.OrigFntl)
+		dst.SetCustomMD(custom)
 	}
 
 	ecode, err := poi.putObject()
@@ -2460,15 +2462,11 @@ func (coi *coi) _regular(t *target, lom, dst *core.LOM, lcopy bool) (res xs.CoiR
 	}
 
 	// TODO: add a metric to count and size local copying
-	dst2, err := lom.Copy2FQN(dst.FQN, coi.Buf)
-	if res.Err = err; res.Err == nil {
+	if res.Err = lom.CopyTo(dst, coi.Buf); res.Err == nil {
 		res.Lsize = lom.Lsize()
 		if coi.Finalize {
-			t.putMirror(dst2)
+			t.putMirror(dst)
 		}
-	}
-	if dst2 != nil {
-		core.FreeLOM(dst2)
 	}
 	return res
 }
@@ -2478,7 +2476,7 @@ func (coi *coi) _chunk(t *target, lom, dst *core.LOM, dstChunkSize int64) (res x
 	if resp.Err != nil {
 		return xs.CoiRes{Ecode: resp.Ecode, Err: resp.Err}
 	}
-	// preserve source version and custom metadata - same as Copy2FQN in _regular
+	// preserve source version and custom metadata - same as lom.CopyTo in _regular
 	// (CopyAttrs replaces custom MD key by key - dst must not alias the source's map;
 	// size and atime get overwritten upon completion)
 	dst.CopyAttrs(lom, true /*skip checksum: computed upon completion*/)

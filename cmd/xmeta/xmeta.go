@@ -306,7 +306,7 @@ func extractECMeta() (err error) {
 		}
 	}
 	var v *ec.Metadata
-	v, err = ec.LoadMetadata(flags.in)
+	v, err = ec.LoadMetafile(flags.in)
 	if err != nil {
 		return err
 	}

@@ -89,7 +89,7 @@ cluster		get		nbi		rmo		storage
 
 AIS stores objects as plain files ([on-disk layout](/docs/on_disk_layout.md)) - thus, the freedom to copy or move your data at any time using familiar Linux `tar(1)`, `scp(1)`, `rsync(1)` and similar.
 
-> Exceptions are chunked objects (chunks plus a manifest) and very long object names (hashed on disk).
+> Exceptions are chunked objects (chunks plus a manifest) and [very long object names](/docs/long_names.md) (FNTL, hashed on disk).
 
 For developers and data scientists, there's also:
 

@@ -94,7 +94,8 @@ var _ = Describe("Mirror", func() {
 			lom.Lock(true)
 			defer lom.Unlock(true)
 			copyFQN := mi2.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-			clone, err := lom.Copy2FQN(copyFQN, nil)
+			clone := newBasicLom(copyFQN)
+			err := lom.CopyTo(clone, nil)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(expectedCopyFQN).To(BeARegularFile())
 			Expect(clone.Lsize(true)).To(BeEquivalentTo(testObjectSize))
@@ -138,11 +139,11 @@ var _ = Describe("Mirror", func() {
 			Expect(lom.Persist()).NotTo(HaveOccurred())
 
 			lom.Lock(true)
-			copyLOM, err := lom.Copy2FQN(expectedCopyFQN, nil)
+			copyLOM := newBasicLom(expectedCopyFQN)
+			err := lom.CopyTo(copyLOM, nil)
 			lom.Unlock(true)
 			Expect(err).ShouldNot(HaveOccurred())
 
-			defer core.FreeLOM(copyLOM)
 			Expect(expectedCopyFQN).To(BeARegularFile())
 
 			prev := newBasicLom(defaultObjFQN)
@@ -166,7 +167,8 @@ var _ = Describe("Mirror", func() {
 			lom.Lock(true)
 			defer lom.Unlock(true)
 			copyFQN := mi2.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-			clone, err := lom.Copy2FQN(copyFQN, nil)
+			clone := newBasicLom(copyFQN)
+			err := lom.CopyTo(clone, nil)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(expectedCopyFQN).To(BeARegularFile())
 

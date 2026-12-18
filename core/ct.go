@@ -130,7 +130,7 @@ func NewCTFromParsed(parsed *fs.ParsedFQN, fqn string) *CT {
 // bare minimum: from LOM
 func NewCTFromLOM(lom *LOM, ctType string, extras ...string) (ct *CT) {
 	ct = &CT{
-		objName:     lom.ObjName,
+		objName:     lom.diskName(),
 		contentType: ctType,
 		bck:         meta.CloneBck(lom.Bucket()), // independent of the pooled LOM
 		mi:          lom.mi,
@@ -143,7 +143,7 @@ func NewCTFromLOM(lom *LOM, ctType string, extras ...string) (ct *CT) {
 
 // same as above but with a designated mountpath
 func newChunkCT(lom *LOM, mi *fs.Mountpath) (ct *CT) {
-	ct = &CT{objName: lom.ObjName, bck: lom.Bck(), contentType: fs.ChunkCT}
+	ct = &CT{objName: lom.diskName(), bck: lom.Bck(), contentType: fs.ChunkCT}
 	ct.mi = mi // instead of ct.init()
 	return
 }
@@ -250,7 +250,11 @@ func (ct *CT) saveAndRename(tmpfqn string, reader io.Reader, buf []byte, cksumTy
 
 func (lom *LOM) GenFQN(cttype string, extras ...string) string {
 	debug.Assert(lom.mi != nil)
-	return fs.CSM.Gen(lom.ObjName, cttype, lom.Bucket(), lom.mi, extras...)
+	name := lom.diskName()
+	if cttype == fs.ChunkMetaCT && len(extras) != 0 {
+		name = lom.ObjName // keep partial manifests addressable across upgrades
+	}
+	return fs.CSM.Gen(name, cttype, lom.Bucket(), lom.mi, extras...)
 }
 
 func (ct *CT) GenFQN(cttype string, extras ...string) string {

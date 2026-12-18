@@ -311,6 +311,38 @@ func TestRecvDrainError(t *testing.T) {
 	}
 }
 
+// a nonmatching logical directory on a flattened file must not prune its physical siblings
+func TestFntlRebalancePrefix(t *testing.T) {
+	mi, bck := tstInitMpath(t)
+	name := "other/" + strings.Repeat("a", 280)
+	ofqn := mi.MakePathFQN(&bck, fs.ObjCT, name)
+	fqn := tstPutObj(t, bck, fs.ShortenFntl(ofqn), tstObjSpec{})
+	var lom core.LOM
+	if err := lom.InitFQN(fqn, &bck); err != nil {
+		t.Fatal(err)
+	}
+	lom.Lock(true)
+	if err := lom.Load(false, true); err != nil {
+		t.Fatal(err)
+	}
+	lom.SetCustomKey(cmn.OrigFntl, ofqn)
+	if err := lom.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	lom.UncacheDel()
+	lom.Unlock(true)
+
+	args := tstClnArgs(t)
+	args.prefix, args.bck = "wanted/", meta.NewBck(bck.Name, apc.AIS, cmn.NsGlobal)
+	j := &clnJogger{rebJogger: rebJogger{rargs: &args.rargs}, clnArgs: args}
+	if _, err := j.rebJogger._lwalk(&core.LOM{}, fqn); err != cmn.ErrSkip {
+		t.Fatalf("migration: %v", err)
+	}
+	if err := j._lwalk(&core.LOM{}, fqn); err != cmn.ErrSkip {
+		t.Fatalf("cleanup: %v", err)
+	}
+}
+
 // a per-object failure must not truncate the mountpath walk
 func TestJoggerWalkContinuesOnObjErr(t *testing.T) {
 	const numObjs = 3 // NOTE: must stay under cos.Errs cap

@@ -549,7 +549,7 @@ func damageMetadataCksum(t *testing.T, slicePath string) {
 	ct, err := core.NewCTFromFQN(slicePath, nil)
 	tassert.CheckFatal(t, err)
 	metaFQN := ct.GenFQN(fs.ECMetaCT)
-	md, err := ec.LoadMetadata(metaFQN)
+	md, err := ec.LoadMetafile(metaFQN)
 	tassert.CheckFatal(t, err)
 	md.CksumValue = "01234"
 	err = jsp.Save(metaFQN, md, jsp.Plain(), nil)

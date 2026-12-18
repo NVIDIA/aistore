@@ -128,25 +128,8 @@ func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
 
 	switch {
 	case cos.IsErrFntl(err):
-		// - when creating LOM: fixup fntl in place
-		// - otherwise, return fntl error (with an implied requirement that caller must handle it)
-		if fqn != lom.FQN {
-			return nil, err
-		}
-		var (
-			short = lom.shortenFntl()
-			saved = lom.pushFntl(short)
-		)
-		fh, err = os.OpenFile(short[0], _openFlags, cos.PermRWR)
-		if err == nil {
-			lom.setlmfl(lmflFntl)
-			lom.SetCustomKey(cmn.OrigFntl, saved[0])
-		} else {
-			debug.AssertFunc(func() bool { return !cos.IsErrFntl(err) })
-			lom.popFntl(saved)
-			lom.DelCustomKey(cmn.OrigFntl)
-		}
-		return fh, err
+		debug.Assert(fqn != lom.FQN, lom.Cname()) // the main FQN is shortened at init
+		return nil, err                           // work, chunk, or slice
 	case !cos.IsNotExist(err):
 		T.FSHC(err, lom.Mountpath(), fqn)
 		return nil, err
@@ -323,21 +306,12 @@ func (lom *LOM) RenameFinalize(wfqn string) error {
 		return e
 	}
 
-	// (handle proactively)
-	// note that generated work/chunk/etc. names are handled in fs.CSM.Gen();
-	// finalize is the last place that can still hit ENAMETOOLONG
-	var saved []string
-	if fs.IsFntl(lom.ObjName) {
-		short := lom.shortenFntl()
-		saved = lom.pushFntl(short)
-	}
+	// (main FQN: shortened at init; work/chunk/etc. names: fs.CSM.Gen())
+	debug.Func(func() { debug.Assert((lom.origFQN != "") == fs.IsFntl(lom.ObjName), lom.Cname()) })
 
 	err := lom.RenameToMain(wfqn)
 	if err == nil {
-		if len(saved) > 0 {
-			lom.SetCustomKey(cmn.OrigFntl, saved[0])
-			lom.setlmfl(lmflFntl)
-		}
+		lom.setFntlMD()
 		// new content: PUT, cold GET, append, chunked completion
 		if lom.HasShardIdx() {
 			lom.dropSidx()
@@ -345,9 +319,6 @@ func (lom *LOM) RenameFinalize(wfqn string) error {
 		return nil
 	}
 	debug.AssertFunc(func() bool { return !cos.IsErrFntl(err) })
-	if len(saved) > 0 {
-		lom.popFntl(saved) // undo
-	}
 	if !cos.IsErrMv(err) {
 		T.FSHC(err, lom.Mountpath(), wfqn)
 		err = cmn.NewErrFailedTo(T, "finalize", lom.Cname(), err)

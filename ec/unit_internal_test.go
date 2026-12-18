@@ -104,7 +104,7 @@ func TestECCommit(t *testing.T) {
 				b, err := os.ReadFile(ct.FQN())
 				tassert.CheckFatal(t, err)
 				tassert.Errorf(t, string(b) == data, "data=%q, want %q", b, data)
-				stored, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+				stored, err := LoadMetafile(ct.GenFQN(fs.ECMetaCT))
 				tassert.CheckFatal(t, err)
 				tassert.Errorf(t, stored.Generation == generation, "generation=%d, want %d", stored.Generation, generation)
 			}
@@ -396,7 +396,7 @@ func TestECCommitRecheck(t *testing.T) {
 		t.Helper()
 		b, err := os.ReadFile(ct.FQN())
 		tassert.CheckFatal(t, err)
-		stored, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+		stored, err := LoadMetafile(ct.GenFQN(fs.ECMetaCT))
 		tassert.CheckFatal(t, err)
 		tassert.Errorf(t, string(b) == data && stored.SliceID == sliceID, "got (%q, slice %d), want (%q, slice %d)",
 			b, stored.SliceID, data, sliceID)
@@ -439,7 +439,7 @@ func TestECCommitRecheck(t *testing.T) {
 
 	// examined: damaged metafile; still damaged - repair
 	tassert.CheckFatal(t, os.WriteFile(ct.GenFQN(fs.ECMetaCT), []byte("damaged"), cos.PermRWR))
-	_, err = LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+	_, err = LoadMetafile(ct.GenFQN(fs.ECMetaCT))
 	tassert.Fatalf(t, IsErrDamagedMetafile(err), "expected damaged metafile, got %v", err)
 	tassert.CheckFatal(t, writeDamaged(2, "two"))
 	check("two", 2)
@@ -599,7 +599,7 @@ func TestECCommitFinalizeFailure(t *testing.T) {
 				b, err := os.ReadFile(ct.FQN())
 				tassert.CheckFatal(t, err)
 				tassert.Errorf(t, string(b) == data, "data %q, expected %q", b, data)
-				m, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+				m, err := LoadMetafile(ct.GenFQN(fs.ECMetaCT))
 				tassert.CheckFatal(t, err)
 				tassert.Errorf(t, m.Generation == gen, "generation %d, expected %d", m.Generation, gen)
 			}
@@ -655,7 +655,7 @@ func TestECCommitDamagedMetafile(t *testing.T) {
 	hdr := &transport.ObjHdr{Bck: *bck.Bucket(), ObjName: name, ObjAttrs: cmn.ObjAttrs{Size: 3}}
 	args := &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("one")}
 	tassert.CheckFatal(t, WriteSliceAndMeta(hdr, args))
-	loaded, err := LoadMetadata(metaFQN)
+	loaded, err := LoadMetafile(metaFQN)
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, loaded.Generation == 1, "generation %d", loaded.Generation)
 
@@ -768,7 +768,7 @@ func TestECInvalidateEqualSize(t *testing.T) {
 	lom.Unlock(true)
 	j := &putJogger{parent: &XactPut{}}
 	j.invalidate(lom)
-	_, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
+	_, err := LoadMetafile(lom.GenFQN(fs.ECMetaCT))
 	tassert.Errorf(t, cos.IsNotExist(err), "old generation survived equal-size PUT: %v", err)
 }
 
@@ -790,7 +790,7 @@ func TestECInvalidateLoadError(t *testing.T) {
 
 	j := &putJogger{parent: &XactPut{}}
 	j.invalidate(lom)
-	_, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
+	_, err := LoadMetafile(lom.GenFQN(fs.ECMetaCT))
 	tassert.Errorf(t, err == nil, "generation removed on load error: %v", err)
 }
 
@@ -817,7 +817,7 @@ func TestECFinalizeMeta(t *testing.T) {
 	lom.UncacheDel()
 	tassert.CheckFatal(t, fs.SetXattr(lom.FQN, fs.XattrLOM, []byte("corrupted")))
 	tassert.CheckFatal(t, finalize(2))
-	stored, err := LoadMetadata(ctMeta.FQN())
+	stored, err := LoadMetafile(ctMeta.FQN())
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, stored.Generation == 2, "generation=%d, want 2", stored.Generation)
 
@@ -825,7 +825,7 @@ func TestECFinalizeMeta(t *testing.T) {
 	core.T.(*mock.TargetMock).BO = mock.NewBaseBownerMock()
 	err = finalize(3)
 	tassert.Errorf(t, cmn.IsErrBckNotFound(err), "expected bucket not found, got %v", err)
-	_, err = LoadMetadata(ctMeta.FQN())
+	_, err = LoadMetafile(ctMeta.FQN())
 	tassert.Errorf(t, cos.IsNotExist(err), "metafile survived bucket destruction: %v", err)
 }
 
@@ -843,7 +843,7 @@ func TestECGenerationInvalidate(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	j := &putJogger{parent: &XactPut{}}
 	j.invalidate(lom) // absent destination: the metafile is obsolete
-	_, err = LoadMetadata(ctMeta.FQN())
+	_, err = LoadMetafile(ctMeta.FQN())
 	tassert.Errorf(t, cos.IsNotExist(err), "metafile survived invalidation: %v", err)
 	next, err := nextGeneration(ctMeta)
 	tassert.CheckFatal(t, err)
@@ -887,16 +887,16 @@ func TestECOpenCTSnapshot(t *testing.T) {
 	lom.SetVersion("2")
 	md := &Metadata{MDVersion: MDVersionLast, Generation: 2, Size: 3, Data: 1, Parity: 1, ObjVersion: "2"}
 	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, &WriteArgs{MD: md.NewPack(), Generation: 2, Reader: strings.NewReader("new")}))
-	ct := core.NewCTFromLOM(lom, fs.ObjCT)
+	ct := CT{core.NewCTFromLOM(lom, fs.ObjCT)}
 	old := *md
 	old.Generation--
-	_, _, err := OpenCT(ct, &old)
+	_, _, err := ct.Open(&old)
 	tassert.Errorf(t, errors.Is(err, ErrorCTChanged), "opened a newer replica with old metadata: %v", err)
 	old = *md
 	old.ObjVersion = "1"
-	_, _, err = OpenCT(ct, &old)
+	_, _, err = ct.Open(&old)
 	tassert.Errorf(t, errors.Is(err, ErrorCTChanged), "opened another version with the same generation: %v", err)
-	reader, attrs, err := OpenCT(ct, md)
+	reader, attrs, err := ct.Open(md)
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, attrs.Version() == "2", "version=%s", attrs.Version())
 	if lom.TryLock(true) {
@@ -912,7 +912,7 @@ func TestECOpenCTSnapshot(t *testing.T) {
 
 	// removed since selected (rebalance skips it)
 	tassert.CheckFatal(t, cos.RemoveFile(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN()))
-	_, _, err = OpenCT(ct, md)
+	_, _, err = ct.Open(md)
 	tassert.Errorf(t, cos.IsNotExist(err), "expected not-exist, got %v", err)
 }
 
@@ -930,7 +930,7 @@ func TestECOpenMisplacedReplica(t *testing.T) {
 	for _, err := range fs.CreateBucket(bck.Bucket(), false) {
 		tassert.CheckFatal(t, err)
 	}
-	lom := core.AllocLOM("misplaced")
+	lom := core.AllocLOM("dir/" + strings.Repeat("m", 280))
 	tassert.CheckFatal(t, lom.InitBck(bck))
 	defer core.FreeLOM(lom)
 	lom.SetSize(3)
@@ -947,14 +947,18 @@ func TestECOpenMisplacedReplica(t *testing.T) {
 			}
 		}
 	}
-	objFQN := dst.MakePathFQN(bck.Bucket(), fs.ObjCT, lom.ObjName)
-	metaFQN := dst.MakePathFQN(bck.Bucket(), fs.ECMetaCT, lom.ObjName)
+	objFQN := lom.PathOn(dst, fs.ObjCT)
+	metaFQN := lom.PathOn(dst, fs.ECMetaCT)
 	tassert.CheckFatal(t, cos.Rename(lom.FQN, objFQN))
 	tassert.CheckFatal(t, cos.Rename(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN(), metaFQN))
 
 	ct, err := core.NewCTFromFQN(objFQN, core.T.Bowner())
 	tassert.CheckFatal(t, err)
-	reader, _, err := OpenCT(ct, md)
+	replica := CT{ct}
+	stored, err := replica.LoadMetafile()
+	tassert.CheckFatal(t, err)
+	tassert.Errorf(t, stored.Generation == md.Generation, "generation %d", stored.Generation)
+	reader, _, err := replica.Open(md)
 	tassert.CheckFatal(t, err)
 	b, err := io.ReadAll(reader)
 	tassert.CheckFatal(t, err)
@@ -964,6 +968,111 @@ func TestECOpenMisplacedReplica(t *testing.T) {
 	tassert.Errorf(t, locked, "rlock leaked")
 	if locked {
 		lom.Unlock(true)
+	}
+}
+
+// a receiver starts with the wire name; a later request must find the same replica and metafile
+func TestECFntlReplica(t *testing.T) {
+	bck := initECFiles(t)
+	name := "dir/" + strings.Repeat("r", 280)
+	hdr := &transport.ObjHdr{Bck: *bck.Bucket(), ObjName: name, ObjAttrs: cmn.ObjAttrs{Size: 3}}
+	lom, err := AllocLomFromHdr(hdr)
+	tassert.CheckFatal(t, err)
+	md := &Metadata{MDVersion: MDVersionLast, Generation: 1, Size: 3, Data: 1, Parity: 1, IsCopy: true}
+	args := &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("abc")}
+	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, args))
+	lom.UncacheDel()
+	stored, err := ObjectMetadata(bck, name)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, stored.Generation == md.Generation, "generation %d", stored.Generation)
+
+	var attrs cmn.ObjAttrs
+	reader, err := newReplicaResponse(&attrs, hrwLOM(t, bck, name), md)
+	tassert.CheckFatal(t, err)
+	data, err := io.ReadAll(reader)
+	tassert.CheckFatal(t, reader.Close())
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, string(data) == "abc", "replica data %q", data)
+}
+
+func TestFntlLegacyEC(t *testing.T) {
+	bck := initECFiles(t)
+	_, err := fs.AddTestMpath(t.TempDir(), "ec-other")
+	tassert.CheckFatal(t, err)
+	for _, err := range fs.CreateBucket(bck.Bucket(), false) {
+		tassert.CheckFatal(t, err)
+	}
+	const payload = "abc"
+	for _, oldSender := range []bool{false, true} {
+		for _, replica := range []bool{false, true} {
+			t.Run(fmt.Sprintf("sender-basename=%t/replica=%t", oldSender, replica), func(t *testing.T) {
+				name := t.Name() + "/" + strings.Repeat("n", 280)
+				sender := &fs.Mountpath{Path: "/old-primary/mp"}
+				key := fs.ShortenFntl(sender.MakePathFQN(bck.Bucket(), fs.ObjCT, name))
+				wire, base := name, fs.ShortenFntl(name)
+				if oldSender {
+					// exercise HRW(sender basename) on a different mountpath
+					logical := hrwLOM(t, bck, name)
+					defer core.FreeLOM(logical)
+					for i := range 100 {
+						sender.Path = fmt.Sprintf("/old-primary/mp%d", i)
+						key = fs.ShortenFntl(sender.MakePathFQN(bck.Bucket(), fs.ObjCT, name))
+						mi, _, err := fs.Hrw(bck.MakeUname(key))
+						tassert.CheckFatal(t, err)
+						if mi != logical.Mountpath() {
+							wire, base = key, key
+							break
+						}
+					}
+					tassert.Fatalf(t, wire == key, "failed to place the old peer on a different mountpath")
+				}
+				lom := hrwLOM(t, bck, wire)
+				defer core.FreeLOM(lom)
+				mi := lom.Mountpath()
+				md := &Metadata{MDVersion: MDVersionLast, Generation: 42, Size: int64(len(payload)), Data: 1, Parity: 1, FullReplica: "old-primary", IsCopy: replica}
+				if replica {
+					lom.Lock(true)
+					fh, err := lom.Create()
+					tassert.CheckFatal(t, err)
+					_, err = fh.Write([]byte(payload))
+					tassert.CheckFatal(t, err)
+					tassert.CheckFatal(t, fh.Close())
+					lom.SetSize(md.Size)
+					lom.SetAtimeUnix(time.Now().UnixNano())
+					tassert.CheckFatal(t, lom.PersistMain(false))
+					lom.UncacheDel()
+					lom.Unlock(true)
+				} else {
+					md.SliceID = 1
+					tassert.CheckFatal(t, os.WriteFile(mi.MakePathFQN(bck.Bucket(), fs.ECSliceCT, base), []byte(payload), cos.PermRWR))
+				}
+				md.Daemons = cos.MapStrUint16{md.FullReplica: 0, core.T.SID(): uint16(md.SliceID)}
+				tassert.CheckFatal(t, os.WriteFile(mi.MakePathFQN(bck.Bucket(), fs.ECMetaCT, base), md.NewPack(), cos.PermRWR))
+				_, err := ObjectMetadata(bck, name)
+				tassert.Fatalf(t, cos.IsNotExist(err), "unexpected canonical sidecar: %v", err)
+				_, err = LegacyMetadata(bck, name, key, md.Generation+1, md.FullReplica)
+				tassert.Fatalf(t, cos.IsNotExist(err), "accepted another generation: %v", err)
+				_, err = LegacyMetadata(bck, name, key, md.Generation, "another-owner")
+				tassert.Fatalf(t, cos.IsNotExist(err), "accepted another owner: %v", err)
+				_, err = LegacyMetadata(bck, name, key, 0, md.FullReplica)
+				tassert.Fatalf(t, cos.IsNotExist(err), "accepted an unverified generation: %v", err)
+				wrong := *md
+				wrong.Daemons = cos.MapStrUint16{md.FullReplica: 0}
+				old, err := findLegacyCT(bck, name, key, md.Generation, md.FullReplica)
+				tassert.CheckFatal(t, err)
+				var attrs cmn.ObjAttrs
+				_, err = old.open(&attrs, &wrong, !replica)
+				tassert.Fatalf(t, errors.Is(err, ErrorCTChanged), "accepted an unlisted peer: %v", err)
+				old, err = findLegacyCT(bck, name, key, md.Generation, md.FullReplica)
+				tassert.CheckFatal(t, err)
+				reader, err := old.open(&attrs, md, !replica)
+				tassert.CheckFatal(t, err)
+				data, err := io.ReadAll(reader)
+				tassert.CheckFatal(t, reader.Close())
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, string(data) == payload, "read %q", data)
+			})
+		}
 	}
 }
 

@@ -256,8 +256,7 @@ func (r *XactBckEncode) encode(lom *core.LOM, _ []byte) error {
 		nlog.Warningln("failed to generate md FQN for", lom.Cname(), "err:", err)
 		return err
 	}
-	mdFQN := ct.FQN()
-	md, err := LoadMetadata(mdFQN)
+	md, err := CT{ct}.LoadMetafile()
 	// If metafile exists, the object has been already encoded. But for
 	// replicated objects we have to fall through. Otherwise, bencode
 	// won't recover any missing replicas
@@ -265,8 +264,8 @@ func (r *XactBckEncode) encode(lom *core.LOM, _ []byte) error {
 		return nil
 	}
 	if err != nil && !cos.IsNotExist(err) {
-		nlog.Warningln("failed to fstat", mdFQN, "err:", err)
-		if errDel := os.Remove(mdFQN); errDel != nil {
+		nlog.Warningln("failed to fstat", ct.FQN(), "err:", err)
+		if errDel := os.Remove(ct.FQN()); errDel != nil {
 			nlog.Warningln("nested err: failed to delete broken metafile:", errDel)
 			return nil
 		}

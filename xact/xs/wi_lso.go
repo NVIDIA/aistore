@@ -104,7 +104,7 @@ func archAfter(archName, token string) bool {
 
 // new entry to be added to the listed page (note: slow path)
 func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
-	en = &cmn.LsoEnt{Name: lom.OrigObjName(), Flags: status | apc.EntryIsCached}
+	en = &cmn.LsoEnt{Name: lom.ObjName, Flags: status | apc.EntryIsCached}
 
 	if lom.IsChunked(true /*allow not loaded*/) {
 		en.SetFlag(apc.EntryIsChunked)
@@ -129,12 +129,7 @@ func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
 
 // NOTE: slow path if lom.Bck is remote
 func checkRemoteMD(lom *core.LOM, en *cmn.LsoEnt) {
-	// the backend knows the original name (see core/lom_fntl.go)
-	// TODO: remove when lom.ObjName is always the original name
-	saved := lom.ObjName
-	lom.ObjName = lom.OrigObjName()
 	res := lom.CheckRemoteMD(false /*locked*/, false /*sync*/, nil /*origReq*/)
-	lom.ObjName = saved
 
 	switch {
 	case res.Eq:
@@ -174,7 +169,7 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 		return nil, nil
 	}
 	if wi.msg.IsFlagSet(apc.LsInArchOnly) {
-		if _, err := archive.Mime("", fqn); err != nil {
+		if _, err := archive.Mime("", lom.ObjName); err != nil {
 			return nil, nil
 		}
 	}
@@ -196,7 +191,7 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 	}
 
 	// [shortcut]: name-only optimizes-out loading md (NOTE: won't show misplaced and copies)
-	if wi.msg.IsFlagSet(apc.LsNameOnly) && !fs.IsShortFntl(lom.ObjName) {
+	if wi.msg.IsFlagSet(apc.LsNameOnly) && !fs.IsShortFntl(lom.ObjName) && !fs.IsFntl(lom.ObjName) {
 		if !isOK(status) {
 			return nil, nil
 		}

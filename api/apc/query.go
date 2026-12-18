@@ -157,6 +157,9 @@ const (
 
 	// Request to restore an object
 	QparamECObject = "object"
+	// generation-qualified reads of pre-5.3 FNTL peers
+	QparamECLegacyBase = "ec_legacy_base"
+	QparamECGeneration = "ec_generation"
 
 	// AIS native multipart APIs use
 	// canonical S3 constants

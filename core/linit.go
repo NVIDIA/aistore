@@ -43,11 +43,16 @@ func (lom *LOM) PreInit(fqn string) error {
 	}
 	debug.Assert(parsed.ContentType == fs.ObjCT)
 	lom.setHRW(hrwFQN == fqn)
-	lom.FQN = fqn
+	lom.FQN, lom.origFQN = fqn, ""
 	lom.mi = parsed.Mountpath
 	lom.digest = parsed.Digest
 	lom.ObjName = parsed.ObjName
 	lom.bck = *(*meta.Bck)(&parsed.Bck)
+	if fs.IsShortFntl(lom.ObjName) {
+		_ = lom.resolveName() // load distinguishes literal and unresolved names
+	} else {
+		lom.shortenFQN()
+	}
 	return nil
 }
 
@@ -55,10 +60,7 @@ func (lom *LOM) PostInit() error {
 	if err := lom.bck.InitFast(T.Bowner()); err != nil {
 		return err
 	}
-	if fs.IsShortFntl(lom.ObjName) && lom.initFntl() {
-		return nil
-	}
-	uname := lom.bck.MakeUname(lom.ObjName)
+	uname := lom.bck.MakeUname(lom.ObjName) // (a resolved short name is logical by now)
 	lom.md.uname = cos.UnsafeSptr(uname)
 	return nil
 }
@@ -75,16 +77,27 @@ func (lom *LOM) InitFQN(fqn string, expbck *cmn.Bck) error {
 	return lom.PostInit()
 }
 
-func (lom *LOM) InitCT(ct *CT) {
+func (lom *LOM) InitCT(ct *CT) error {
 	debug.Assert(ct.contentType == fs.ObjCT)
 	debug.Func(func() { debug.Assert(ct.bck.Props != nil, ct.bck.String()+" must be initialized") })
-	lom.FQN = ct.fqn
+	lom.FQN, lom.origFQN = ct.fqn, ""
 	lom.setHRW(ct.isHRW)
 	lom.mi = ct.mi
 	lom.digest = ct.digest
 	lom.ObjName = ct.objName
 	lom.bck = *ct.bck
+	if fs.IsShortFntl(lom.ObjName) {
+		if err := lom.resolveName(); err != nil || lom.origFQN != "" {
+			return err
+		}
+	} else if fs.IsFntl(lom.ObjName) {
+		// a CT built from a logical name already has its physical FQN
+		if ofqn := lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName); ofqn != lom.FQN {
+			lom.origFQN = ofqn
+		}
+	}
 	lom.md.uname = ct.UnamePtr()
+	return nil
 }
 
 func (lom *LOM) InitCmnBck(bck *cmn.Bck) (err error) {
@@ -102,19 +115,16 @@ func (lom *LOM) InitBck(bck *meta.Bck) (err error) {
 	if err != nil {
 		return
 	}
+	lom.origFQN = ""
 	lom.FQN = lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+	lom.shortenFQN()
 	lom.setHRW(true)
 	return
 }
 
 // Reset prepares a locked LOM for cold GET after confirming local absence:
-//   - restore the original ObjName and FQN if shortened;
-//   - discard loaded metadata, preserving identity and placement.
+// discard loaded metadata, preserving identity, placement, and physical FQN.
 func (lom *LOM) Reset() {
-	if fs.IsShortFntl(lom.ObjName) {
-		_, lom.ObjName = cmn.ParseUname(lom.Uname())
-		lom.FQN = lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-	}
 	// Keep the only md state established by InitBck; its other state is outside md.
 	lom.md = lmeta{
 		uname: lom.md.uname,           // lock/cache identity set by InitBck
@@ -143,7 +153,7 @@ func (lom *LOM) String() string {
 // NOTE: cloned lom.bid() == 0 is possible - copying/transforming scenarios
 func (lom *LOM) CloneTo(fqn string) *LOM {
 	clone := lom.Clone()
-	clone.FQN = fqn
+	clone.FQN, clone.origFQN = fqn, ""
 	clone.md.copies = nil
 	return clone
 }

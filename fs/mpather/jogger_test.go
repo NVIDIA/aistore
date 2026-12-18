@@ -8,6 +8,7 @@ package mpather_test
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -308,4 +309,48 @@ func TestJoggerGroupBucketsPrefix(t *testing.T) {
 
 	tassert.Errorf(t, int(counter.Load()) == expected, "prefix %q: visited %d, expected %d (of %d)",
 		prefix, counter.Load(), expected, len(all))
+}
+
+// scoped walks skip ambiguous short names and visit matching literal names
+func TestJoggerCorruptShortName(t *testing.T) {
+	desc := tools.ObjectsDesc{
+		CTs:           []tools.ContentTypeDesc{{Type: fs.ObjCT, ContentCnt: 50}},
+		MountpathsCnt: 2,
+		ObjectSize:    cos.KiB,
+	}
+	out := tools.PrepareObjects(t, desc)
+	defer os.RemoveAll(out.Dir)
+
+	avail := fs.GetAvail()
+	tassert.Fatalf(t, len(avail) > 0, "no mountpaths")
+	var fqn string
+	for _, mi := range avail {
+		fqn = mi.MakePathFQN(out.Bck, fs.ObjCT, fs.ShortenFntl("corrupt"))
+		tassert.CheckFatal(t, os.WriteFile(fqn, []byte("x"), cos.PermRWR))
+		tassert.CheckFatal(t, fs.SetXattr(fqn, fs.XattrLOM, []byte("not-lmeta")))
+		break
+	}
+
+	run := func(prefix string) error {
+		opts := &mpather.JgroupOpts{
+			Bck:      *out.Bck,
+			CTs:      []string{fs.ObjCT},
+			Prefix:   prefix,
+			VisitObj: func(lom *core.LOM, _ []byte) error { return lom.Load(false, false) },
+		}
+		jg := mpather.NewJgroup(opts, cmn.GCO.Get(), nil)
+		jg.Run()
+		<-jg.ListenFinished()
+		return jg.Stop()
+	}
+	tassert.CheckFatal(t, run("o"))
+	err := run("")
+	tassert.Errorf(t, cmn.IsErrLmetaCorrupted(err), "unscoped walk: %v", err)
+
+	// same length as a shortened name, but the slash makes it a literal
+	const prefix = ".xdir/"
+	literal := prefix + strings.Repeat("a", 60)
+	tassert.CheckFatal(t, cos.Rename(fqn, filepath.Join(filepath.Dir(fqn), literal)))
+	err = run(prefix)
+	tassert.Errorf(t, cmn.IsErrLmetaCorrupted(err), "scoped walk of %q: %v", literal, err)
 }

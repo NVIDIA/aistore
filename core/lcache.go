@@ -413,9 +413,6 @@ func _flushCached(mi *fs.Mountpath, cache *sync.Map, hkey any, md *lmeta) bool {
 	if lom.mi != mi || lom.digest != hkey || lom.Uname() != lif.Uname {
 		return !dirty
 	}
-	if md.lid.haslmfl(lmflFntl) {
-		lom.fixupFntl()
-	}
 	if dirty {
 		// this path tries to take a lock
 		if !_flushDirty(lom, cache, hkey, md) {

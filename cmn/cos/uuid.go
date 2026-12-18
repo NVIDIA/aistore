@@ -230,19 +230,22 @@ func CheckAlphaPlus(s, tag string) error {
 
 // value is exactly n hex chars
 func isHexN(s string, n int) bool {
-	if len(s) != n {
-		return false
-	}
-	for i := range n {
+	return len(s) == n && IsHex(s, false)
+}
+
+// all bytes must be hex digits; lowerOnly restricts letters to a-f
+func IsHex(s string, lowerOnly bool) bool {
+	for i := range len(s) {
 		c := s[i]
 		if isNum(c) {
 			continue
 		}
-		lc := c | 0x20 // lowercase
-		if lc >= 'a' && lc <= 'f' {
-			continue
+		if !lowerOnly {
+			c |= 0x20
 		}
-		return false
+		if c < 'a' || c > 'f' {
+			return false
+		}
 	}
 	return true
 }

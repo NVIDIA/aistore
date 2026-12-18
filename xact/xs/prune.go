@@ -47,11 +47,11 @@ type prune struct {
 func (rp *prune) init(config *cmn.Config) {
 	debug.Func(func() { debug.Assert(rp.bckFrom.IsAIS() || rp.bckFrom.HasVersioningMD(), rp.bckFrom.String()) })
 	rmopts := &mpather.JgroupOpts{
-		Parent:   rp.r,
-		CTs:      []string{fs.ObjCT},
-		VisitObj: rp.do,
-		Prefix:   rp.prefix,
-		RW:       false,
+		Parent:  rp.r,
+		CTs:     []string{fs.ObjCT},
+		VisitCT: rp.visitCT,
+		Prefix:  rp.prefix,
+		RW:      false,
 	}
 	rmopts.Bck.Copy(rp.bckTo.Bucket())
 	rp.joggers = mpather.NewJgroup(rmopts, config, nil)
@@ -106,6 +106,29 @@ outer:
 		}
 	}
 	rp.joggers.Stop()
+}
+
+func (rp *prune) visitCT(ct *core.CT, buf []byte) error {
+	dst := core.AllocLOM("")
+	defer core.FreeLOM(dst)
+	if err := dst.InitCT(ct); err != nil {
+		if cmn.IsErrLmetaCorrupted(err) {
+			rp.r.AddErr(fmt.Errorf("%s: %w", ct.FQN(), err), 4, cos.ModXs)
+			return nil
+		}
+		if cmn.IsErrObjNought(err) {
+			return nil
+		}
+		if _, ok := errors.AsType[*cmn.ErrFntlUnresolved](err); ok {
+			nlog.Warningln(rp.r.Name(), err)
+			return nil
+		}
+		return err
+	}
+	if rp.prefix != "" && !cmn.ObjHasPrefix(dst.ObjName, rp.prefix) {
+		return nil
+	}
+	return rp.do(dst, buf)
 }
 
 func (rp *prune) do(dst *core.LOM, _ []byte) error {

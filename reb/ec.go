@@ -80,11 +80,10 @@ func (rargs *rargs) jogEC(mi *fs.Mountpath, bck *cmn.Bck, wg *sync.WaitGroup) {
 		Mi:       mi,
 		CTs:      []string{fs.ECMetaCT},
 		Callback: rargs.walkEC,
-		Prefix:   rargs.prefix,
 		Sorted:   false,
 	}
 	opts.Bck.Copy(bck)
-	if err := fs.Walk(opts); err != nil {
+	if err := fs.WalkPrefix(opts, rargs.prefix); err != nil {
 		xreb := rargs.xreb
 		if xreb.IsAborted() || xreb.IsDone() {
 			nlog.Infoln(rargs.logHdr, "aborting traversal")
@@ -96,7 +95,7 @@ func (rargs *rargs) jogEC(mi *fs.Mountpath, bck *cmn.Bck, wg *sync.WaitGroup) {
 
 // Sends local CT along with EC metadata to default target.
 // The CT is on a local drive and not loaded into SGL. Just read and send.
-func (rargs *rargs) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snode, workFQN ...string) error {
+func (rargs *rargs) sendFromDisk(ct *core.CT, objName string, md *ec.Metadata, target *meta.Snode, workFQN ...string) error {
 	var (
 		xreb   = rargs.xreb
 		action = uint32(ecActRebCT)
@@ -115,7 +114,7 @@ func (rargs *rargs) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snod
 		roc, err = cos.NewFileHandle(workFQN[0])
 		attrs = ctAttrs(md)
 	} else {
-		roc, attrs, err = ec.OpenCT(ct, md)
+		roc, attrs, err = ec.CT{CT: ct}.Open(md)
 	}
 	if err != nil {
 		return err
@@ -124,7 +123,7 @@ func (rargs *rargs) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snod
 	// transmit
 	ntfn := stageNtfn{daemonID: core.T.SID(), stage: rebStageTraverse, rebID: xreb.RebID(), md: md, action: action}
 	o := transport.AllocSend()
-	o.Hdr = transport.ObjHdr{ObjName: ct.ObjectName(), ObjAttrs: attrs}
+	o.Hdr = transport.ObjHdr{ObjName: objName, ObjAttrs: attrs}
 	o.Hdr.Bck.Copy(ct.Bck().Bucket())
 
 	o.Hdr.Opaque = ntfn.NewPack(rebMsgEC)
@@ -137,7 +136,7 @@ func (rargs *rargs) sendFromDisk(ct *core.CT, md *ec.Metadata, target *meta.Snod
 	return nil
 }
 
-// displaced slices retain their own metadata; finalized CTs use ec.OpenCT
+// displaced slices retain their own metadata; finalized CTs use ec.CT.Open
 func ctAttrs(md *ec.Metadata) (oah cmn.ObjAttrs) {
 	oah.Size = ec.SliceSize(md.Size, md.Data)
 	oah.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
@@ -231,7 +230,7 @@ func detectLocalCT(req *stageNtfn, ct *core.CT) (md *ec.Metadata, examined bool,
 	if err != nil {
 		return nil, false, err
 	}
-	md, err = ec.LoadMetadata(mdCT.FQN())
+	md, err = ec.CT{CT: mdCT}.LoadMetafile()
 	switch {
 	case err == nil:
 	case cos.IsNotExist(err):
@@ -280,7 +279,7 @@ func (rargs *rargs) walkEC(fqn string, de fs.DirEntry) error {
 		return filepath.SkipDir
 	}
 
-	md, err := ec.LoadMetadata(fqn)
+	md, err := ec.LoadMetafile(fqn)
 	if err != nil {
 		nlog.Warningf("failed to load %q metadata: %v", fqn, err)
 		return nil
@@ -291,7 +290,20 @@ func (rargs *rargs) walkEC(fqn string, de fs.DirEntry) error {
 		return nil
 	}
 
-	hrwTarget, err := rargs.smap.HrwObjHash2T(ct.Bck(), ct.Digest())
+	objName, digest := ct.ObjectName(), ct.Digest()
+	if md.SliceID == 0 && fs.IsShortFntl(objName) {
+		// resolve the main replica before choosing its target or filling the wire header
+		var lom core.LOM
+		if err := lom.InitCT(ct.Clone(fs.ObjCT)); err != nil {
+			nlog.Warningln(xreb.Name(), "skipping", fqn, err)
+			return nil
+		}
+		objName, digest = lom.ObjName, lom.Digest()
+	}
+	if rargs.prefix != "" && !cmn.ObjHasPrefix(objName, rargs.prefix) {
+		return nil
+	}
+	hrwTarget, err := rargs.smap.HrwObjHash2T(ct.Bck(), digest)
 	if err != nil || hrwTarget.ID() == core.T.SID() {
 		return err
 	}
@@ -313,7 +325,7 @@ func (rargs *rargs) walkEC(fqn string, de fs.DirEntry) error {
 	if err != nil {
 		return nil
 	}
-	err = rargs.sendFromDisk(ct, md, hrwTarget)
+	err = rargs.sendFromDisk(ct, objName, md, hrwTarget)
 	if err != nil && (cos.IsNotExist(err) || errors.Is(err, ec.ErrorCTChanged)) {
 		// changed or removed since loaded: skip it without halting the walk
 		if cmn.Rom.V(4, cos.ModReb) {

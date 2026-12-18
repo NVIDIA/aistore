@@ -122,7 +122,7 @@ func (*XactRespond) removeObjAndMeta(bck *meta.Bck, objName string, expected *Me
 		return cmn.NewErrObjDefunct(ct.Cname(), bid, ct.Bck().Props.BID)
 	}
 	if expected != nil {
-		md, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
+		md, err := (CT{ct}).LoadMetafile()
 		if cos.IsNotExist(err) {
 			return nil
 		}
@@ -172,8 +172,13 @@ func (r *XactRespond) trySendCT(iReq intraReq, hdr *transport.ObjHdr, bck *meta.
 		}
 		// rlock: metadata and slice, through transmission (see newSliceResponse)
 		ct.Lock(false)
-		if md, err = LoadMetadata(ct.GenFQN(fs.ECMetaCT)); err != nil {
+		if md, err = (CT{ct}).LoadMetafile(); err != nil {
 			ct.Unlock(false)
+			if cos.IsNotExist(err) && fs.IsFntl(objName) {
+				if key, ok := hdr.ObjAttrs.GetCustomKey(legacyKey); ok {
+					return r.sendLegacyResponse(hdr, bck, key, iReq.meta, true)
+				}
+			}
 			missing := newIntraReq(respPut, nil, bck)
 			missing.exists = false
 			return r.sendResponse(respPut, hdr, bck, objName, nil, cmn.ObjAttrs{}, missing)

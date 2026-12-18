@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -433,10 +434,17 @@ func freeSlices(slices []*slice) {
 
 // RequestECMeta returns an EC metadata found on a remote target.
 func RequestECMeta(bck *cmn.Bck, objName string, si *meta.Snode, client *http.Client) (*Metadata, error) {
-	// prep request
+	return requestECMeta(bck, objName, si, client, "", 0)
+}
+
+func requestECMeta(bck *cmn.Bck, objName string, si *meta.Snode, client *http.Client, senderBase string, generation int64) (*Metadata, error) {
 	path := apc.URLPathEC.Join(URLMeta, bck.Name, objName)
 	query := url.Values{}
 	query = bck.AddToQuery(query)
+	if senderBase != "" {
+		query.Set(apc.QparamECLegacyBase, senderBase)
+		query.Set(apc.QparamECGeneration, strconv.FormatInt(generation, 10))
+	}
 	url := si.URL(cmn.NetIntraControl) + path
 	rq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, http.NoBody)
 	if err != nil {
@@ -496,7 +504,8 @@ func WriteReplicaAndMeta(lom *core.LOM, args *WriteArgs) error {
 
 // private files belong to this context until committed or discarded
 type writeCtx struct {
-	ct, meta       *core.CT
+	ct             *core.CT
+	meta           CT
 	lom            *core.LOM // nil for a slice
 	attrs          cmn.ObjAttrs
 	before         os.FileInfo
@@ -519,7 +528,7 @@ type writeCtx struct {
 
 func newWriteCtx(ct *core.CT, lom *core.LOM, args *WriteArgs) *writeCtx {
 	c := &writeCtx{
-		ct: ct, meta: ct.Clone(fs.ECMetaCT), lom: lom,
+		ct: ct, meta: CT{ct.Clone(fs.ECMetaCT)}, lom: lom,
 		generation: args.Generation, bid: args.BID, xctn: args.Xact, onCommit: args.onCommit,
 		displace: args.Displace, displaceFQN: args.DisplaceFQN, noWait: args.NoWait,
 		examined: args.Examined, damaged: args.Damaged, recheck: args.Recheck,
@@ -666,7 +675,7 @@ func (c *writeCtx) commit() error {
 			cur     *Metadata
 			present = true
 		)
-		md, err := LoadMetadata(c.meta.FQN())
+		md, err := c.meta.LoadMetafile()
 		switch {
 		case err == nil:
 			if c.generation != 0 && md.Generation > c.generation {
@@ -766,7 +775,7 @@ func (c *writeCtx) isExamined(cur *Metadata, present bool) bool {
 
 // local metafile still has the displaced slice's (generation, slice ID)
 func (c *writeCtx) isDisplaced() (bool, error) {
-	cur, err := LoadMetadata(c.meta.FQN())
+	cur, err := c.meta.LoadMetafile()
 	if err != nil {
 		return false, err
 	}
@@ -883,11 +892,7 @@ func sameFileState(a, b os.FileInfo) bool {
 }
 
 func replicaFileInfo(lom *core.LOM) (os.FileInfo, error) {
-	fqn := lom.FQN
-	if fs.IsFntl(lom.ObjName) {
-		fqn = lom.Mountpath().MakePathFQN(lom.Bucket(), fs.ObjCT, fs.ShortenFntl(fqn))
-	}
-	return os.Stat(fqn)
+	return os.Stat(lom.FQN)
 }
 
 // only remove finalized files while still holding the wlock

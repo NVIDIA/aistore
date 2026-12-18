@@ -6,9 +6,8 @@
 package mpather
 
 import (
+	"errors"
 	"fmt"
-	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -29,6 +28,8 @@ type (
 	// JgroupOpts configures a Jgroup. The jogger does NOT pre-load LOMs:
 	// VisitObj receives an initialized-but-unloaded LOM and the callback
 	// owns the lifecycle (lom.Load, locking, IsCopy filtering, etc.).
+	// With VisitObj unset, VisitCT receives objects by their on-disk names
+	// and must check any requested prefix against the resolved name.
 	JgroupOpts struct {
 		onFinish  func()
 		Parent    cos.Stopper // optional: stop walk when parent xaction aborts
@@ -59,15 +60,13 @@ type (
 	// jogger is being run on each mountpath and executes fs.Walk which call
 	// provided callback.
 	jogger struct {
-		opts      *JgroupOpts
-		mi        *fs.Mountpath
-		config    *cmn.Config
-		stopCh    *cos.StopCh  // shared group stop
-		bdir      string       // mi.MakePath(bck)
-		objPrefix string       // fully-qualified prefix, as in: join(bdir, opts.Prefix)
-		buf       []byte       // for visit*() callbacks
-		adv       load.Advice  // throttle
-		numvis    atomic.Int64 // counter: num visited objects
+		opts   *JgroupOpts
+		mi     *fs.Mountpath
+		config *cmn.Config
+		stopCh *cos.StopCh  // shared group stop
+		buf    []byte       // for visit*() callbacks
+		adv    load.Advice  // throttle
+		numvis atomic.Int64 // counter: num visited objects
 	}
 )
 
@@ -264,10 +263,6 @@ func (j *jogger) runQbck(qbck cmn.QueryBcks) (err error) {
 // run single (see also: `PerBucket` above)
 func (j *jogger) runBck(bck *cmn.Bck) (aborted bool, err error) {
 	// per bucket: selected and query-matching buckets run one at a time
-	if j.opts.Prefix != "" {
-		j.bdir = j.mi.MakePathCT(bck, fs.ObjCT) // this mountpath's bucket dir that contains objects
-		j.objPrefix = filepath.Join(j.bdir, j.opts.Prefix)
-	}
 	opts := &fs.WalkOpts{
 		Mi:       j.mi,
 		CTs:      j.opts.CTs,
@@ -276,7 +271,7 @@ func (j *jogger) runBck(bck *cmn.Bck) (aborted bool, err error) {
 	}
 	opts.Bck.Copy(bck)
 
-	err = fs.Walk(opts)
+	err = fs.WalkPrefix(opts, j.opts.Prefix)
 
 	if err != nil {
 		if cmn.IsErrAborted(err) {
@@ -289,15 +284,6 @@ func (j *jogger) runBck(bck *cmn.Bck) (aborted bool, err error) {
 }
 
 func (j *jogger) jog(fqn string, de fs.DirEntry) error {
-	if j.objPrefix != "" && strings.HasPrefix(fqn, j.bdir) {
-		if de.IsDir() {
-			if !cmn.DirHasOrIsPrefix(fqn, j.objPrefix) {
-				return filepath.SkipDir
-			}
-		} else if !strings.HasPrefix(fqn, j.objPrefix) {
-			return nil
-		}
-	}
 	if de.IsDir() {
 		return nil
 	}
@@ -324,9 +310,29 @@ func (j *jogger) visitFQN(fqn string, buf []byte) error {
 
 	switch ct.ContentType() {
 	case fs.ObjCT:
+		if j.opts.VisitObj == nil {
+			return j.visitCT(ct, buf)
+		}
 		lom := core.AllocLOM("")
-		lom.InitCT(ct)
-		err := j.visitObj(lom, buf)
+		if err = lom.InitCT(ct); err != nil {
+			core.FreeLOM(lom)
+			if cmn.IsErrObjNought(err) {
+				return nil
+			}
+			if _, ok := errors.AsType[*cmn.ErrFntlUnresolved](err); ok {
+				nlog.Warningln(j.String(), err)
+				return nil
+			}
+			// a prefix-scoped walk cannot attribute an unreadable shortened name to its prefix
+			if j.opts.Prefix != "" && fs.IsShortFntl(ct.ObjectName()) && cmn.IsErrLmetaCorrupted(err) {
+				nlog.Warningf("%s: skipping %q: cannot determine whether it matches prefix %q: %v", j.String(), fqn, j.opts.Prefix, err)
+				return nil
+			}
+			return err
+		}
+		if j.opts.Prefix == "" || !fs.IsShortFntl(ct.ObjectName()) || cmn.ObjHasPrefix(lom.ObjName, j.opts.Prefix) {
+			err = j.visitObj(lom, buf)
+		}
 		// NOTE:
 		// j.opts.visitObj() callback implementations must either finish
 		// synchronously or pass lom.LIF to another goroutine

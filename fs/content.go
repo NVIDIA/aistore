@@ -145,7 +145,11 @@ func (csm *contentSpecMgr) Gen(objName, cttype string, bck *cmn.Bck, mi *Mountpa
 	// See also: core/lom for "fntl"/"Fntl"
 	var oname = objName
 	if IsFntl(objName) {
-		oname = ShortenFntl(objName)
+		// the main replica, its EC metafile, and slices share a basename
+		if cttype == ObjCT || cttype == ECMetaCT || cttype == ECSliceCT {
+			oname = mi.MakePathFQN(bck, ObjCT, objName)
+		}
+		oname = ShortenFntl(oname)
 	}
 
 	ubase := cr.makeUbase(oname, extras...)

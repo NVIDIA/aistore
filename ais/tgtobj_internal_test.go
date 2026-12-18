@@ -102,6 +102,46 @@ func TestFinalizeObjKeepsArchiveWorkfile(t *testing.T) {
 	tassert.Fatalf(t, os.IsNotExist(err), "expected PUT to remove its work file, got %v", err)
 }
 
+func TestResumeLongNameMPU(t *testing.T) {
+	const payload = "checkpointed part"
+	name := "dir/" + strings.Repeat("p", 280)
+	bck := meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)
+	req := core.AllocLOM(name)
+	tassert.CheckFatal(t, req.InitBck(bck))
+	mi := req.Mountpath()
+	tassert.CheckFatal(t, mi.CreateMissingBckDirs(req.Bucket()))
+
+	// old uploads used the hash of the logical name for staged parts and the checkpoint
+	base := fs.ShortenFntl(name)
+	var old core.LOM
+	tassert.CheckFatal(t, old.InitFQN(mi.MakePathFQN(req.Bucket(), fs.ObjCT, base), req.Bucket()))
+	u, err := core.NewUfest("", &old, false)
+	tassert.CheckFatal(t, err)
+	part, err := u.NewChunk(1, &old)
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, os.WriteFile(part.Path(), []byte(payload), cos.PermRWR))
+	tassert.CheckFatal(t, u.Add(part, int64(len(payload)), 1))
+	tassert.CheckFatal(t, u.StorePartial(&old, false))
+
+	var uploads ups
+	_, err = uploads.loadPartial(u.ID(), req)
+	core.FreeLOM(req)
+	tassert.CheckFatal(t, err)
+
+	// complete in a new request, after the part handler released its LOM
+	dst := &core.LOM{ObjName: name}
+	tassert.CheckFatal(t, dst.InitBck(bck))
+	resumed, _ := uploads.get(u.ID(), dst)
+	tassert.Fatalf(t, resumed != nil, "lost resumed upload %s", u.ID())
+	tassert.CheckFatal(t, dst.CompleteUfest(resumed, false))
+	got, err := os.ReadFile(dst.FQN)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, string(got) == payload, "unexpected first part %q", got)
+	checkpoint := mi.MakePathFQN(dst.Bucket(), fs.ChunkMetaCT, base+"."+u.ID())
+	_, err = os.Stat(checkpoint)
+	tassert.Fatalf(t, cos.IsNotExist(err), "checkpoint survived completion: %v", err)
+}
+
 func TestCopyRegularSameUnameAboveHardLimit(t *testing.T) {
 	const objName = "copy-regular-same-uname"
 	data := []byte("oversized")
@@ -958,7 +998,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		bp.objName, bp.calls = objName, 0
 		lom := &core.LOM{ObjName: objName}
 		tassert.CheckFatal(t, lom.InitBck(bck))
-		originalFQN := lom.FQN
+		originalFQN := lom.Mountpath().MakePathFQN(lom.Bucket(), fs.ObjCT, objName)
 
 		// Cache two chunks and retain the loaded handle across eviction.
 		const chunkSize = 32 * cos.KiB
@@ -980,7 +1020,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		tassert.CheckFatal(t, lom.Load(false, false))
 		tassert.Fatalf(t, lom.IsChunked(), "expected initially chunked object")
 		if fs.IsFntl(objName) {
-			tassert.Fatalf(t, lom.IsFntl() && lom.ObjName != objName, "expected shortened local name")
+			tassert.Fatalf(t, lom.IsFntl() && lom.ObjName == objName && lom.FQN != originalFQN, "expected shortened local name")
 		}
 
 		remover := &core.LOM{ObjName: objName}
@@ -1009,9 +1049,9 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, !fresh.IsChunked() && fresh.Lsize() == int64(len(coldGetResetContent)), "invalid replacement metadata")
 		if fs.IsFntl(objName) {
-			tassert.Fatalf(t, fresh.IsFntl() && fresh.ObjName != objName, "cold PUT did not shorten the name again")
+			tassert.Fatalf(t, fresh.IsFntl() && fresh.FQN != originalFQN, "cold PUT lost the shortened name")
 			ofqn, _ := fresh.GetCustomKey(cmn.OrigFntl)
-			tassert.Fatalf(t, ofqn == originalFQN && fresh.OrigObjName() == objName, "lost original-name mapping")
+			tassert.Fatalf(t, ofqn == originalFQN && fresh.ObjName == objName, "lost original-name mapping")
 		}
 		w = httptest.NewRecorder()
 		goi = getOI{t: mockTarget, lom: fresh, w: w, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}

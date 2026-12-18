@@ -350,7 +350,7 @@ func receiveMD(req *stageNtfn, hdr *transport.ObjHdr) error {
 		return cmn.NewErrBusy("object", ctMeta.Cname()) // best-effort: never wait on the object lock
 	}
 	defer ctMeta.Unlock(true)
-	md, err := ec.LoadMetadata(ctMeta.FQN())
+	md, err := ec.CT{CT: ctMeta}.LoadMetafile()
 	if err != nil {
 		if cos.IsNotExist(err) {
 			err = nil
@@ -446,7 +446,7 @@ func (rargs *rargs) receiveCT(req *stageNtfn, hdr *transport.ObjHdr, reader io.R
 	if moveTo != nil {
 		req.md.SliceID = md.SliceID
 		req.md.CksumType, req.md.CksumValue = md.CksumType, md.CksumValue
-		if errMv := rargs.sendFromDisk(ct, req.md, moveTo, local.DisplaceFQN); errMv != nil {
+		if errMv := rargs.sendFromDisk(ct, hdr.ObjName, req.md, moveTo, local.DisplaceFQN); errMv != nil {
 			// cannot broadcast updated MD - displaced slice is already assigned to the `moveTo` node
 			e := fmt.Errorf("failed to move slice to %s: %v", moveTo.StringEx(), errMv)
 			xreb.AddErr(e, 0, cos.ModReb)

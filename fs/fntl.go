@@ -38,7 +38,7 @@ func HasPrefixFntl(s string) bool {
 
 // match the exact shape of a shortened name (see ShortenFntl)
 func IsShortFntl(s string) bool {
-	return len(s) == lenShortFntl && HasPrefixFntl(s)
+	return len(s) == lenShortFntl && HasPrefixFntl(s) && cos.IsHex(s[len(prefixFntl):], true /*lowerOnly*/)
 }
 
 // return prefix + hex(sha256(s)) - one allocation
@@ -52,11 +52,23 @@ func ShortenFntl(s string) string {
 	return string(buf[:])
 }
 
+// ENAMETOOLONG applies to any path component, not only the basename
 func IsFntl(objName string) bool {
-	if l := len(objName); l > maxLenBasename {
-		if l > maxLenPath || len(filepath.Base(objName)) > maxLenBasename {
+	l := len(objName)
+	if l <= maxLenBasename {
+		return false
+	}
+	if l > maxLenPath {
+		return true
+	}
+	for {
+		i := strings.IndexByte(objName, filepath.Separator)
+		if i < 0 {
+			return len(objName) > maxLenBasename
+		}
+		if i > maxLenBasename {
 			return true
 		}
+		objName = objName[i+1:]
 	}
-	return false
 }

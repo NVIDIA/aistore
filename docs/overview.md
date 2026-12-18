@@ -416,6 +416,4 @@ On a typical Linux system, you will find that the relevant header(s) define:
 #define PATH_MAX 4096
 ```
 
-* [Examples using extremely long names](https://github.com/NVIDIA/aistore/blob/main/docs/long_names.md)
-
-> **Note**: Future releases may further decouple logical object names from on-disk layout.
+See [Long object names (FNTL)](/docs/long_names.md) for the byte thresholds, on-disk layout, upgrade caveat, and API examples.

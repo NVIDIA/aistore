@@ -280,9 +280,7 @@ func siCopy(src, dst *core.LOM) {
 	dst.Lock(true)
 	defer dst.Unlock(true)
 	Expect(src.Load(false /*cache it*/, true /*locked*/)).To(Succeed())
-	dst2, err := src.Copy2FQN(dst.FQN, make([]byte, 32*cos.KiB))
-	Expect(err).NotTo(HaveOccurred())
-	core.FreeLOM(dst2)
+	Expect(src.CopyTo(dst, make([]byte, 32*cos.KiB))).To(Succeed())
 }
 
 func siRmIdx(archlom *core.LOM) {

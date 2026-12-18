@@ -368,7 +368,7 @@ func (oa *ObjAttrs) _syncRemote(rem *ObjAttrs, apply bool) (changed bool) {
 	return changed
 }
 
-// clone OAH => ObjAttrs (see also lom.CopyAttrs)
+// copy object attributes, excluding target-local metadata (see also lom.CopyAttrs)
 func (oa *ObjAttrs) CopyFrom(oah cos.OAH, skipCksum bool) {
 	oa.Atime = oah.AtimeUnix()
 	oa.Size = oah.Lsize()
@@ -377,7 +377,9 @@ func (oa *ObjAttrs) CopyFrom(oah cos.OAH, skipCksum bool) {
 		oa.Cksum = oah.Checksum().Clone()
 	}
 	for k, v := range oah.GetCustomMD() {
-		oa.SetCustomKey(k, v)
+		if !isReservedCust(k) {
+			oa.SetCustomKey(k, v)
+		}
 	}
 }
 

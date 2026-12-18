@@ -59,8 +59,8 @@ func NewMetadata() *Metadata {
 	return &Metadata{MDVersion: MDVersionLast}
 }
 
-// LoadMetadata loads and parses EC metadata from a file
-func LoadMetadata(fqn string) (*Metadata, error) {
+// read and decode the EC metafile at `fqn` (compare w/ CT.LoadMetafile)
+func LoadMetafile(fqn string) (*Metadata, error) {
 	b, err := os.ReadFile(fqn)
 	if err != nil {
 		return nil, err
@@ -128,7 +128,7 @@ func ObjectMetadata(bck *meta.Bck, objName string) (*Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
-	return LoadMetadata(ct.FQN())
+	return CT{ct}.LoadMetafile()
 }
 
 func (md *Metadata) Unpack(unpacker *cos.ByteUnpack) (err error) {
@@ -282,7 +282,7 @@ func IsErrDamagedMetafile(err error) bool { return errors.Is(err, errDamagedMeta
 // called under the source rlock; I/O errors cannot silently reset the floor
 func nextGeneration(ctMeta *core.CT) (int64, error) {
 	var floor int64
-	old, err := LoadMetadata(ctMeta.FQN())
+	old, err := CT{ctMeta}.LoadMetafile()
 	switch {
 	case err == nil:
 		floor = old.Generation

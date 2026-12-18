@@ -621,11 +621,13 @@ var _ = Describe("LOM", func() {
 					Entry("Load", false),
 				)
 
-				It("should restore long-name identity before cold PUT", func() {
+				It("should keep long-name identity before cold PUT", func() {
 					objName := "foldr/" + strings.Repeat("x", 280) // exceeds the local filename limit
 					stale := &core.LOM{ObjName: objName}
 					Expect(stale.InitCmnBck(&cloudBckA)).To(Succeed())
 					want := *stale
+					long := stale.Mountpath().MakePathFQN(&cloudBckA, fs.ObjCT, objName)
+					Expect(want.FQN).To(Equal(stale.Mountpath().MakePathFQN(&cloudBckA, fs.ObjCT, fs.ShortenFntl(long))))
 
 					// First cold GET, then reuse the shortened handle after another handle evicts it.
 					for range 2 {
@@ -655,10 +657,10 @@ var _ = Describe("LOM", func() {
 						Expect(err).NotTo(HaveOccurred())
 						Expect(stale.Load(false, false)).To(Succeed())
 						Expect(stale.IsFntl()).To(BeTrue())
-						Expect(stale.ObjName).NotTo(Equal(objName))
+						Expect(stale.FQN).To(Equal(want.FQN))
 						ofqn, _ := stale.GetCustomKey(cmn.OrigFntl)
-						Expect(ofqn).To(Equal(want.FQN))
-						Expect(stale.OrigObjName()).To(Equal(objName))
+						Expect(ofqn).To(Equal(long))
+						Expect(stale.ObjName).To(Equal(objName))
 
 						remover := &core.LOM{ObjName: objName}
 						Expect(remover.InitCmnBck(&cloudBckA)).To(Succeed())
@@ -669,6 +671,184 @@ var _ = Describe("LOM", func() {
 						}
 						remover.Unlock(true)
 						Expect(err).NotTo(HaveOccurred())
+					}
+				})
+
+				DescribeTable("should keep the original-name mapping when re-finalizing a loaded FNTL LOM", func(mode string) {
+					objName := "absent-parent/" + strings.Repeat("y", 280)
+					lom := &core.LOM{ObjName: objName}
+					Expect(lom.InitCmnBck(&cloudBckA)).To(Succeed())
+					mi := lom.Mountpath()
+					ofqn := mi.MakePathFQN(&cloudBckA, fs.ObjCT, objName)
+					physical := fs.ShortenFntl(ofqn)
+					Expect(lom.FQN).To(Equal(mi.MakePathFQN(&cloudBckA, fs.ObjCT, physical)))
+					manifest := mi.MakePathFQN(&cloudBckA, fs.ChunkMetaCT, physical)
+					id := cos.GenUUID()
+					Expect(lom.GenFQN(fs.ChunkMetaCT, id)).To(Equal(
+						fs.CSM.Gen(objName, fs.ChunkMetaCT, &cloudBckA, mi, id)))
+
+					// refill the same handle after a backend replaces custom metadata
+					for i := range 2 {
+						var err error
+						lom.Lock(true)
+						if i > 0 {
+							Expect(lom.Load(false, true)).To(Succeed())
+							Expect(lom.IsFntl()).To(BeTrue())
+							lom.SetCustomMD(cos.StrKVs{cmn.ETag: "remote"})
+						}
+						lom.SetAtimeUnix(time.Now().UnixNano())
+						switch {
+						case mode == "chunked":
+							var ufest *core.Ufest
+							ufest, err = core.NewUfest("", lom, false)
+							Expect(err).NotTo(HaveOccurred())
+							for num := 1; num <= 2; num++ {
+								chunk, e := ufest.NewChunk(num, lom)
+								Expect(e).NotTo(HaveOccurred())
+								createTestFile(chunk.Path(), testFileSize)
+								Expect(ufest.Add(chunk, int64(testFileSize), int64(num))).To(Succeed())
+							}
+							err = lom.CompleteUfest(ufest, true /*locked*/)
+						case mode == "streaming" && i > 0:
+							fh, e := lom.Create()
+							Expect(e).NotTo(HaveOccurred())
+							_, e = fh.Write(make([]byte, testFileSize))
+							Expect(fh.Close()).To(Succeed())
+							Expect(e).NotTo(HaveOccurred())
+							lom.SetSize(int64(testFileSize))
+							err = lom.PersistMain(false)
+						default:
+							wfqn := lom.GenFQN(fs.WorkCT, fs.WorkfileColdget)
+							createTestFile(wfqn, testFileSize)
+							lom.SetSize(int64(testFileSize))
+							if err = lom.RenameFinalize(wfqn); err == nil {
+								err = lom.PersistMain(false)
+							}
+						}
+						lom.Unlock(true)
+						Expect(err).NotTo(HaveOccurred())
+
+						Expect(lom.Load(false, false)).To(Succeed())
+						v, _ := lom.GetCustomKey(cmn.OrigFntl)
+						Expect(v).To(Equal(ofqn))
+						Expect(lom.FQN).To(Equal(mi.MakePathFQN(&cloudBckA, fs.ObjCT, physical)))
+						Expect(newBasicLom(lom.FQN).ObjName).To(Equal(objName))
+						fresh := &core.LOM{ObjName: objName}
+						Expect(fresh.InitCmnBck(&cloudBckA)).To(Succeed())
+						Expect(fresh.FromFS()).To(Succeed())
+						Expect(fresh.FQN).To(Equal(lom.FQN))
+						if mode == "chunked" {
+							Expect(manifest).To(BeARegularFile())
+							Expect(lom.GenFQN(fs.ChunkMetaCT)).To(Equal(manifest))
+						}
+					}
+
+					lom.Lock(true)
+					err := lom.RemoveObj()
+					lom.Unlock(true)
+					Expect(err).NotTo(HaveOccurred())
+				},
+					Entry("monolithic", "monolithic"),
+					Entry("chunked", "chunked"),
+					Entry("streaming", "streaming"),
+				)
+
+				It("should relocate a chunked FNTL object under the destination mapping", func() {
+					name := "dir/" + strings.Repeat("r", 280)
+					dst := &core.LOM{ObjName: name}
+					Expect(dst.InitCmnBck(&localBckA)).To(Succeed())
+					ofqn := dst.Mountpath().MakePathFQN(&localBckA, fs.ObjCT, name)
+					var src *core.LOM
+					for _, mi := range fs.GetAvail() {
+						Expect(mi.CreateMissingBckDirs(&localBckA)).To(Succeed())
+						if mi.Path != dst.Mountpath().Path {
+							src = newBasicLom(mi.MakePathFQN(&localBckA, fs.ObjCT, name))
+						}
+					}
+					Expect(src).NotTo(BeNil())
+					src.Lock(true)
+					defer src.Unlock(true)
+					src.SetAtimeUnix(time.Now().UnixNano())
+					u, err := core.NewUfest("", src, false)
+					Expect(err).NotTo(HaveOccurred())
+					for num, data := range []string{"first", "second"} {
+						chunk, err := u.NewChunk(num+1, src)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(os.WriteFile(chunk.Path(), []byte(data), cos.PermRWR)).To(Succeed())
+						Expect(u.Add(chunk, int64(len(data)), int64(num+1))).To(Succeed())
+					}
+					Expect(src.CompleteUfest(u, true)).To(Succeed())
+					oldManifest := src.GenFQN(fs.ChunkMetaCT)
+					moved, err := u.Relocate(dst.Mountpath(), nil)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(moved.FQN).To(Equal(dst.FQN))
+					Expect(moved.ObjName).To(Equal(name))
+					moved.UncacheDel()
+
+					Expect(dst.Load(false, true)).To(Succeed())
+					Expect(dst.GetCustomMD()).To(HaveKeyWithValue(cmn.OrigFntl, ofqn))
+					Expect(newBasicLom(dst.FQN).ObjName).To(Equal(name))
+					reader, err := dst.Open()
+					Expect(err).NotTo(HaveOccurred())
+					data, err := io.ReadAll(reader)
+					Expect(reader.Close()).To(Succeed())
+					Expect(err).NotTo(HaveOccurred())
+					Expect(string(data)).To(Equal("firstsecond"))
+					Expect(src.FQN).NotTo(BeAnExistingFile())
+					Expect(oldManifest).NotTo(BeAnExistingFile())
+				})
+
+				It("should preserve the original mountpath in a walked mirror's mapping", func() {
+					name := strings.Repeat("m", 280)
+					ofqn := mis[0].MakePathFQN(&localBckA, fs.ObjCT, name)
+					fqn := mis[1].MakePathFQN(&localBckA, fs.ObjCT, fs.ShortenFntl(ofqn))
+					lom := filePut(fqn, testFileSize)
+					lom.SetCustomKey(cmn.OrigFntl, ofqn)
+					Expect(persist(lom)).To(Succeed())
+
+					lom = newBasicLom(fqn)
+					lom.Lock(true)
+					defer lom.Unlock(true)
+					Expect(lom.Load(false, true)).To(Succeed())
+					lom.SetCustomMD(nil)
+					Expect(lom.PersistMain(false)).To(Succeed())
+					Expect(lom.GetCustomMD()).To(HaveKeyWithValue(cmn.OrigFntl, ofqn))
+					Expect(newBasicLom(fqn).ObjName).To(Equal(name))
+				})
+
+				It("should keep FNTL mappings local to each copy destination", func() {
+
+					long := strings.Repeat("s", 280)
+					src := &core.LOM{ObjName: long}
+					Expect(src.InitCmnBck(&localBckA)).To(Succeed())
+					Expect(src.Mountpath().CreateMissingBckDirs(src.Bucket())).To(Succeed())
+					src.Lock(true)
+					defer src.Unlock(true)
+					fh, err := src.Create()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(fh.Close()).To(Succeed())
+					Expect(persist(src)).To(Succeed())
+
+					for _, name := range []string{"short", "dir/" + long} {
+						dst := &core.LOM{ObjName: name}
+						Expect(dst.InitCmnBck(&localBckB)).To(Succeed())
+						ofqn := dst.Mountpath().MakePathFQN(dst.Bucket(), fs.ObjCT, name)
+						Expect(dst.Mountpath().CreateMissingBckDirs(dst.Bucket())).To(Succeed())
+						dst.CopyAttrs(src, true)
+						Expect(dst.GetCustomMD()).NotTo(HaveKey(cmn.OrigFntl))
+						dst.Lock(true)
+						err := src.CopyTo(dst, nil)
+						dst.Unlock(true)
+						Expect(err).NotTo(HaveOccurred())
+						walked := newBasicLom(dst.FQN)
+						Expect(walked.Load(false, false)).To(Succeed())
+						Expect(walked.ObjName).To(Equal(name))
+						if fs.IsFntl(name) {
+							Expect(walked.GetCustomMD()).To(HaveKeyWithValue(cmn.OrigFntl, ofqn))
+						} else {
+							Expect(walked.IsFntl()).To(BeFalse())
+							Expect(walked.GetCustomMD()).NotTo(HaveKey(cmn.OrigFntl))
+						}
 					}
 				})
 
@@ -687,9 +867,17 @@ var _ = Describe("LOM", func() {
 
 						walked := newBasicLom(fqn)
 						if takeover {
-							Expect(walked.OrigObjName()).To(Equal(objName))
+							Expect(walked.ObjName).To(Equal(objName))
+							ct, err := core.NewCTFromFQN(fqn, core.T.Bowner())
+							Expect(err).NotTo(HaveOccurred())
+							var jogged core.LOM
+							Expect(jogged.InitCT(ct)).To(Succeed())
+							Expect(jogged.FQN).To(Equal(fqn))
+							Expect(jogged.ObjName).To(Equal(objName))
+							Expect(jogged.Uname()).To(Equal(walked.Uname()))
+							Expect(jogged.Digest()).To(Equal(walked.Digest()))
 						} else {
-							Expect(walked.OrigObjName()).To(Equal(name))
+							Expect(walked.ObjName).To(Equal(name))
 						}
 					},
 					Entry("matching", localBckA, long, false, true),
@@ -833,7 +1021,7 @@ var _ = Describe("LOM", func() {
 				dst.Lock(true)
 				defer dst.Unlock(true)
 			}
-			dst, err = lom.Copy2FQN(fqn, make([]byte, testFileSize))
+			err = lom.CopyTo(dst, make([]byte, testFileSize))
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(dst.FQN).To(BeARegularFile())
 			Expect(dst.Lsize(true)).To(BeEquivalentTo(testFileSize))
@@ -1089,12 +1277,8 @@ var _ = Describe("LOM", func() {
 				Expect(os.Remove(chunk.Path())).To(Succeed())
 
 				// Chunk #1 is readable, but the copy cannot complete.
-				copyLOM, err := lom.Copy2FQN(dst.FQN, make([]byte, 32*cos.KiB))
-				if copyLOM != nil {
-					defer core.FreeLOM(copyLOM)
-				}
+				err = lom.CopyTo(dst, make([]byte, 32*cos.KiB))
 				Expect(err).To(MatchError(ContainSubstring(chunk.Path())))
-				Expect(copyLOM).To(BeNil())
 				Expect(getTestFileHash(dst.FQN)).To(Equal(prevHash))
 			})
 
@@ -1104,7 +1288,8 @@ var _ = Describe("LOM", func() {
 				// Custom copy for chunked objects (prepareCopy expects testFileSize)
 				lom.Lock(true)
 				defer lom.Unlock(true)
-				copyLOM, err := lom.Copy2FQN(copyFQNs[1], make([]byte, 32*cos.KiB))
+				copyLOM := newBasicLom(copyFQNs[1])
+				err := lom.CopyTo(copyLOM, make([]byte, 32*cos.KiB))
 				Expect(err).ShouldNot(HaveOccurred())
 				Expect(copyLOM.FQN).To(BeARegularFile())
 

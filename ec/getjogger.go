@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -41,13 +42,15 @@ type (
 		stopCh cos.StopCh    // Jogger management channel: to stop it
 	}
 	restoreCtx struct {
-		lom      *core.LOM            // replica
-		meta     *Metadata            // restored object's EC metafile
-		nodes    map[string]*Metadata // EC metafiles downloaded from other targets
-		slices   []*slice             // slices downloaded from other targets
-		idToNode map[int]string       // existing sliceID <-> target
-		toDisk   bool                 // use memory or disk for temporary files
-		baseline os.FileInfo          // destination when the restore was requested (nil: absent)
+		lom        *core.LOM            // replica
+		meta       *Metadata            // restored object's EC metafile
+		legacyBase string               // old encoder's wire name, from the main's physical FQN
+		legacyMD   *Metadata            // metafile read under the logical name
+		nodes      map[string]*Metadata // EC metafiles downloaded from other targets
+		slices     []*slice             // slices downloaded from other targets
+		idToNode   map[int]string       // existing sliceID <-> target
+		toDisk     bool                 // use memory or disk for temporary files
+		baseline   os.FileInfo          // destination when the restore was requested (nil: absent)
 	}
 )
 
@@ -162,7 +165,7 @@ func (c *getJogger) copyMissingReplicas(ctx *restoreCtx, reader cos.ReadOpenClos
 		freeObject(reader)
 		return err
 	}
-	md, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
+	md, err := LoadMetafile(lom.GenFQN(fs.ECMetaCT))
 	if err != nil || md.Generation != ctx.meta.Generation {
 		lom.Unlock(false)
 		freeObject(reader)
@@ -233,7 +236,7 @@ func (c *getJogger) restoreReplicaFromMem(ctx *restoreCtx) error {
 		iReqBuf := newIntraReq(reqGet, ctx.meta, ctx.lom.Bck()).NewPack(g.smm)
 
 		w := g.smm.NewSGL(cos.KiB)
-		if _, err := c.parent.readRemote(ctx.lom, node, uname, iReqBuf, w); err != nil {
+		if _, err := c.parent.readRemote(ctx, node, uname, iReqBuf, w); err != nil {
 			nlog.Errorf("%s failed to read from %s", core.T, node)
 			w.Free()
 			g.smm.Free(iReqBuf)
@@ -295,7 +298,7 @@ loop: //nolint:gocritic // keeping label for readability
 			break loop
 		}
 		iReqBuf := newIntraReq(reqGet, ctx.meta, ctx.lom.Bck()).NewPack(g.smm)
-		size, err = c.parent.readRemote(ctx.lom, node, uname, iReqBuf, wfh)
+		size, err = c.parent.readRemote(ctx, node, uname, iReqBuf, wfh)
 		g.smm.Free(iReqBuf)
 
 		if err == nil && size == ctx.meta.Size {
@@ -410,6 +413,7 @@ func (c *getJogger) requestSlices(ctx *restoreCtx) error {
 		Opaque:  request,
 		Opcode:  reqGet,
 	}
+	ctx.addLegacyKey(&hdr)
 	hdr.Bck.Copy(ctx.lom.Bucket())
 
 	o := transport.AllocSend()
@@ -895,55 +899,69 @@ func (c *getJogger) restore(ctx *restoreCtx) error {
 // nodes(with their EC metadata) that have the latest object version
 func (c *getJogger) requestMeta(ctx *restoreCtx) error {
 	var (
-		wg     cos.WG
-		mtx    = &sync.Mutex{}
-		smap   = core.T.Sowner().Get()
-		ctMeta = core.NewCTFromLOM(ctx.lom, fs.ECMetaCT)
+		wg   cos.WG
+		mtx  = &sync.Mutex{}
+		smap = core.T.Sowner().Get()
 
-		md, err  = LoadMetadata(ctMeta.FQN())
+		md, err  = LoadMetafile(ctx.lom.GenFQN(fs.ECMetaCT))
 		mdExists = err == nil && len(md.Daemons) != 0
 	)
+	query := func(si *meta.Snode) {
+		if !si.InMaintOrDecomm() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx.requestMeta(si, c, mtx, mdExists)
+			}()
+		}
+	}
 	if mdExists {
-		// Metafile exists and contains a list of targets
+		if md.SliceID == 0 {
+			ctx.useLegacy(md)
+		}
 		nodes := md.RemoteTargets()
 		ctx.nodes = make(map[string]*Metadata, len(nodes))
 		wg = cos.NewClusterWaitGroup(sys.NumCPU(), len(nodes))
 		for _, node := range nodes {
-			if node.InMaintOrDecomm() {
-				continue
-			}
-			wg.Add(1)
-			go func(si *meta.Snode, c *getJogger, mtx *sync.Mutex, mdExists bool) {
-				ctx.requestMeta(si, c, mtx, mdExists)
-				wg.Done()
-			}(node, c, mtx, mdExists)
+			query(node)
 		}
 	} else {
-		// Otherwise, broadcast
 		num := smap.CountTargets()
 		ctx.nodes = make(map[string]*Metadata, num)
 		wg = cos.NewClusterWaitGroup(sys.NumCPU(), num)
 		for _, node := range smap.Tmap {
-			if node.ID() == core.T.SID() {
-				continue
+			if node.ID() != core.T.SID() {
+				query(node)
 			}
-			if node.InMaintOrDecomm() {
-				continue
-			}
-			wg.Add(1)
-			go func(si *meta.Snode, c *getJogger, mtx *sync.Mutex, mdExists bool) {
-				ctx.requestMeta(si, c, mtx, mdExists)
-				wg.Done()
-			}(node, c, mtx, mdExists)
 		}
 	}
 	wg.Wait()
-
+	// a current peer can identify the generation when the main metafile is gone
+	if cos.IsNotExist(err) && ctx.meta != nil && ctx.useLegacy(ctx.meta) {
+		nodes := ctx.meta.RemoteTargets()
+		missing := nodes[:0]
+		for _, node := range nodes {
+			if ctx.nodes[node.ID()] == nil {
+				missing = append(missing, node)
+			}
+		}
+		for _, node := range missing {
+			query(node)
+		}
+		wg.Wait()
+	}
 	// No EC metadata found
 	if len(ctx.nodes) == 0 {
 		return ErrorNoMetafile
 	}
 
+	if ctx.legacyMD != nil {
+		if ctx.meta.Generation == ctx.legacyMD.Generation {
+			ctx.meta = ctx.legacyMD
+		} else {
+			ctx.legacyBase = ""
+		}
+	}
 	// Cleanup: delete all metadatas with "obsolete" information
 	for k, v := range ctx.nodes {
 		if v.Generation != ctx.meta.Generation {
@@ -960,8 +978,35 @@ func (c *getJogger) requestMeta(ctx *restoreCtx) error {
 // restoreCtx //
 ////////////////
 
+func (ctx *restoreCtx) useLegacy(md *Metadata) bool {
+	if !fs.IsFntl(ctx.lom.ObjName) || md.FullReplica != core.T.SID() {
+		return false
+	}
+	if id, ok := md.Daemons[md.FullReplica]; !ok || id != 0 {
+		return false
+	}
+	ctx.legacyMD, ctx.legacyBase = md, filepath.Base(ctx.lom.FQN)
+	return true
+}
+
+func (ctx *restoreCtx) addLegacyKey(hdr *transport.ObjHdr) {
+	if ctx.legacyBase != "" {
+		hdr.ObjAttrs.SetCustomKey(legacyKey, ctx.legacyBase)
+	}
+}
+
 func (ctx *restoreCtx) requestMeta(si *meta.Snode, c *getJogger, mtx *sync.Mutex, mdExists bool) {
-	md, err := RequestECMeta(ctx.lom.Bucket(), ctx.lom.ObjName, si, c.client)
+	var (
+		src = ctx.legacyMD
+		gen int64
+	)
+	if src != nil {
+		gen = src.Generation
+	}
+	md, err := requestECMeta(ctx.lom.Bucket(), ctx.lom.ObjName, si, c.client, ctx.legacyBase, gen)
+	if err == nil && src != nil && md.Generation == src.Generation && !src.matchesPeer(md, si.ID()) {
+		err = ErrorCTChanged
+	}
 	if err != nil {
 		warn := fmt.Sprintf("%s: %s failed request-meta(%s) request: %v", core.T, ctx.lom.Cname(), si, err)
 		if mdExists {

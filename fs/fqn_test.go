@@ -509,3 +509,23 @@ func BenchmarkParseFQN(b *testing.B) {
 		parsed.Init(fqn)
 	}
 }
+
+func TestIsFntl(t *testing.T) {
+	long := strings.Repeat("x", 256)
+	tests := []struct {
+		name string
+		fntl bool
+	}{
+		{"a/b/c", false},
+		{strings.Repeat("x", 255), false},
+		{long, true},
+		{"dir/" + long, true},
+		{long + "/obj", true},                     // middle component
+		{"a/" + long + "/b", true},                // middle component
+		{strings.Repeat("d/", 1500) + "o", false}, // all components short, total <= 3072
+		{strings.Repeat("d/", 1600) + "o", true},  // total > 3072
+	}
+	for _, test := range tests {
+		tassert.Errorf(t, fs.IsFntl(test.name) == test.fntl, "IsFntl(%.40q... len=%d): expected %t", test.name, len(test.name), test.fntl)
+	}
+}

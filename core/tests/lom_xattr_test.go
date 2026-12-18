@@ -221,7 +221,8 @@ var _ = Describe("LOM Xattributes", func() {
 				dst.Lock(true)
 				defer dst.Unlock(true)
 				buf := make([]byte, cos.KiB)
-				newLom, err := lom.Copy2FQN(dst.FQN, buf)
+				err = lom.CopyTo(dst, buf)
+				newLom := dst
 				Expect(err).NotTo(HaveOccurred())
 
 				err = newLom.Load(false, false)
@@ -253,7 +254,8 @@ var _ = Describe("LOM Xattributes", func() {
 
 				// Copy the chunked object
 				buf := make([]byte, cos.KiB)
-				newLom, err := lom.Copy2FQN(dst.FQN, buf)
+				err := lom.CopyTo(dst, buf)
+				newLom := dst
 				Expect(err).NotTo(HaveOccurred())
 
 				// Verify copied object

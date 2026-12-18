@@ -426,7 +426,7 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 // write metafile while still rlocked (do not wait for transmission):
 // other metafile writers require wlock; readers see tmp+rename
 func finalizeMeta(lom *core.LOM, ctMeta *core.CT, md *Metadata) error {
-	if old, err := LoadMetadata(ctMeta.FQN()); err == nil && old.Generation > md.Generation {
+	if old, err := (CT{ctMeta}).LoadMetafile(); err == nil && old.Generation > md.Generation {
 		return ErrorNewerGeneration // superseded during the operation
 	}
 	if err := ctMeta.Write(bytes.NewReader(md.NewPack()), -1, ""); err != nil {
@@ -487,10 +487,10 @@ func (c *putJogger) cleanup(lom *core.LOM) error {
 		lom.Unlock(true)
 		return err
 	}
-	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
-	md, err := LoadMetadata(ctMeta.FQN())
+	fqn := lom.GenFQN(fs.ECMetaCT)
+	md, err := LoadMetafile(fqn)
 	if err == nil {
-		err = cos.RemoveFile(ctMeta.FQN())
+		err = cos.RemoveFile(fqn)
 	}
 	lom.Unlock(true)
 	if err != nil {
@@ -506,8 +506,8 @@ func (c *putJogger) cleanup(lom *core.LOM) error {
 // so that restore fails rather than returns stale data
 func (c *putJogger) invalidate(lom *core.LOM) {
 	lom.Lock(true)
-	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
-	md, err := LoadMetadata(ctMeta.FQN())
+	fqn := lom.GenFQN(fs.ECMetaCT)
+	md, err := LoadMetafile(fqn)
 	if err == nil {
 		errL := lom.Load(false /*cache it*/, true /*locked*/)
 		switch {
@@ -525,7 +525,7 @@ func (c *putJogger) invalidate(lom *core.LOM) {
 		}
 		// retain the floor even when failure preceded generation allocation
 		g.gen.next(md.Generation, time.Now().UnixNano())
-		err = cos.RemoveFile(ctMeta.FQN())
+		err = cos.RemoveFile(fqn)
 	}
 	lom.Unlock(true)
 	if err != nil {

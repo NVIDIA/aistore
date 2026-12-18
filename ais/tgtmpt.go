@@ -164,7 +164,8 @@ func (ups *ups) get(id string, lom *core.LOM) (manifest *core.Ufest, metadata ma
 func (ups *ups) loadPartial(id string, lom *core.LOM) (*core.Ufest, error) {
 	lom.Lock(false)
 	defer lom.Unlock(false)
-	manifest, err := _loadPartial(id, lom)
+	saved := *lom // the registry outlives the pooled part-request LOM
+	manifest, err := _loadPartial(id, &saved)
 
 	ups.Lock()
 	up, ok := ups.m[id]

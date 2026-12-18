@@ -1543,7 +1543,7 @@ func (t *target) headt2t(lom *core.LOM, tsi *meta.Snode, smap *smapX, reqProps [
 		cargs.req = cmn.HreqArgs{
 			Method: http.MethodHead,
 			Base:   tsi.URL(cmn.NetIntraControl),
-			Path:   apc.URLPathObjects.Join(lom.Bck().Name, lom.OrigObjName()),
+			Path:   apc.URLPathObjects.Join(lom.Bck().Name, lom.ObjName),
 			Query:  q,
 		}
 		cargs.timeout = cmn.Rom.CplaneOperation()
@@ -1681,7 +1681,7 @@ func (t *target) headObjBcast(lom *core.LOM, smap *smapX) *meta.Snode {
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{
 		Method: http.MethodHead,
-		Path:   apc.URLPathObjects.Join(lom.Bck().Name, lom.OrigObjName()),
+		Path:   apc.URLPathObjects.Join(lom.Bck().Name, lom.ObjName),
 		Query:  q,
 	}
 	args.ignoreMaintenance = true

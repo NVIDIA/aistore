@@ -105,11 +105,11 @@ func (r *xactECBase) init(config *cmn.Config, bck *cmn.Bck, mgr *Manager) {
 }
 
 // is called under slice rlock; unlocks on failure, otherwise when transport closes the reader
-func newSliceResponse(md *Metadata, attrs *cmn.ObjAttrs, ct *core.CT) (cos.ReadOpenCloser, error) {
+func newSliceResponse(md *Metadata, attrs *cmn.ObjAttrs, ct *core.CT, fqn string) (cos.ReadOpenCloser, error) {
 	attrs.SetVersion(md.ObjVersion)
 	attrs.Cksum = cos.NewCksum(md.CksumType, md.CksumValue)
 
-	fh, err := cos.NewFileHandle(ct.FQN())
+	fh, err := cos.NewFileHandle(fqn)
 	if err != nil {
 		ct.Unlock(false)
 		return nil, err
@@ -139,7 +139,7 @@ func newReplicaResponse(attrs *cmn.ObjAttrs, lom *core.LOM, expected *Metadata) 
 		core.FreeLOM(lom)
 		return nil, err
 	}
-	md, err := LoadMetadata(core.NewCTFromLOM(lom, fs.ECMetaCT).FQN())
+	md, err := LoadMetafile(lom.GenFQN(fs.ECMetaCT))
 	if err == nil && (md.Generation != expected.Generation || !md.matchesLOM(lom) || !expected.matchesLOM(lom)) {
 		err = fmt.Errorf("%s: %w", lom.Cname(), ErrorCTChanged)
 	}
@@ -162,33 +162,6 @@ func newReplicaResponse(attrs *cmn.ObjAttrs, lom *core.LOM, expected *Metadata) 
 	}), nil
 }
 
-// OpenCT binds a finalized CT to its metadata snapshot and retains its rlock through transmission.
-func OpenCT(ct *core.CT, expected *Metadata) (cos.ReadOpenCloser, cmn.ObjAttrs, error) {
-	var attrs cmn.ObjAttrs
-	if ct.ContentType() == fs.ObjCT {
-		// the selected file (not necessarily at its HRW mountpath)
-		lom := core.AllocLOM(ct.ObjectName())
-		lom.InitCT(ct)
-		reader, err := newReplicaResponse(&attrs, lom, expected)
-		return reader, attrs, err
-	}
-	ct.Lock(false)
-	md, err := LoadMetadata(ct.GenFQN(fs.ECMetaCT))
-	if err != nil {
-		ct.Unlock(false)
-		return nil, attrs, err
-	}
-	if md.Generation != expected.Generation || md.SliceID != expected.SliceID ||
-		md.Size != expected.Size || md.Data != expected.Data || md.Parity != expected.Parity ||
-		md.IsCopy != expected.IsCopy || md.ObjVersion != expected.ObjVersion || md.ObjCksum != expected.ObjCksum ||
-		md.CksumType != expected.CksumType || md.CksumValue != expected.CksumValue {
-		ct.Unlock(false)
-		return nil, attrs, fmt.Errorf("%s: %w", ct.Cname(), ErrorCTChanged)
-	}
-	reader, err := newSliceResponse(md, &attrs, ct)
-	return reader, attrs, err
-}
-
 // Sends the replica/meta/slice data: either to copy replicas/slices after
 // encoding or to send requested "object" to a client. In the latter case
 // if the local object does not exist, it sends an empty body and sets
@@ -204,7 +177,7 @@ func (r *xactECBase) dataResponse(act intraReqType, hdr *transport.ObjHdr, ct *c
 	if md != nil && md.SliceID != 0 {
 		// slice request
 		ireq.meta = md
-		reader, err = newSliceResponse(md, &objAttrs, ct)
+		reader, err = newSliceResponse(md, &objAttrs, ct, ct.FQN())
 		ireq.exists = err == nil
 	} else {
 		// replica/full object request
@@ -216,6 +189,14 @@ func (r *xactECBase) dataResponse(act intraReqType, hdr *transport.ObjHdr, ct *c
 			core.FreeLOM(lom)
 		} else {
 			reader, err = newReplicaResponse(&objAttrs, lom, expected)
+		}
+		if cos.IsNotExist(err) && fs.IsFntl(objName) {
+			if key, ok := hdr.ObjAttrs.GetCustomKey(legacyKey); ok {
+				// a missing replica with a current metafile is not a legacy peer
+				if _, err := ObjectMetadata(bck, objName); cos.IsNotExist(err) {
+					return r.sendLegacyResponse(hdr, bck, key, expected, false)
+				}
+			}
 		}
 		ireq.exists = err == nil
 	}
@@ -290,8 +271,10 @@ func (r *xactECBase) sendByDaemonID(daemonIDs []string, o *transport.Obj, reader
 //     name, it puts the data to its writer and notifies when download is done
 //   - request - request to send
 //   - writer - an opened writer that will receive the replica/slice/meta
-func (r *xactECBase) readRemote(lom *core.LOM, daemonID, uname string, request []byte, writer io.Writer) (int64, error) {
+func (r *xactECBase) readRemote(ctx *restoreCtx, daemonID, uname string, request []byte, writer io.Writer) (int64, error) {
+	lom := ctx.lom
 	hdr := transport.ObjHdr{ObjName: lom.ObjName, Opaque: request, Opcode: reqGet}
+	ctx.addLegacyKey(&hdr)
 	hdr.Bck.Copy(lom.Bucket())
 
 	o := transport.AllocSend()

@@ -20,6 +20,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
+	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
@@ -64,6 +65,13 @@ func (t *target) sendECMetafile(w http.ResponseWriter, r *http.Request, bck *met
 		}
 	}
 	md, err := ec.ObjectMetadata(bck, objName)
+	if cos.IsNotExist(err) && fs.IsFntl(objName) {
+		q := r.URL.Query()
+		if key := q.Get(apc.QparamECLegacyBase); key != "" {
+			gen, _ := strconv.ParseInt(q.Get(apc.QparamECGeneration), 10, 64)
+			md, err = ec.LegacyMetadata(bck, objName, key, gen, r.Header.Get(apc.HdrSenderID))
+		}
+	}
 	if err != nil {
 		if cos.IsNotExist(err) {
 			t.writeErr(w, r, err, http.StatusNotFound, Silent)
