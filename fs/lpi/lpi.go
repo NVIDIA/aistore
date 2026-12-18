@@ -150,7 +150,7 @@ func (lpi *Iter) Callback(pathname string, de *godirwalk.Dirent) (err error) {
 		// - must contain prefix
 		// - skip or SkipDir
 		// - refine; see also `ObjHasPrefix`
-		if lpi.lp > 0 && len(rel) >= lpi.lp {
+		if lpi.lp > 0 && len(rel) >= lpi.lp && !fs.IsShortFntl(rel) {
 			if s := rel[0:lpi.lp]; s != lpi.prefix {
 				if s > lpi.prefix {
 					return filepath.SkipDir
@@ -186,7 +186,7 @@ func (lpi *Iter) _cb(fqn, rel string, lom *core.LOM) (err error) {
 	if err = lom.PreInit(fqn); err != nil {
 		goto rerr
 	}
-	debug.Assert(lom.ObjName == rel, lom.ObjName, " vs ", rel)
+	debug.Assert(lom.ObjName == rel || fs.IsShortFntl(rel), lom.ObjName, " vs ", rel)
 	if lpi.prefix != "" && !cmn.ObjHasPrefix(lom.ObjName, lpi.prefix) {
 		return nil
 	}
@@ -205,7 +205,9 @@ func (lpi *Iter) _cb(fqn, rel string, lom *core.LOM) (err error) {
 	}
 
 	// add
-	lpi.page[rel] = lom.Lsize()
+	if !lom.IsLoadedUnresolvedFntl() {
+		lpi.page[lom.ObjName] = lom.Lsize()
+	}
 	return nil
 
 rerr:

@@ -264,14 +264,17 @@ func wait(jgroup *mpather.Jgroup, xres *xs.Resilver, tstats cos.StatsUpdater) {
 // destination for a caller to do proper cleanup. Empty values means: either
 // the source FQN does not exist(err==nil), or copying failed
 func _cpECMeta(lom *core.LOM, srcMpath, dstMpath *fs.Mountpath, buf []byte) (string, string, error) {
-	src := srcMpath.MakePathFQN(lom.Bucket(), fs.ECMetaCT, lom.ObjName)
+	src := lom.MakePathFQN(srcMpath, fs.ECMetaCT)
 	// If metafile does not exist it may mean that EC has not processed the
 	// object yet (e.g, EC was enabled after the bucket was filled), or
 	// the metafile has gone
 	if err := cos.Stat(src); cos.IsNotExist(err) {
 		return "", "", nil
 	}
-	dst := dstMpath.MakePathFQN(lom.Bucket(), fs.ECMetaCT, lom.ObjName)
+	dst := lom.MakePathFQN(dstMpath, fs.ECMetaCT)
+	if lom.IsFntl() && lom.IsChunked() {
+		dst = fs.CSM.Gen(lom.ObjName, fs.ECMetaCT, lom.Bucket(), dstMpath)
+	}
 	_, _, err := cos.CopyFile(src, dst, buf, cos.ChecksumNone)
 	if err == nil {
 		return src, dst, nil
@@ -423,7 +426,7 @@ func (*jogger) fixHrw(lom *core.LOM, mi *fs.Mountpath, buf []byte) (hlom *core.L
 		}
 
 		/* NOTE: alternatively, copy all chunks instead of relocating
-		   hrwFQN := mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+		   hrwFQN := lom.MakePathFQN(mi, fs.ObjCT)
 		   hlom, err = lom.Copy2FQN(hrwFQN, buf)
 		   if err != nil {
 		           return nil, err
@@ -443,7 +446,7 @@ func (*jogger) fixHrw(lom *core.LOM, mi *fs.Mountpath, buf []byte) (hlom *core.L
 }
 
 func _loadHlom(lom *core.LOM, mi *fs.Mountpath) (hlom *core.LOM, err error) {
-	hrwFQN := mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+	hrwFQN := lom.MakePathFQN(mi, fs.ObjCT)
 	hlom = &core.LOM{}
 	if err = hlom.InitFQN(hrwFQN, lom.Bucket()); err != nil {
 		return nil, err

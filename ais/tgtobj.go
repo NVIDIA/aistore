@@ -2414,7 +2414,9 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 	if poi.owt == cmn.OwtCopy {
 		// preserve src metadata when copying (vs. transforming)
 		dst.CopyVersion(lom)
-		dst.SetCustomMD(maps.Clone(lom.GetCustomMD())) // (source is rlocked via GetROC)
+		custom := maps.Clone(lom.GetCustomMD()) // (source is rlocked via GetROC)
+		delete(custom, cmn.OrigFntl)
+		dst.SetCustomMD(custom)
 	}
 
 	ecode, err := poi.putObject()

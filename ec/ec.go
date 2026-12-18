@@ -883,11 +883,7 @@ func sameFileState(a, b os.FileInfo) bool {
 }
 
 func replicaFileInfo(lom *core.LOM) (os.FileInfo, error) {
-	fqn := lom.FQN
-	if fs.IsFntl(lom.ObjName) {
-		fqn = lom.Mountpath().MakePathFQN(lom.Bucket(), fs.ObjCT, fs.ShortenFntl(fqn))
-	}
-	return os.Stat(fqn)
+	return os.Stat(lom.MainFQN())
 }
 
 // only remove finalized files while still holding the wlock

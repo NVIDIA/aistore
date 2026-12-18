@@ -980,7 +980,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		tassert.CheckFatal(t, lom.Load(false, false))
 		tassert.Fatalf(t, lom.IsChunked(), "expected initially chunked object")
 		if fs.IsFntl(objName) {
-			tassert.Fatalf(t, lom.IsFntl() && lom.ObjName != objName, "expected shortened local name")
+			tassert.Fatalf(t, lom.IsFntl() && lom.ObjName == objName && lom.FQN != originalFQN, "expected shortened local name")
 		}
 
 		remover := &core.LOM{ObjName: objName}
@@ -1009,9 +1009,9 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, !fresh.IsChunked() && fresh.Lsize() == int64(len(coldGetResetContent)), "invalid replacement metadata")
 		if fs.IsFntl(objName) {
-			tassert.Fatalf(t, fresh.IsFntl() && fresh.ObjName != objName, "cold PUT did not shorten the name again")
+			tassert.Fatalf(t, fresh.IsFntl() && fresh.FQN != originalFQN, "cold PUT did not shorten the name again")
 			ofqn, _ := fresh.GetCustomKey(cmn.OrigFntl)
-			tassert.Fatalf(t, ofqn == originalFQN && fresh.OrigObjName() == objName, "lost original-name mapping")
+			tassert.Fatalf(t, ofqn == originalFQN && fresh.ObjName == objName, "lost original-name mapping")
 		}
 		w = httptest.NewRecorder()
 		goi = getOI{t: mockTarget, lom: fresh, w: w, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}

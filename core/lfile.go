@@ -127,26 +127,18 @@ func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
 	}
 
 	switch {
-	case cos.IsErrFntl(err):
-		// - when creating LOM: fixup fntl in place
-		// - otherwise, return fntl error (with an implied requirement that caller must handle it)
-		if fqn != lom.FQN {
-			return nil, err
-		}
-		var (
-			short = lom.shortenFntl()
-			saved = lom.pushFntl(short)
-		)
-		fh, err = os.OpenFile(short[0], _openFlags, cos.PermRWR)
+	case fqn == lom.FQN && lom.retryFntl(err):
+		short := lom.shortFQN()
+		fh, err = os.OpenFile(short, _openFlags, cos.PermRWR)
 		if err == nil {
-			lom.setlmfl(lmflFntl)
-			lom.SetCustomKey(cmn.OrigFntl, saved[0])
+			lom.origFQN, lom.FQN = lom.FQN, short
+			lom.persistFntl()
 		} else {
 			debug.AssertFunc(func() bool { return !cos.IsErrFntl(err) })
-			lom.popFntl(saved)
-			lom.DelCustomKey(cmn.OrigFntl)
 		}
 		return fh, err
+	case cos.IsErrFntl(err):
+		return nil, err // work, chunk, or slice
 	case !cos.IsNotExist(err):
 		T.FSHC(err, lom.Mountpath(), fqn)
 		return nil, err
@@ -326,17 +318,13 @@ func (lom *LOM) RenameFinalize(wfqn string) error {
 	// (handle proactively)
 	// note that generated work/chunk/etc. names are handled in fs.CSM.Gen();
 	// finalize is the last place that can still hit ENAMETOOLONG
-	var saved []string
-	if fs.IsFntl(lom.ObjName) {
-		short := lom.shortenFntl()
-		saved = lom.pushFntl(short)
-	}
+	saved := lom.FQN
+	lom.fixupFntl()
 
 	err := lom.RenameToMain(wfqn)
 	if err == nil {
-		if len(saved) > 0 {
-			lom.SetCustomKey(cmn.OrigFntl, saved[0])
-			lom.setlmfl(lmflFntl)
+		if lom.origFQN != "" {
+			lom.persistFntl()
 		}
 		// new content: PUT, cold GET, append, chunked completion
 		if lom.HasShardIdx() {
@@ -345,8 +333,8 @@ func (lom *LOM) RenameFinalize(wfqn string) error {
 		return nil
 	}
 	debug.AssertFunc(func() bool { return !cos.IsErrFntl(err) })
-	if len(saved) > 0 {
-		lom.popFntl(saved) // undo
+	if lom.FQN != saved {
+		lom.FQN, lom.origFQN = saved, ""
 	}
 	if !cos.IsErrMv(err) {
 		T.FSHC(err, lom.Mountpath(), wfqn)

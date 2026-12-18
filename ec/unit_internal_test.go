@@ -967,6 +967,30 @@ func TestECOpenMisplacedReplica(t *testing.T) {
 	}
 }
 
+// a receiver starts with the wire name; a later request must find the same replica and metafile
+func TestECFntlReplica(t *testing.T) {
+	bck := initECFiles(t)
+	name := "dir/" + strings.Repeat("r", 280)
+	hdr := &transport.ObjHdr{Bck: *bck.Bucket(), ObjName: name, ObjAttrs: cmn.ObjAttrs{Size: 3}}
+	lom, err := AllocLomFromHdr(hdr)
+	tassert.CheckFatal(t, err)
+	md := &Metadata{MDVersion: MDVersionLast, Generation: 1, Size: 3, Data: 1, Parity: 1, IsCopy: true}
+	args := &WriteArgs{MD: md.NewPack(), Generation: 1, Reader: strings.NewReader("abc")}
+	tassert.CheckFatal(t, WriteReplicaAndMeta(lom, args))
+	lom.UncacheDel()
+	stored, err := ObjectMetadata(bck, name)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, stored.Generation == md.Generation, "generation %d", stored.Generation)
+
+	var attrs cmn.ObjAttrs
+	reader, err := newReplicaResponse(&attrs, hrwLOM(t, bck, name), md)
+	tassert.CheckFatal(t, err)
+	data, err := io.ReadAll(reader)
+	tassert.CheckFatal(t, reader.Close())
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, string(data) == "abc", "replica data %q", data)
+}
+
 func TestECTransmissionRlock(t *testing.T) {
 	bck := initECFiles(t)
 	lom := core.AllocLOM("send")

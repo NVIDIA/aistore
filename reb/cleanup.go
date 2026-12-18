@@ -8,7 +8,6 @@ package reb
 import (
 	"errors"
 	"path/filepath"
-	"strings"
 	"sync"
 	ratomic "sync/atomic"
 
@@ -283,19 +282,8 @@ func (j *clnJogger) _lwalk(lom *core.LOM, fqn string) error {
 
 	rargs := j.rargs
 
-	// limited scope (TODO: consider a shared helper w/ migration)
-	if rargs.prefix != "" {
-		debug.Assert(rargs.bck != nil)
-		if !cmn.ObjHasPrefix(lom.ObjName, rargs.prefix) {
-			i := strings.IndexByte(lom.ObjName, filepath.Separator)
-			if i > 0 && !cmn.DirHasOrIsPrefix(lom.ObjName[:i], rargs.prefix) {
-				if cmn.Rom.V(4, cos.ModReb) {
-					nlog.Warningln(rargs.logHdr, "skip-dir", lom.ObjName, "prefix", rargs.prefix)
-				}
-				return filepath.SkipDir
-			}
-			return cmn.ErrSkip
-		}
+	if rargs.prefix != "" && !cmn.ObjHasPrefix(lom.ObjName, rargs.prefix) {
+		return cmn.ErrSkip
 	}
 
 	tsi, err := rargs.smap.HrwObjHash2T(lom.Bck(), lom.Digest())

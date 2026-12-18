@@ -12,6 +12,7 @@ import (
 	"os"
 
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
@@ -113,7 +114,7 @@ func (lom *LOM) DelExtraCopies(fqn ...string) (removed bool, err error) {
 	}
 	avail := fs.GetAvail()
 	for _, mi := range avail {
-		copyFQN := mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+		copyFQN := lom.MakePathFQN(mi, fs.ObjCT)
 		if _, ok := lom.md.copies[copyFQN]; ok {
 			continue
 		}
@@ -171,16 +172,21 @@ func (lom *LOM) RestoreToLocation() (exists bool) {
 		avail     = fs.GetAvail()
 		buf, slab = g.pmm.Alloc()
 	)
+	name := lom.diskName()
+	if lom.origFQN == "" && fs.IsFntl(name) {
+		name = fs.ShortenFntl(lom.FQN)
+	}
 	for path, mi := range avail {
 		if path == lom.mi.Path {
 			continue
 		}
-		fqn := mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+		fqn := mi.MakePathFQN(lom.Bucket(), fs.ObjCT, name)
 		if err := cos.Stat(fqn); err != nil {
 			continue
 		}
 		dst, err := lom._restore(fqn, buf)
 		if err == nil {
+			lom.FQN, lom.origFQN = dst.FQN, dst.origFQN
 			lom.md = dst.md
 			lom.md.poprt(saved)
 			exists = true
@@ -218,7 +224,7 @@ func (lom *LOM) Copy(mi *fs.Mountpath, buf []byte) error {
 		return err
 	}
 	var (
-		copyFQN = mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+		copyFQN = lom.MakePathFQN(mi, fs.ObjCT)
 		dstlom  = AllocLOM(lom.ObjName)
 	)
 	defer FreeLOM(dstlom)
@@ -272,6 +278,10 @@ func (lom *LOM) Copy2FQN(dstFQN string, buf []byte) (dst *LOM, err error) {
 	debug.Func(func() { debug.Assert(lom.IsLocked() >= apc.LockRead, lom.Cname(), " source not locked") })
 
 	dst = lom.CloneTo(dstFQN)
+	if lom.IsFntl() {
+		dst.DelCustomKey(cmn.OrigFntl)
+		dst.clrlmfl(lmflFntl)
+	}
 	if err = dst.InitFQN(dstFQN, nil); err == nil {
 		var (
 			nested     error
@@ -435,7 +445,6 @@ func (u *Ufest) _undoCopy(err error) error {
 func (lom *LOM) _copy2fqn(dst *LOM, buf []byte, sameBucket bool) (err, nested error) {
 	var (
 		dstCksum   *cos.CksumHash
-		dstFQN     = dst.FQN
 		dstCksumTy = dst.CksumType()
 		workFQN    string
 	)
@@ -455,7 +464,6 @@ func (lom *LOM) _copy2fqn(dst *LOM, buf []byte, sameBucket bool) (err, nested er
 		if err = lom._copyChunks(dst, nil /* use a different buffer - not `buf` */); err != nil {
 			return err, nil
 		}
-		dstFQN = dst.FQN
 		goto persist
 	}
 
@@ -468,7 +476,8 @@ func (lom *LOM) _copy2fqn(dst *LOM, buf []byte, sameBucket bool) (err, nested er
 
 	debug.Func(func() { debug.Assert(dst.IsLocked() == apc.LockWrite, dst.Cname(), " destination is not write-locked") })
 
-	if err = cos.Rename(workFQN, dstFQN); err != nil {
+	dst.fixupFntl()
+	if err = cos.Rename(workFQN, dst.FQN); err != nil {
 		nested = cos.RemoveFile(workFQN)
 		return err, nested
 	}
@@ -486,12 +495,15 @@ func (lom *LOM) _copy2fqn(dst *LOM, buf []byte, sameBucket bool) (err, nested er
 	}
 
 persist:
+	if dst.origFQN != "" {
+		dst.persistFntl()
+	}
 	if lom.isMirror(dst) {
 		if lom.md.copies == nil {
 			lom.md.copies = make(fs.MPI, 2)
 			dst.md.copies = make(fs.MPI, 2)
 		}
-		lom.md.copies[dstFQN], dst.md.copies[dstFQN] = dst.mi, dst.mi
+		lom.md.copies[dst.FQN], dst.md.copies[dst.FQN] = dst.mi, dst.mi
 		lom.md.copies[lom.FQN], dst.md.copies[lom.FQN] = lom.mi, lom.mi
 		if err = lom.syncMetaWithCopies(); err != nil {
 			if _, ok := lom.md.copies[dst.FQN]; !ok {

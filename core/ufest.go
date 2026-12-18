@@ -1304,8 +1304,8 @@ func (lom *LOM) CompleteUfest(u *Ufest, locked bool) (err error) {
 		return errLoad
 	}
 
-	if !ctx.remote && fs.IsFntl(prevLom.ObjName) {
-		prevLom.pushFntl(prevLom.shortenFntl())
+	if !ctx.remote {
+		prevLom.fixupFntl()
 	}
 	ctx.firstFQN = prevLom.FQN
 	ctx.completedFQN = prevLom.GenFQN(fs.ChunkMetaCT)
@@ -1728,12 +1728,15 @@ func (u *Ufest) Relocate(hrwMi *fs.Mountpath, buf []byte) (*LOM, error) {
 		return nil, err
 	}
 
-	var (
-		oldManifestFQN = lom.GenFQN(fs.ChunkMetaCT)
-		dstObjFQN      = hrwMi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-	)
+	oldManifestFQN := lom.GenFQN(fs.ChunkMetaCT)
+	hlom := &LOM{}
+	ofqn := hrwMi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+	if err := hlom.InitFQN(ofqn, lom.Bucket()); err != nil {
+		return nil, err
+	}
+	hlom.fixupFntl()
 
-	res := u.reloc(hrwMi, dstObjFQN, buf)
+	res := u.reloc(hlom, buf)
 	if res.err != nil {
 		return nil, res.err
 	}
@@ -1752,12 +1755,7 @@ func (u *Ufest) Relocate(hrwMi *fs.Mountpath, buf []byte) (*LOM, error) {
 		return lom, nil
 	}
 
-	// chunk #1 moved: initialize hlom at canonical location
-	hlom := &LOM{}
-	if err := hlom.InitFQN(dstObjFQN, lom.Bucket()); err != nil {
-		return nil, err
-	}
-	debug.Func(func() { debug.Assert(hlom.Mountpath().Path == hrwMi.Path, hlom.Mountpath().Path, " vs ", hrwMi.Path) })
+	// chunk #1 moved to the new main location
 	hlom.CopyAttrs(lom, false /*skip checksum*/)
 	hlom.SetShardIdx(lom.HasShardIdx())
 
@@ -1783,14 +1781,8 @@ func (u *Ufest) Relocate(hrwMi *fs.Mountpath, buf []byte) (*LOM, error) {
 	return hlom, nil
 }
 
-func (u *Ufest) reloc(hrwMi *fs.Mountpath, dstObjFQN string, buf []byte) moveRes {
-	var (
-		dstlom = &LOM{}
-		recs   = make(moveRecs, 0, u.count)
-	)
-	if err := dstlom.InitFQN(dstObjFQN, u.lom.Bucket()); err != nil {
-		return moveRes{err: err}
-	}
+func (u *Ufest) reloc(dstlom *LOM, buf []byte) moveRes {
+	recs := make(moveRecs, 0, u.count)
 
 	// 1) build recs
 	for i := range u.chunks {
@@ -1807,16 +1799,13 @@ func (u *Ufest) reloc(hrwMi *fs.Mountpath, dstObjFQN string, buf []byte) moveRes
 		switch chunk.num {
 		case 1:
 			debug.Assert(i == 0, "expecting first chunk at index 0")
-			if parsed.Mountpath.Path == hrwMi.Path {
-				if chunk.path != dstObjFQN {
-					// (unlikely)
-					err := fmt.Errorf("%s: chunk #1 path mismatch: have %q, want %q", u.lom.Cname(), chunk.path, dstObjFQN)
-					debug.AssertNoErr(err)
-					return moveRes{err: err}
-				}
-				continue // nothing to do
+			if chunk.path != u.lom.FQN {
+				return moveRes{err: fmt.Errorf("%s: chunk #1 at %q, expected %q", u.lom.Cname(), chunk.path, u.lom.FQN)}
 			}
-			dst = dstObjFQN
+			if chunk.path == dstlom.FQN {
+				continue
+			}
+			dst = dstlom.FQN
 		default:
 			c, err := u.newChunk2N(int(chunk.num), dstlom)
 			if err != nil {

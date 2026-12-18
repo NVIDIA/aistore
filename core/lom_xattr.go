@@ -248,6 +248,10 @@ func (lom *LOM) PersistMain(isChunked bool) error {
 		debug.Func(func() { debug.Assert(u.flags&flCompleted != 0, u._utag(lom.Cname()), " not marked 'completed'") })
 	}
 
+	if lom.origFQN != "" {
+		lom.persistFntl()
+	}
+
 	atime := lom.AtimeUnix()
 	debug.AssertFunc(func() bool { return cos.IsValidAtime(atime) })
 	if atime < 0 /*prefetch*/ || !lom.WritePolicy().IsImmediate() /*write-never, write-delayed*/ {

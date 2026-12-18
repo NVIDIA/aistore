@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
-	"strings"
 	"sync"
 	ratomic "sync/atomic"
 	"time"
@@ -601,7 +600,7 @@ func (rj *rebJogger) jog(mi *fs.Mountpath) {
 
 func (rj *rebJogger) walkBck(bck *meta.Bck) bool {
 	rj.opts.Bck.Copy(bck.Bucket())
-	err := fs.Walk(&rj.opts)
+	err := walkPrefix(&rj.opts, rj.rargs.prefix)
 	xreb := rj.rargs.xreb
 	if err == nil {
 		return xreb.IsAborted()
@@ -614,6 +613,22 @@ func (rj *rebJogger) walkBck(bck *meta.Bck) bool {
 	nlog.Errorln(core.T.String(), xreb.Name(), "failed to traverse", bck.Cname(""), err)
 	xreb.AddErr(err)
 	return false
+}
+
+// shortened objects live at the bucket root, even when their logical name has a directory prefix
+func walkPrefix(opts *fs.WalkOpts, prefix string) error {
+	if prefix == "" {
+		return fs.Walk(opts)
+	}
+	rootPrefix := opts.Mi.MakePathFQN(&opts.Bck, opts.CTs[0], prefix)
+	scoped := *opts
+	scoped.Callback = func(fqn string, de fs.DirEntry) error {
+		if de.IsDir() && !cmn.DirHasOrIsPrefix(fqn, rootPrefix) {
+			return filepath.SkipDir
+		}
+		return opts.Callback(fqn, de)
+	}
+	return fs.Walk(&scoped)
 }
 
 func (rj *rebJogger) visitObj(fqn string, de fs.DirEntry) error {
@@ -654,22 +669,8 @@ func (rj *rebJogger) _lwalk(lom *core.LOM, fqn string) (bool /*handedOff*/, erro
 
 	rargs := rj.rargs
 
-	// limited scope
-	if rargs.prefix != "" {
-		debug.Assert(rargs.bck != nil)
-		if !cmn.ObjHasPrefix(lom.ObjName, rargs.prefix) {
-			//
-			// TODO: unify via (fs.WalkBck => validateCb => cmn.DirHasOrIsPrefix)
-			//
-			i := strings.IndexByte(lom.ObjName, filepath.Separator)
-			if i > 0 && !cmn.DirHasOrIsPrefix(lom.ObjName[:i], rargs.prefix) {
-				if cmn.Rom.V(4, cos.ModReb) {
-					nlog.Warningln(rargs.logHdr, "skip-dir", lom.ObjName, "prefix", rargs.prefix)
-				}
-				return false, filepath.SkipDir
-			}
-			return false, cmn.ErrSkip
-		}
+	if rargs.prefix != "" && !cmn.ObjHasPrefix(lom.ObjName, rargs.prefix) {
+		return false, cmn.ErrSkip
 	}
 
 	tsi, err := rargs.smap.HrwObjHash2T(lom.Bck(), lom.Digest())
@@ -771,7 +772,7 @@ func (rargs *rargs) doSend(lom *core.LOM, tsi *meta.Snode, roc cos.ReadOpenClose
 	debug.AssertFunc(func() bool { return tsi.ID() != core.T.SID() }, "unexpected local destination")
 	o := transport.AllocSend()
 	o.Hdr.Bck.Copy(lom.Bucket())
-	o.Hdr.ObjName = lom.OrigObjName()
+	o.Hdr.ObjName = lom.ObjName
 	o.Hdr.Opaque = rargs.opaque[:]
 	o.Hdr.ObjAttrs.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
 	o.SentCB, o.CmplArg = rargs.objSentCallback, lom

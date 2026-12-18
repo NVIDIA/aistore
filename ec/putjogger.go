@@ -480,7 +480,7 @@ func (c *putJogger) ctSendCallback(hdr *transport.ObjHdr, _ io.ReadCloser, _ any
 func (c *putJogger) cleanup(lom *core.LOM) error {
 	lom.Lock(true)
 	// a later PUT may have completed before this queued delete
-	if _, err := os.Stat(lom.FQN); err == nil {
+	if _, err := os.Stat(lom.MainFQN()); err == nil {
 		lom.Unlock(true)
 		return nil
 	} else if !cos.IsNotExist(err) {

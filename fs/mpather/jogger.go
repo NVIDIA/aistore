@@ -6,6 +6,7 @@
 package mpather
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -294,7 +295,7 @@ func (j *jogger) jog(fqn string, de fs.DirEntry) error {
 			if !cmn.DirHasOrIsPrefix(fqn, j.objPrefix) {
 				return filepath.SkipDir
 			}
-		} else if !strings.HasPrefix(fqn, j.objPrefix) {
+		} else if !strings.HasPrefix(fqn, j.objPrefix) && !fs.IsShortFntl(fqn[len(j.bdir)+1:]) {
 			return nil
 		}
 	}
@@ -325,8 +326,20 @@ func (j *jogger) visitFQN(fqn string, buf []byte) error {
 	switch ct.ContentType() {
 	case fs.ObjCT:
 		lom := core.AllocLOM("")
-		lom.InitCT(ct)
-		err := j.visitObj(lom, buf)
+		if err = lom.InitCT(ct); err != nil {
+			core.FreeLOM(lom)
+			if cmn.IsErrObjNought(err) {
+				return nil
+			}
+			if _, ok := errors.AsType[*cmn.ErrFntlUnresolved](err); ok {
+				nlog.Warningln(j.String(), err)
+				return nil
+			}
+			return err
+		}
+		if j.opts.Prefix == "" || !fs.IsShortFntl(ct.ObjectName()) || cmn.ObjHasPrefix(lom.ObjName, j.opts.Prefix) {
+			err = j.visitObj(lom, buf)
+		}
 		// NOTE:
 		// j.opts.visitObj() callback implementations must either finish
 		// synchronously or pass lom.LIF to another goroutine

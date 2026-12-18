@@ -168,7 +168,10 @@ func OpenCT(ct *core.CT, expected *Metadata) (cos.ReadOpenCloser, cmn.ObjAttrs, 
 	if ct.ContentType() == fs.ObjCT {
 		// the selected file (not necessarily at its HRW mountpath)
 		lom := core.AllocLOM(ct.ObjectName())
-		lom.InitCT(ct)
+		if err := lom.InitCT(ct); err != nil {
+			core.FreeLOM(lom)
+			return nil, attrs, err
+		}
 		reader, err := newReplicaResponse(&attrs, lom, expected)
 		return reader, attrs, err
 	}

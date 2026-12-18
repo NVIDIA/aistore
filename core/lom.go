@@ -61,8 +61,9 @@ type (
 	LOM struct {
 		mi      *fs.Mountpath
 		bck     meta.Bck
-		ObjName string
+		ObjName string // logical object name
 		FQN     string
+		origFQN string // FNTL only: original full path hashed to produce the on-disk name
 		md      lmeta  // on-disk metadata
 		digest  uint64 // uname digest
 	}
@@ -846,45 +847,28 @@ func (lom *LOM) fromCache() (lcache *sync.Map, lmd *lmeta) {
 
 func (lom *LOM) FromFS() error {
 	size, atimefs, _, err := lom.Fstat(true /*get-atime*/)
-	if err == nil {
-		goto exist
-	}
-
-	switch {
-	case cos.IsNotExist(err):
-		// instead of *fs.PathError type
-		return cos.NewErrNotFound(T, lom.Cname())
-
-	case cos.IsErrNotDir(err) && cos.IsPathErr(err):
-		nlog.Warningln(cos.ErrENOTDIR, lom.Cname(), "[", err, "]")
-		return cos.NewErrNotFound(T, lom.Cname())
-
-	case cos.IsErrFntl(err):
-		lom.setbid(lom.Bprops().BID)
-		lom.setlmfl(lmflFntl)
-
-		// temp substitute to check existence
-		short := lom.shortenFntl()
-		saved := lom.pushFntl(short)
+	if err != nil && lom.retryFntl(err) {
+		saved := lom.FQN
+		lom.origFQN, lom.FQN = saved, lom.shortFQN()
 		size, atimefs, _, err = lom.Fstat(true)
-		if err == nil {
-			goto exist
+		if err != nil {
+			lom.FQN, lom.origFQN = saved, ""
 		}
-
-		lom.popFntl(saved)
-		debug.AssertFunc(func() bool { return !cos.IsErrFntl(err) })
-		if cos.IsNotExist(err) {
-			// ditto
+	}
+	if err != nil {
+		switch {
+		case cos.IsNotExist(err):
 			return cos.NewErrNotFound(T, lom.Cname())
+		case cos.IsErrNotDir(err) && cos.IsPathErr(err):
+			nlog.Warningln(cos.ErrENOTDIR, lom.Cname(), "[", err, "]")
+			return cos.NewErrNotFound(T, lom.Cname())
+		default:
+			err = os.NewSyscallError("stat", err)
+			T.FSHC(err, lom.Mountpath(), lom.FQN)
+			return err
 		}
-		lom.clrlmfl(lmflFntl)
-		fallthrough
-	default:
-		err = os.NewSyscallError("stat", err)
-		T.FSHC(err, lom.Mountpath(), lom.FQN)
 	}
 
-exist:
 	if _, err = lom.lmfs(true); err != nil {
 		// retry once
 		if cmn.IsErrLmetaNotFound(err) {
