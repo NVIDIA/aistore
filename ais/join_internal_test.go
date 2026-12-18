@@ -1039,7 +1039,7 @@ func TestSoftVersionStartupAdmission(t *testing.T) {
 	before, after := cluMeta{Smap: m, BMD: old}, cluMeta{}
 	p.owner.smap.mu.Lock()
 	defer p.owner.smap.mu.Unlock()
-	got := p.regpoolMaxVer(&before, &after, false)
+	got := p.regpoolMaxVer(&before, &after, m, false)
 	if after.BMD != bmd || got.GetNode(plT1) != nil || got.GetNode(plT2) == nil || got.Version <= m.Version || m.GetNode(plT1) == nil {
 		t.Fatal("first metasync must exclude the incompatible join without modifying the original Smap")
 	}
@@ -1461,7 +1461,7 @@ func TestSoftVersionStartupAdoption(t *testing.T) {
 	}
 	before, after := cluMeta{Smap: m, BMD: p.owner.bmd.get()}, cluMeta{}
 	p.owner.smap.mu.Lock()
-	got := p.regpoolMaxVer(&before, &after, false)
+	got := p.regpoolMaxVer(&before, &after, m, false)
 	p.owner.smap.mu.Unlock()
 	check(got)
 
@@ -1470,6 +1470,33 @@ func TestSoftVersionStartupAdoption(t *testing.T) {
 	check(p.adoptStartupSmap(reply))
 	if p.prim.reg.pool != nil || reply.SoftVersion != "" {
 		t.Fatal("retained registrations or modified the original Smap")
+	}
+
+	// takeover when join bumps push the working Smap past the recovered Smap
+	prevCfg := cmn.GCO.Get()
+	t.Cleanup(func() { cmn.GCO.Put(prevCfg) })
+	var gcfg globalConfig
+	tassert.CheckFatal(t, gcfg._loadPlain("../cmn/tests/configs/config.json"))
+	cfg := cmn.GCO.Clone()
+	cfg.ClusterConfig = gcfg.ClusterConfig
+	cfg.SetRole(apc.Proxy)
+	cfg.ConfigDir = t.TempDir()
+	cfg.LogDir = cfg.ConfigDir
+	cmn.GCO.Put(cfg)
+	p.owner.config = newConfigOwner(cfg)
+	tassert.CheckFatal(t, p.owner.config.persist(&gcfg, nil))
+
+	working := m.clone()
+	working.Version = 200
+	p.owner.smap.put(working)
+	p.prim.reg.pool = nodeRegPool{{SI: m.Tmap[plT1], Smap: recovered}, {SI: m.Tmap[plT2]}}
+	before, after = cluMeta{Smap: working, BMD: p.owner.bmd.get()}, cluMeta{}
+	p.owner.smap.mu.Lock()
+	got = p.regpoolMaxVer(&before, &after, m, true)
+	p.owner.smap.mu.Unlock()
+	if got.Version != 250 || got.Primary.ID() != p.SID() ||
+		got.GetNode(plT1) == nil || got.GetNode(plT2) == nil || got.GetProxy(psi.ID()) == nil {
+		t.Fatalf("unexpected takeover Smap: %s", got.StringEx())
 	}
 }
 

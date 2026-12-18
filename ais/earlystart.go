@@ -399,7 +399,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 		before.Config, _ = p.owner.config.get()
 
 		forcePrimaryChange := prim.isEP
-		smap = p.regpoolMaxVer(&before, &after, forcePrimaryChange)
+		smap = p.regpoolMaxVer(&before, &after, loadedSmap, forcePrimaryChange)
 		if !smap.isPrimary(p.si) {
 			p.owner.smap.put(smap)
 			p.owner.smap.mu.Unlock()
@@ -1107,8 +1107,12 @@ func (p *proxy) bcastMaxVerBestEffort(smap *smapX) *smapX {
 }
 
 // reconcile registration metadata and finalize the startup Smap under the caller's Smap lock
-func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *smapX {
-	voteInProgress := p.regpoolMeta(before, after)
+func (p *proxy) regpoolMaxVer(before, after *cluMeta, loadedSmap *smapX, forcePrimaryChange bool) *smapX {
+	var loadedSmapVer int64
+	if loadedSmap != nil {
+		loadedSmapVer = loadedSmap.version()
+	}
+	voteInProgress := p.regpoolMeta(before, after, loadedSmapVer)
 	if !voteInProgress && !forcePrimaryChange {
 		local := p.owner.smap.get()
 		primary := p.primary()
@@ -1127,7 +1131,7 @@ func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *
 			before.Smap = p.owner.smap.get().mergeNodeProps(before.Smap)
 			before.BMD, before.RMD, before.EtlMD = p.owner.bmd.get(), p.owner.rmd.get(), p.owner.etl.get()
 			before.Config, _ = p.owner.config.get()
-			voteInProgress = p.regpoolMeta(before, after)
+			voteInProgress = p.regpoolMeta(before, after, loadedSmapVer)
 		}
 		// reuse the confirmation only if it covers the latest recovered leadership
 		if confirmed != nil && !voteInProgress && after.Smap.validate() == nil &&
@@ -1220,7 +1224,7 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 }
 
 // recover max-version metadata from registrations and apply BMD, RMD, and config updates
-func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
+func (p *proxy) regpoolMeta(before, after *cluMeta, loadedSmapVer int64) (voteInProgress bool) {
 	*after = *before
 
 	primary := p.primary()
@@ -1230,6 +1234,8 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 	if len(primary.reg.pool) == 0 {
 		return false
 	}
+	// compare against the loaded version rather than the working map, whose version was bumped by joins
+	maxSmapVer := loadedSmapVer
 	for _, regReq := range primary.reg.pool {
 		nsi := regReq.SI
 		if err := nsi.Validate(); err != nil {
@@ -1244,7 +1250,12 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 						p, after.Smap.StringEx(), regReq.Smap.StringEx())
 				}
 			}
-			after.Smap = maxStartupSmap(after.Smap, regReq.Smap)
+			if maxSmapVer < regReq.Smap.version() {
+				after.Smap = keepSoftVersion(regReq.Smap, after.Smap)
+				maxSmapVer = regReq.Smap.version()
+			} else {
+				after.Smap = keepSoftVersion(after.Smap, regReq.Smap)
+			}
 		}
 		if regReq.BMD != nil && regReq.BMD.version() > 0 && cos.IsValidUUID(regReq.BMD.UUID) {
 			if after.BMD != nil && after.BMD.version() > 0 {
@@ -1327,9 +1338,6 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 			return after.Smap
 		}
 	} else {
-		debug.AssertFunc(func() bool {
-			return before.Smap.version() < after.Smap.version() || after.Smap.higherSoftVersion(before.Smap)
-		})
 		nlog.Warningln("before:", before.Smap.StringEx(), "after:", after.Smap.StringEx())
 	}
 
@@ -1343,7 +1351,7 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 	after.Smap.Pmap[p.SID()] = after.Smap.Primary
 	p.mergeSoftVersions(after.Smap, before.Smap)
 
-	after.Smap.Version += 50
+	after.Smap.Version = max(after.Smap.Version, before.Smap.Version) + 50
 
 	// point the recovered config at the proxy taking over as primary
 	config, errN := p.modifyConfig(&configModifier{

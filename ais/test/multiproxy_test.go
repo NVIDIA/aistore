@@ -1767,8 +1767,10 @@ func testStartupFormerPrimary(t *testing.T, stateless bool) {
 		err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.GlobalConfig), &cfg, nil)
 		tassert.CheckFatal(t, err)
 	} else {
+		// Set version one below elected.Version so the target's join bumps the working map
+		// to match elected.Version, ensuring regpoolMeta compares against the loaded version.
 		stale := &meta.Smap{
-			UUID: original.UUID, CreationTime: original.CreationTime, Version: original.Version,
+			UUID: original.UUID, CreationTime: original.CreationTime, Version: elected.Version - 1,
 			Primary: former, Pmap: meta.NodeMap{former.ID(): former}, Tmap: make(meta.NodeMap),
 		}
 		err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.Smap), stale, nil)
