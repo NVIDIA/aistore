@@ -6,6 +6,7 @@
 package ais
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -51,7 +52,7 @@ func _x509Client() *http.Client {
 
 // compare with generic htrun.call()
 // (must be consistent, intra-cluster header- and otherwise)
-func (p *proxy) _x509call(si *meta.Snode, smap *smapX, client *http.Client) error {
+func (p *proxy) _x509call(si *meta.Snode, smap *smapX, client *http.Client) (int, error) {
 	reqArgs := cmn.HreqArgs{
 		Method: http.MethodPut,
 		Path:   apc.URLPathDaeX509.S,
@@ -59,20 +60,22 @@ func (p *proxy) _x509call(si *meta.Snode, smap *smapX, client *http.Client) erro
 	}
 	req, errR := reqArgs.Req()
 	if errR != nil {
-		return errR
+		return 0, errR
 	}
 	p.setIntraHdrs(req, smap, true /*si != nil*/)
 	req.Header.Set(cos.HdrUserAgent, apc.HdrUA)
 
+	var status int
 	resp, err := client.Do(req)
 	if err == nil {
+		status = resp.StatusCode
 		err = cmn.CheckResp(resp, req.Method, req.URL.Path)
 	}
 	if resp != nil && resp.Body != nil {
 		cos.DrainReader(resp.Body)
 		resp.Body.Close()
 	}
-	return err
+	return status, err
 }
 
 // Note:
@@ -96,8 +99,9 @@ func (p *proxy) cluLoadX509(w http.ResponseWriter, r *http.Request) {
 
 	// 3. call one at a time
 	var (
-		smap = p.owner.smap.get()
-		err  error
+		smap   = p.owner.smap.get()
+		errs   = cos.NewErrs(smap.Count() - 1)
+		status int
 	)
 	debug.AssertFunc(func() bool { return smap.IsPrimary(p.si) })
 
@@ -107,18 +111,23 @@ func (p *proxy) cluLoadX509(w http.ResponseWriter, r *http.Request) {
 			if si.ID() == p.SID() {
 				continue
 			}
-			if err = p._x509call(si, smap, client); err != nil {
+			if code, err := p._x509call(si, smap, client); err != nil {
+				err = fmt.Errorf("node %s: x509 reload: %w", si, err)
 				if first {
-					p.writeErr(w, r, err) // something must be very wrong
+					p.writeErrMsg(w, r, err.Error(), code)
 					return
 				}
-				nlog.Errorf("node %s: x509 reload: %v", si, err)
+				if status == 0 {
+					status = code
+				}
+				errs.Add(err)
+				nlog.Errorln(err)
 			}
 			first = false
 		}
 	}
-	if err != nil {
-		p.writeErr(w, r, err)
+	if _, err := errs.JoinErr(); err != nil {
+		p.writeErrMsg(w, r, err.Error(), status)
 	}
 }
 
@@ -126,7 +135,7 @@ func (p *proxy) callLoadX509(w http.ResponseWriter, r *http.Request, node *meta.
 	client := _x509Client()
 	defer client.CloseIdleConnections()
 
-	if err := p._x509call(node, smap, client); err != nil {
+	if _, err := p._x509call(node, smap, client); err != nil {
 		p.writeErr(w, r, err)
 	}
 }

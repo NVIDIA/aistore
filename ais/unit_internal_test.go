@@ -35,6 +35,7 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/certloader"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/fname"
@@ -794,6 +795,92 @@ func TestReverseProxyErrorHandlers(t *testing.T) {
 	tassert.Fatalf(t, w.Body.Len() == 0, "native relay: expected empty body, got %q", w.Body.String())
 	ctype = w.Header().Get(cos.HdrContentType)
 	tassert.Fatalf(t, ctype == "", "native relay: expected no content type, got %q", ctype)
+}
+
+func initTestX509(t *testing.T) {
+	t.Helper()
+	cert := testktlsCert(t)
+	dir := t.TempDir()
+	crtFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	der, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	tassert.CheckFatal(t, err)
+	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	crt := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	tassert.CheckFatal(t, os.WriteFile(crtFile, crt, 0o600))
+	tassert.CheckFatal(t, os.WriteFile(keyFile, key, 0o600))
+
+	oldDefault, oldPub, oldMgr := certloader.Default, certloader.Pub, certloader.Mgr
+	t.Cleanup(func() {
+		hk.Unreg(certloader.DfltCL)
+		certloader.Default, certloader.Pub, certloader.Mgr = oldDefault, oldPub, oldMgr
+	})
+	tassert.CheckFatal(t, certloader.Init(mock.NewStatsTracker(), crtFile, keyFile))
+}
+
+func TestReloadX509PeerError(t *testing.T) {
+	t.Run("first peer", func(t *testing.T) { checkX509PeerError(t, 1, 1, false) })
+	t.Run("middle peers", func(t *testing.T) { checkX509PeerError(t, 2, 4, false) })
+	t.Run("transport", func(t *testing.T) { checkX509PeerError(t, 4, 4, true) })
+	t.Run("mixed", func(t *testing.T) { checkX509PeerError(t, 3, 4, true) })
+}
+
+func checkX509PeerError(t *testing.T, failAt, wantCalls int32, drop bool) {
+	p := newTestProxy(t, false)
+	initTestX509(t)
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeX509PeerResponse(w, r, calls.Add(1)-failAt, drop)
+	}))
+	t.Cleanup(srv.Close)
+	old := g.client.control
+	g.client.control = srv.Client()
+	t.Cleanup(func() { g.client.control = old })
+	smap := p.owner.smap.get()
+	peer := newSnode("proxy-1", apc.Proxy)
+	peer.ControlNet.URL = srv.URL
+	smap.addProxy(peer)
+	for i := range 3 {
+		si := newSnode(fmt.Sprintf("target-%d", i), apc.Target)
+		si.ControlNet.URL = srv.URL
+		smap.addTarget(si)
+	}
+	w := httptest.NewRecorder()
+	p.cluLoadX509(w, httptest.NewRequest(http.MethodPut, apc.URLPathCluX509.S, http.NoBody))
+	tassert.Fatalf(t, calls.Load() == wantCalls, "expected %d peer calls, got %d", wantCalls, calls.Load())
+	var herr cmn.ErrHTTP
+	tassert.CheckFatal(t, json.Unmarshal(w.Body.Bytes(), &herr))
+	if drop && failAt == wantCalls {
+		tassert.Fatalf(t, w.Code == http.StatusBadRequest && herr.Status == w.Code, "unexpected response: %s", w.Body.String())
+		tassert.Errorf(t, strings.Contains(herr.Message, "target-") && strings.Contains(herr.Message, "EOF"), "lost transport error: %q", herr.Message)
+		return
+	}
+	tassert.Fatalf(t, w.Code == http.StatusServiceUnavailable, "got status %d, body %s", w.Code, w.Body.String())
+	tassert.Errorf(t, strings.Contains(herr.Message, "missing certificate"), "lost certificate error: %q", herr.Message)
+	if failAt == 1 {
+		tassert.Errorf(t, strings.Contains(herr.Message, "proxy-1"), "missing proxy: %q", herr.Message)
+	} else {
+		want := "key mismatch"
+		if drop {
+			want = "EOF"
+		}
+		tassert.Errorf(t, strings.Contains(herr.Message, want) && strings.Count(herr.Message, "target-") == 2, "lost peer errors: %q", herr.Message)
+	}
+}
+
+// fail by call order regardless of map iteration order
+func writeX509PeerResponse(w http.ResponseWriter, r *http.Request, offset int32, drop bool) {
+	if drop {
+		if offset == 0 {
+			panic(http.ErrAbortHandler)
+		}
+		offset--
+	}
+	switch offset {
+	case 0:
+		cmn.WriteErrMsg(w, r, "missing certificate", http.StatusServiceUnavailable)
+	case 1:
+		cmn.WriteErrMsg(w, r, "key mismatch", http.StatusBadRequest)
+	}
 }
 
 func TestAltDNSNameTransports(t *testing.T) {
