@@ -398,7 +398,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 		before.Smap, before.BMD, before.RMD, before.EtlMD = smap, p.owner.bmd.get(), p.owner.rmd.get(), p.owner.etl.get()
 		before.Config, _ = p.owner.config.get()
 
-		forcePrimaryChange := prim.isCfg || prim.isEP
+		forcePrimaryChange := prim.isEP
 		smap = p.regpoolMaxVer(&before, &after, forcePrimaryChange)
 		if !smap.isPrimary(p.si) {
 			p.owner.smap.put(smap)
@@ -1176,7 +1176,9 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 	if fresh := local.GetProxy(psi.ID()); fresh != nil {
 		psi = fresh // recovered Smap may carry obsolete endpoints and verifying key
 	}
-	if err := psi.Validate(); err != nil {
+	// if this proxy took over the recovered primary's address under a new ID,
+	// probing that address would reach self instead of a live peer primary
+	if err := psi.Validate(); err != nil || psi.URL(cmn.NetIntraControl) == p.si.URL(cmn.NetIntraControl) {
 		return nil
 	}
 

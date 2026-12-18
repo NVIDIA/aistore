@@ -1654,8 +1654,25 @@ func TestStartupFormerPrimary(t *testing.T) {
 		MinProxies:         3,
 		MinTargets:         2,
 	})
-	t.Setenv(env.AisPrimaryEP, "") // do not explicitly designate the returning proxy as primary
 	defer tools.EnsureOrigClusterState(t)
+
+	for _, tc := range []struct {
+		name      string
+		stateless bool
+	}{
+		{name: "stale_smap", stateless: false},
+		{name: "stateless_primary_url", stateless: true},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			testStartupFormerPrimary(t, tc.stateless)
+		}) {
+			break
+		}
+	}
+}
+
+func testStartupFormerPrimary(t *testing.T, stateless bool) {
+	t.Setenv(env.AisPrimaryEP, "") // do not explicitly designate the returning proxy as primary
 
 	var (
 		original      = tools.GetClusterMap(t, tools.GetPrimaryURL())
@@ -1671,15 +1688,18 @@ func TestStartupFormerPrimary(t *testing.T) {
 	_, electedURL, err := chooseNextProxy(original)
 	tassert.CheckFatal(t, err)
 
-	formerCmd, err := tools.KillNode(baseParams, former)
+	formerCmd, err := tools.KillNode(tools.BaseAPIParams(formerURL), former)
 	tassert.CheckFatal(t, err)
 	formerArgs := slices.Clone(formerCmd.Args)
-	defer func() {
+	t.Cleanup(func() {
 		if !formerStarted {
+			if stateless {
+				tassert.CheckError(t, jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.GlobalConfig), &formerConfig.ClusterConfig, nil))
+			}
 			t.Setenv(env.AisPrimaryEP, electedURL)
 			tassert.CheckError(t, tools.RestoreNode(formerCmd, false, "former primary (cleanup)"))
 		}
-	}()
+	})
 
 	elected, err := tools.WaitForClusterState(electedURL, "elect a new primary", original.Version,
 		original.CountActivePs()-1, original.CountActiveTs())
@@ -1696,7 +1716,7 @@ func TestStartupFormerPrimary(t *testing.T) {
 	targetCmd, err := tools.KillNode(tools.BaseAPIParams(electedURL), target)
 	tassert.CheckFatal(t, err)
 	targetStarted := false
-	defer func() {
+	t.Cleanup(func() {
 		t.Setenv(env.AisPrimaryEP, electedURL)
 		formerCmd.Args = formerArgs
 		if !targetStarted {
@@ -1719,6 +1739,10 @@ func TestStartupFormerPrimary(t *testing.T) {
 					tlog.Logfln("Former primary %s: %v", former.ID(), err)
 				}
 			}
+			if stateless {
+				err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.GlobalConfig), &formerConfig.ClusterConfig, nil)
+				tassert.CheckError(t, err)
+			}
 			err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.Smap), smap, nil)
 			tassert.CheckError(t, err)
 			err = tools.RestoreNode(formerCmd, false, "former primary (cleanup)")
@@ -1729,17 +1753,27 @@ func TestStartupFormerPrimary(t *testing.T) {
 			original.CountActivePs(), original.CountActiveTs())
 		tassert.CheckError(t, err)
 		tools.WaitForRebalAndResil(t, tools.BaseAPIParams(electedURL))
-	}()
+	})
 
-	// Retain only self in the former primary's stale Smap so that its earlier health
-	// and registration-time discovery cannot find the elected cluster. Leadership must
-	// be recovered from the incoming registration, exercising regpoolMaxVer.
-	stale := &meta.Smap{
-		UUID: original.UUID, CreationTime: original.CreationTime, Version: original.Version,
-		Primary: former, Pmap: meta.NodeMap{former.ID(): former}, Tmap: make(meta.NodeMap),
+	// Prevent earlier health and discovery from finding the elected cluster so leadership
+	// must be recovered from the incoming registration, exercising regpoolMaxVer.
+	if stateless {
+		err = cos.RemoveFile(filepath.Join(formerConfig.ConfigDir, fname.Smap))
+		tassert.CheckFatal(t, err)
+		cfg := formerConfig.ClusterConfig
+		cfg.Proxy.PrimaryURL = former.URL(cmn.NetIntraControl)
+		cfg.Proxy.OriginalURL = ""
+		cfg.Proxy.DiscoveryURL = ""
+		err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.GlobalConfig), &cfg, nil)
+		tassert.CheckFatal(t, err)
+	} else {
+		stale := &meta.Smap{
+			UUID: original.UUID, CreationTime: original.CreationTime, Version: original.Version,
+			Primary: former, Pmap: meta.NodeMap{former.ID(): former}, Tmap: make(meta.NodeMap),
+		}
+		err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.Smap), stale, nil)
+		tassert.CheckFatal(t, err)
 	}
-	err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.Smap), stale, nil)
-	tassert.CheckFatal(t, err)
 	formerCmd.Args = append(slices.Clone(formerArgs), "-ntargets=1")
 	err = tools.RestoreNode(formerCmd, false, "former primary")
 	tassert.CheckFatal(t, err)
