@@ -375,6 +375,8 @@ AIS features a [highly-available control plane](/docs/ha.md) where all gateways 
 
 Gateways can be ad hoc added and removed, deployed remotely and/or locally to the compute clients (the latter option will eliminate one network roundtrip to resolve object locations).
 
+All proxies and targets in a cluster must run the same AIStore release; different releases may coexist only temporarily, during a rolling upgrade. See [Versions and Rolling Upgrades](/docs/lifecycle_node.md#versions-and-rolling-upgrades).
+
 ## Fast Tier
 AIS can be deployed as a fast tier in front of any of the supported [backends](/docs/providers.md).
 

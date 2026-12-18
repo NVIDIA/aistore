@@ -451,6 +451,7 @@ A misspelled parameter name is ignored, and the job runs on all targets.
 
 **Rolling upgrades:** during an upgrade from 5.2 to 5.3, proxies can run different versions.
 A 5.2 proxy ignores `tid` and runs prefetch on all targets.
+See [Versions and Rolling Upgrades](/docs/lifecycle_node.md#versions-and-rolling-upgrades).
 
 ### Chunked writes and cleanup on failure
 

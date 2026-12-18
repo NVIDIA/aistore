@@ -426,7 +426,8 @@ configuration updates produced by an older CLI, SDK, or Operator when required b
 upgrade path. The reverse path is not supported: a primary running a newer AIStore version may
 propagate its cluster configuration to nodes still running an older version, but those nodes are not
 required to accept it. Follow the upgrade order documented for the release, and avoid unrelated
-configuration changes while the cluster contains mixed versions.
+configuration changes while the cluster contains mixed versions. See also
+[Versions and Rolling Upgrades](/docs/lifecycle_node.md#versions-and-rolling-upgrades).
 
 The files you pass with `-config` and `-local_config` are not a backup. The initial file doesn't track later changes, and either path may live outside the AIStore configuration directory.
 

@@ -47,7 +47,7 @@ Starting v3.26, majority of the metrics will also contain _variable labels_:
     - **Variable Labels:** `bucket`
   - `PutCount`: Total number of executed PUT(object) requests.
     - **Variable Labels:** `bucket`, `xkind`
-  - `HeadCount`: Total number of executed HEAD(object) requests (currently only remote HEAD).
+  - `HeadCount`: Successful native object HEADs that return properties from the in-cluster copy or the backend. Each object compared in a target-to-target batch HEAD also counts. Presence-only requests that return no properties skip this counter.
     - **Variable Labels:** `bucket`
   - `AppendCount`: Total number of executed APPEND(object) requests.
     - **Variable Labels:** `bucket`

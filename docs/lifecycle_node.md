@@ -42,6 +42,7 @@ Needless to say, there's no simple way back out of `decommission` - the proverbi
   - [Incomplete Transitions](#incomplete-transitions)
   - [Skipping Rebalance](#skipping-rebalance)
 - [One Membership Change at a Time](#one-membership-change-at-a-time)
+- [Versions and Rolling Upgrades](#versions-and-rolling-upgrades)
 - [Clearing Maintenance State](#clearing-maintenance-state)
 - [Removing a Node from a Cluster](#removing-a-node-from-a-cluster)
 - [Checking Removal Status](#checking-removal-status)
@@ -502,6 +503,23 @@ or shutdown transitions incomplete, and does not necessarily prevent decommissio
 
 To transition several nodes together, specify them in one command - see
 [Batch Operations](#batch-operations) - rather than issuing requests one after another.
+
+## Versions and Rolling Upgrades
+
+All proxies and targets in a cluster must run the same AIStore release. Different releases may
+coexist temporarily during a supported rolling upgrade; once the upgrade is complete, running a
+mixed-version cluster is unsupported.
+
+* Intra-cluster APIs and formats may change from one release to the next. Compatibility between
+  releases is maintained only for the duration of a rolling upgrade.
+* Each release documents its upgrade order and mixed-version behavior, if any, in the Upgrade Notes
+  of its [release notes](/docs/relnotes).
+* Deprecated APIs are removed after the announced deprecation period - see "Removed and Deprecated
+  APIs" in the release notes.
+* Avoid unrelated configuration and membership changes while the cluster contains mixed versions -
+  see also [configuration compatibility](/docs/configuration.md#upgrades-and-metadata-backup).
+* Complete the upgrade of all proxies and targets before relying on new behavior throughout the
+  cluster.
 
 ## Clearing Maintenance State
 
