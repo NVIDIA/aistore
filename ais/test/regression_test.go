@@ -1025,6 +1025,7 @@ func TestRemoteAISRateLimitError(t *testing.T) {
 func TestRateLimitFrontendFlood(t *testing.T) {
 	const (
 		perProxy = 20 // tokens per minute
+		burst    = 1
 		flood    = 3 * time.Second
 	)
 	var (
@@ -1038,7 +1039,7 @@ func TestRateLimitFrontendFlood(t *testing.T) {
 		Frontend: &cmn.BurstyToSet{RateLimitBaseToSet: cmn.RateLimitBaseToSet{
 			Enabled: apc.Ptr(true), MaxTokens: apc.Ptr(perProxy * smap.CountActivePs()),
 			Interval: apc.Ptr(cos.Duration(time.Minute)),
-		}, Size: apc.Ptr(1)},
+		}, Size: apc.Ptr(burst)},
 	}}, true /*cleanup*/)
 	tassert.CheckFatal(t, tools.PutObjRR(bp, bck, objName, cos.KiB, cos.ChecksumNone))
 
@@ -1052,10 +1053,15 @@ func TestRateLimitFrontendFlood(t *testing.T) {
 		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusTooManyRequests, "expected 429, got %v", err)
 		rejected++
 	}
+	// rejected requests must not erode the min interval between grants (here, 3s): the first grant,
+	// then one per half interval (cos.RateLim), plus the burst
+	paced := 1 + int(flood/(time.Minute/perProxy/2)) + burst
 	maximum := perProxy + perProxy*int(flood/time.Second)/60 + 1
-	tlog.Logfln("%s: %d GETs granted and %d rejected in %v (at most %d expected)", bck.Cname(""), granted, rejected, flood, maximum)
+	tlog.Logfln("%s: %d GETs granted and %d rejected in %v (at most %d by tokens, %d by pacing)",
+		bck.Cname(""), granted, rejected, flood, maximum, paced)
 	tassert.Fatalf(t, granted > 0 && granted <= maximum && rejected > 0, "%d GETs granted and %d rejected in %v, expected between 1 and %d granted",
 		granted, rejected, flood, maximum)
+	tassert.Fatalf(t, granted <= paced, "%d GETs granted in %v, expected at most %d (paced)", granted, flood, paced)
 }
 
 func TestInvalidNumWorkers(t *testing.T) {

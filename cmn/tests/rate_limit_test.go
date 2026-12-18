@@ -184,6 +184,32 @@ func TestAdaptRateLimRetrySequence(t *testing.T) {
 		"new operation reused the previous operation's wait: %v", sleep)
 }
 
+// a flood of rejected (too-soon) requests must not erode the min interval between grants
+func TestBurstRateLimFlood(t *testing.T) {
+	const (
+		maxTokens = 10
+		burstSize = 2
+		tokenIval = 10 * time.Second // min interval between grants: 1s
+	)
+	brl, err := cos.NewBurstRateLim("no-bucket", maxTokens, burstSize, tokenIval)
+	tassert.CheckFatal(t, err)
+
+	var (
+		granted int
+		started = time.Now()
+	)
+	for range 1000 {
+		if brl.TryAcquire() {
+			granted++
+		}
+	}
+	elapsed := time.Since(started)
+	if elapsed >= tokenIval/maxTokens/4 {
+		t.Skipf("flood took %v, too slow to be too soon", elapsed)
+	}
+	tassert.Fatalf(t, granted == 1, "flood of 1000 requests in %v: granted %d, expected 1", elapsed, granted)
+}
+
 func TestBurstRateLim(t *testing.T) {
 	var (
 		tests = []struct {

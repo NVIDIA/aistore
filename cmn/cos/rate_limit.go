@@ -349,8 +349,10 @@ func (brl *BurstRateLim) TryAcquire() bool {
 			return false
 		}
 		// adjust for burstiness and try again
+		minBtwn := brl.minBtwn
 		brl.recompute(1 - float64(brl.stats.burstLeft)/brl.maxTokens)
 		if brl.RateLim.acquire() != acquireOK {
+			brl.minBtwn = minBtwn // rejected: leave the pacing as it was
 			return false
 		}
 		brl.stats.burstLeft--
