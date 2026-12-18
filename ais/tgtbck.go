@@ -536,7 +536,7 @@ func (t *target) bckSumm(w http.ResponseWriter, r *http.Request, phase string, b
 	// never started
 	if xctn == nil {
 		err := cos.NewErrNotFound(t, apc.ActSummaryBck+" job "+msg.UUID)
-		t._erris(w, r, err, http.StatusNotFound, dpq.silent)
+		t.writeErrSilentIf(w, r, err, http.StatusNotFound, dpq.silent)
 		return
 	}
 
@@ -584,7 +584,7 @@ func (t *target) shardSumm(w http.ResponseWriter, r *http.Request, phase string,
 	}
 	if xctn == nil {
 		err := cos.NewErrNotFound(t, apc.ActSummaryShard+" job "+msg.UUID)
-		t._erris(w, r, err, http.StatusNotFound, dpq.silent)
+		t.writeErrSilentIf(w, r, err, http.StatusNotFound, dpq.silent)
 		return
 	}
 
@@ -592,7 +592,7 @@ func (t *target) shardSumm(w http.ResponseWriter, r *http.Request, phase string,
 	if !ok {
 		debug.Func(func() { debug.Assert(false, "expected xs.XactShardSumm, got", xctn.String()) })
 		err := cos.NewErrNotFound(t, apc.ActSummaryShard+" job "+msg.UUID)
-		t._erris(w, r, err, http.StatusNotFound, dpq.silent)
+		t.writeErrSilentIf(w, r, err, http.StatusNotFound, dpq.silent)
 		return
 	}
 	res, err := xsumm.Result()
@@ -916,7 +916,7 @@ func (t *target) _bckhead(w http.ResponseWriter, r *http.Request, apireq *apiReq
 				t.writeErr(w, r, err, code, Silent)
 			} else {
 				err = cmn.NewErrFailedTo(t, "HEAD remote bucket", bck, err, code)
-				t._erris(w, r, err, code, apireq.dpq.silent) // apc.QparamSilent
+				t.writeErrSilentIf(w, r, err, code, apireq.dpq.silent) // apc.QparamSilent
 			}
 			return
 		}

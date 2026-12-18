@@ -44,6 +44,28 @@ const (
 	testBucket    = "bck"
 )
 
+func TestHeadV2RemoteValidators(t *testing.T) {
+	const (
+		localTime  = "Mon, 02 Jan 2006 15:04:05 GMT"
+		remoteTime = "Tue, 03 Jan 2006 15:04:05 GMT"
+	)
+	var lom core.LOM
+	lom.SetCustomKey(cmn.ETag, "old")
+	lom.SetCustomKey(cos.HdrLastModified, localTime)
+	attrs := &cmn.ObjAttrs{}
+	attrs.SetCustomKey(cmn.ETag, "new")
+	attrs.SetCustomKey(cos.HdrLastModified, remoteTime)
+	props := apc.JoinProps(apc.GetPropsETag, apc.GetPropsLastModified)
+	hdr := make(http.Header)
+	tassert.CheckFatal(t, _objHeadV2(&lom, false, attrs, props, hdr))
+	tassert.Errorf(t, hdr.Get(cos.HdrETag) == `"new"`, "ETag: %q", hdr.Get(cos.HdrETag))
+	tassert.Errorf(t, hdr.Get(cos.HdrLastModified) == remoteTime, "Last-Modified: %q", hdr.Get(cos.HdrLastModified))
+
+	clear(hdr)
+	tassert.CheckFatal(t, _objHeadV2(&lom, false, &cmn.ObjAttrs{}, props, hdr))
+	tassert.Errorf(t, hdr.Get(cos.HdrETag) == "" && hdr.Get(cos.HdrLastModified) == "", "unexpected validators: %v", hdr)
+}
+
 func TestFinalizeObjKeepsArchiveWorkfile(t *testing.T) {
 	mpath := t.TempDir()
 	mi, err := fs.AddTestMpath(mpath, mockTarget.SID())
@@ -971,7 +993,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		// Do not call Reset here: get() must reset on the miss and run cold PUT itself.
 		w := httptest.NewRecorder()
 		goi := getOI{t: mockTarget, lom: lom, w: w, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}
-		_, err = goi.getObject(false /*hasConds*/)
+		_, err = goi.getObject()
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, goi.cold && bp.calls == 1, "expected exactly one cold GET, got %d backend reads", bp.calls)
 		tassert.Fatalf(t, w.Code == http.StatusOK && w.Body.String() == coldGetResetContent, "incorrect cold GET response")
@@ -993,7 +1015,7 @@ func TestGetObjectColdMissReset(t *testing.T) {
 		}
 		w = httptest.NewRecorder()
 		goi = getOI{t: mockTarget, lom: fresh, w: w, dpq: &dpq{}, ctx: t.Context(), atime: time.Now().UnixNano()}
-		_, err = goi.getObject(false /*hasConds*/)
+		_, err = goi.getObject()
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, !goi.cold && bp.calls == 1, "warm GET unexpectedly contacted the backend")
 		tassert.Fatalf(t, w.Body.String() == coldGetResetContent, "incorrect warm GET response")

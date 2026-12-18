@@ -81,6 +81,11 @@ func makeS3URL(requestStyle, region, bucketName, objName, query string) (string,
 	return u.String(), nil
 }
 
+func HasSignatureV4(r *http.Request) bool {
+	_, signed := parseSignatureV4(r.URL.Query(), r.Header)
+	return signed
+}
+
 // See https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html
 func parseSignatureV4(query url.Values, header http.Header) (region string, signed bool) {
 	if credentials := query.Get(HeaderCredentials); credentials != "" {

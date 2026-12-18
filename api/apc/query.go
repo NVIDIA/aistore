@@ -155,6 +155,9 @@ const (
 	QparamMptUploads  = "uploads"    // Start multipart upload
 	QparamMptUploadID = "uploadId"   // Complete, abort, or list parts of specific multipart upload
 	QparamMptPartNo   = "partNumber" // Part number for multipart upload
+
+	// GET and HEAD: requested object version - exact match only (no multi-versioning)
+	QparamVersionID = "versionId"
 )
 
 // QparamFltPresence enum.

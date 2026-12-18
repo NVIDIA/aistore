@@ -248,7 +248,17 @@ func TestRemoteBucketObject(t *testing.T) {
 					tassert.CheckFatal(t, err)
 				}
 
-				_, err = api.GetObjectWithValidation(baseParams, bck, object, nil)
+				var (
+					out  api.ObjAttrs
+					body bytes.Buffer
+				)
+				out, err = api.GetObjectWithValidation(baseParams, bck, object, &api.GetArgs{Writer: &body})
+				if test.exists && err == nil {
+					attrs := out.Attrs()
+					t.Run("versionId", func(t *testing.T) {
+						testRemoteObjectVersionID(t, baseParams, bck, object, attrs.Version(), body.Bytes())
+					})
+				}
 			default:
 				t.Fail()
 			}
@@ -263,6 +273,116 @@ func TestRemoteBucketObject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testRemoteObjectVersionID(t *testing.T, bp api.BaseParams, bck cmn.Bck, objName, oldVersion string, oldBody []byte) {
+	t.Helper()
+	if oldVersion == "" {
+		t.Skip("backend did not return an object version")
+	}
+	get := func(version string, latest bool) (api.ObjAttrs, []byte, error) {
+		var body bytes.Buffer
+		query := url.Values{apc.QparamVersionID: {version}}
+		if latest {
+			query.Set(apc.QparamLatestVer, "true")
+		}
+		out, err := api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &body, Query: query})
+		return out, body.Bytes(), err
+	}
+	checkMatch := func(t *testing.T, version string, latest bool, want []byte) {
+		t.Helper()
+		out, got, err := get(version, latest)
+		tassert.CheckFatal(t, err)
+		attrs := out.Attrs()
+		tassert.Fatalf(t, attrs.Version() == version, "got version %q, want %q", attrs.Version(), version)
+		tassert.Fatalf(t, bytes.Equal(got, want), "wrong payload for version %q", version)
+	}
+	checkHead := func(t *testing.T, version string, latest, present bool, status int) {
+		t.Helper()
+		args := api.HeadArgs{VersionID: version, LatestVer: latest, Silent: true}
+		op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsVersion, args)
+		tassert.Fatalf(t, api.HTTPStatus(err) == status, "HEAD version %q (latest %t): got %v, want %d",
+			version, latest, err, status)
+		if status == http.StatusOK {
+			tassert.Fatalf(t, op.Version() == version, "HEAD: got version %q, want %q", op.Version(), version)
+			tassert.Fatalf(t, op.Present == present, "HEAD: got present %t, want %t", op.Present, present)
+		}
+	}
+	props, err := api.HeadBucket(bp, bck, true /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	bck.Props = props
+	smap := tools.GetClusterMap(t, bp.URL)
+	smap.InitDigests()
+	owner, err := smap.HrwObjName2T(meta.CloneBck(&bck), objName)
+	tassert.CheckFatal(t, err)
+	before, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+
+	checkMatch(t, oldVersion, false, oldBody)
+	checkHead(t, oldVersion, false, true, http.StatusOK)
+
+	after, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+	remote := bck.RemoteBck()
+	prefix := remote.Provider
+	if remote.IsRemoteAIS() {
+		prefix = apc.RemAIS
+	}
+	for _, op := range []string{stats.GetCount, stats.HeadCount} {
+		metric := prefix + "." + op
+		delta := tools.GetNamedStatsVal(after, metric) - tools.GetNamedStatsVal(before, metric)
+		tassert.Errorf(t, delta == 0, "warm version match: %s changed by %d on %s", metric, delta, owner.ID())
+	}
+
+	// overwrite the cached and remote copies so the first version is no longer available
+	newBody := []byte("replacement for versionId")
+	put, err := api.PutObject(&api.PutArgs{
+		BaseParams: bp, Bck: bck, ObjName: objName, Reader: readers.NewBytes(newBody), Size: uint64(len(newBody)),
+	})
+	tassert.CheckFatal(t, err)
+	attrs := put.Attrs()
+	newVersion := attrs.Version()
+	tassert.Fatalf(t, newVersion != "" && newVersion != oldVersion, "overwrite did not change version %q", oldVersion)
+
+	_, _, err = get(oldVersion, false)
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "warm GET of old version: %v", err)
+	checkMatch(t, newVersion, false, newBody)
+	checkHead(t, oldVersion, false, false, http.StatusNotImplemented)
+	checkHead(t, newVersion, false, true, http.StatusOK)
+
+	t.Run("cold", func(t *testing.T) {
+		if props.Features.IsSet(feat.DisableColdGET) {
+			t.Skip("cold GET disabled on the test bucket")
+		}
+		tassert.CheckFatal(t, api.EvictObject(bp, bck, objName))
+
+		checkHead(t, oldVersion, true, false, http.StatusNotImplemented)
+		checkHead(t, newVersion, true, false, http.StatusOK)
+		_, _, err = get(oldVersion, true)
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "cold GET of old version: %v", err)
+		_, err = api.HeadObjectV2(bp, bck, objName, apc.GetPropsName, api.HeadArgs{FltPresence: apc.FltPresentNoProps, Silent: true})
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotFound, "HEAD or rejected cold GET populated the cache: %v", err)
+		checkMatch(t, newVersion, true, newBody)
+	})
+}
+
+func TestVersionIDDelayedMetadata(t *testing.T) {
+	const obj = "object"
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Versioning:  &cmn.VersionConfToSet{Enabled: apc.Ptr(true)},
+		WritePolicy: &cmn.WritePolicyConfToSet{MD: apc.Ptr(apc.WriteDelayed)},
+	}, true /*cleanup*/)
+	data := []byte("delayed metadata")
+	tools.PutObject(t, bck, obj, readers.NewBytes(data), uint64(len(data)))
+
+	_, err := api.GetObject(baseParams, bck, obj, &api.GetArgs{Query: url.Values{apc.QparamVersionID: {"unavailable"}}})
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "expected 501, got %v", err)
+
+	var got bytes.Buffer
+	_, err = api.GetObject(baseParams, bck, obj, &api.GetArgs{Writer: &got})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "unexpected payload %q", got.Bytes())
 }
 
 func TestAppendObject(t *testing.T) {

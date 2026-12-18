@@ -358,8 +358,17 @@ func (t *target) getPartMptS3(w http.ResponseWriter, r *http.Request, bck *meta.
 	lom.Lock(false)
 	defer lom.Unlock(false)
 
+	versionID := dpq.get(s3.QparamVersionID)
 	if err := lom.Load(true, true); err != nil {
-		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+		if versionID != "" && cos.IsNotExist(err) && lom.Bck().IsRemote() {
+			writeErrVersionS3(w, r, versionID)
+		} else {
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+		}
+		return
+	}
+	if versionID != "" && !versionMatches(lom.Bck(), lom, versionID) {
+		writeErrVersionS3(w, r, versionID)
 		return
 	}
 	// load chunk manifest and find out the part num's offset & size

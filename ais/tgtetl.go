@@ -332,7 +332,7 @@ func (t *target) getObjectETL(w http.ResponseWriter, r *http.Request, dpq *dpq, 
 	lom, ecode, err := t.getObject(w, r, dpq, bck, lom)
 	core.FreeLOM(lom)
 	if err != nil {
-		t._erris(w, r, err, ecode, dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, dpq.silent)
 	}
 }
 

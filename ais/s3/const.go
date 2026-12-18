@@ -13,24 +13,24 @@ import (
 
 const (
 	// AWS URL params
-	QparamVersioning        = "versioning" // Configure or retrieve bucket versioning settings
-	QparamVersionID         = "versionId"  // object version (e.g., in `x-amz-copy-source`)
+	QparamVersioning        = "versioning"        // configure or retrieve bucket versioning settings
+	QparamVersionID         = apc.QparamVersionID // object version (e.g., in `x-amz-copy-source`)
 	QparamLifecycle         = "lifecycle"
 	QparamCORS              = "cors"
 	QparamPolicy            = "policy"
 	QparamACL               = "acl"
-	QparamMultiDelete       = "delete"             // Delete multiple objects in a single request
-	QparamMaxKeys           = "max-keys"           // Maximum number of objects to return in listing
-	QparamPrefix            = "prefix"             // Filter objects by key prefix
-	QparamContinuationToken = "continuation-token" // Pagination token for continued listing
-	QparamStartAfter        = "start-after"        // Start listing after this object key
-	QparamDelimiter         = "delimiter"          // Delimiter for grouping object keys
+	QparamMultiDelete       = "delete"             // delete multiple objects in a single request
+	QparamMaxKeys           = "max-keys"           // maximum number of objects to return in listing
+	QparamPrefix            = "prefix"             // filter objects by key prefix
+	QparamContinuationToken = "continuation-token" // pagination token for continued listing
+	QparamStartAfter        = "start-after"        // start listing after this object key
+	QparamDelimiter         = "delimiter"          // delimiter for grouping object keys
 
-	// AIS native multipart APIs use
+	// native multipart APIs use
 	// canonical S3 constants
-	QparamMptUploads  = apc.QparamMptUploads  // Start multipart upload or list active uploads
-	QparamMptUploadID = apc.QparamMptUploadID // Complete, abort, or list parts of specific multipart upload
-	QparamMptPartNo   = apc.QparamMptPartNo   // Part number for multipart upload
+	QparamMptUploads  = apc.QparamMptUploads  // start multipart upload or list active uploads
+	QparamMptUploadID = apc.QparamMptUploadID // complete, abort, or list parts of specific multipart upload
+	QparamMptPartNo   = apc.QparamMptPartNo   // part number for multipart upload
 
 	QparamMptMaxUploads     = "max-uploads"
 	QparamMptKeyMarker      = "key-marker"

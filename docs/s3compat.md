@@ -387,6 +387,14 @@ The object to evaluate:
 
 Without these, GET does not consult the remote backend for an object in the cluster: a remote object updated out of band is not seen until the in-cluster copy is updated - see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates).
 
+### Version IDs on reads
+
+S3 GET and HEAD with `versionId` serve an exact match from the in-cluster copy first. If that copy is absent or differs, `versioning.validate_warm_get` or `versioning.synchronize` in the bucket (or the native `--latest` option) allows AIStore to check the current backend object. A cold GET checks the version from its backend response and returns 501 without downloading the object when the version differs. A HEAD checks the version from backend HEAD metadata.
+
+When the requested version is unavailable through these paths, AIStore returns HTTP 501 (`NotImplemented`). Versioned reads by `partNumber` and requests signed for the backend require a matching in-cluster copy. Inline ETL with `versionId` returns 501.
+
+Native GET and HEAD (v1 and v2) take the same `versionId` query parameter, with the same rules (Go API: `api.GetArgs.Query` and `api.HeadArgs.VersionID`). A HEAD that asks for in-cluster presence only (`presence`) returns 404 when the in-cluster version differs.
+
 ### Range reads
 
 S3 API supports byte range requests for partial object downloads:

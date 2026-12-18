@@ -107,7 +107,7 @@ func (t *target) httpobjhdb(w http.ResponseWriter, r *http.Request, dpq *dpq) {
 		return
 	}
 	if ecode, err := t.objHeadBatch(w, r); err != nil {
-		t._erris(w, r, err, ecode, dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, dpq.silent)
 	}
 }
 

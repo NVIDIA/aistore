@@ -520,6 +520,33 @@ func TestDpqETLTransformArgs(t *testing.T) {
 	}
 }
 
+func TestDpqVersionUploadID(t *testing.T) {
+	for _, key := range []string{apc.QparamVersionID, apc.QparamMptUploadID} {
+		for _, tc := range []struct {
+			raw, val string
+			ok       bool
+		}{
+			{raw: key + "=abc.d%2Fe", val: "abc.d/e", ok: true},
+			{raw: key + "=a+b", val: "a b", ok: true},
+			{raw: key + "=", ok: false},
+			{raw: key, ok: false},
+			{raw: key + "=a&" + key + "=a", ok: false},
+			{raw: key + "=%zz", ok: false},
+		} {
+			dpq := dpqAlloc()
+			err := dpq.parse(tc.raw)
+			if tc.ok {
+				tassert.CheckFatal(t, err)
+				actual := dpq.get(key)
+				tassert.Errorf(t, actual == tc.val, "%q: expected %q, got %q", tc.raw, tc.val, actual)
+			} else {
+				tassert.Errorf(t, err != nil, "%q: expected error", tc.raw)
+			}
+			dpqFree(dpq)
+		}
+	}
+}
+
 //
 // metasync
 //

@@ -400,7 +400,7 @@ func (e *ErrUnsupp) Error() string {
 	return fmt.Sprintf("cannot %s %s - operation not supported", e.action, e.what)
 }
 
-func isErrUnsupp(err error) bool {
+func IsErrUnsupp(err error) bool {
 	debug.Assert(err != nil)
 	if _, ok := err.(*ErrUnsupp); ok {
 		return true
@@ -1506,7 +1506,7 @@ func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[
 			status = http.StatusRequestedRangeNotSatisfiable
 		case cos.IsErrPreconditionFailed(err):
 			status = http.StatusPreconditionFailed
-		case isErrUnsupp(err), isErrNotImpl(err):
+		case IsErrUnsupp(err), isErrNotImpl(err):
 			status = http.StatusNotImplemented
 		case IsErrBusy(err) || isErrLimitedCoexistence(err):
 			status = http.StatusConflict

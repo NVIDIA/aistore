@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -30,6 +31,7 @@ import (
 func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.Bck, lom *core.LOM) (int, error) {
 	var (
 		started     = mono.NanoTime()
+		versionID   = dpq.get(apc.QparamVersionID)
 		fltPresence int
 		exists      = true
 	)
@@ -46,7 +48,7 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 	}
 
 	if err := lom.Load(true /*cache it*/, false /*locked*/); err == nil {
-		if apc.IsFltNoProps(fltPresence) {
+		if apc.IsFltNoProps(fltPresence) && versionID == "" {
 			return 0, nil
 		}
 		if fltPresence == apc.FltExistsOutside {
@@ -68,6 +70,25 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 		}
 	}
 
+	// version ID: when the in-cluster copy is absent or differs, respond with the matching remote object
+	var voa *cmn.ObjAttrs
+	if versionID != "" {
+		if !exists || !versionMatches(lom.Bck(), lom, versionID) {
+			if apc.IsFltPresent(fltPresence) {
+				return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
+			}
+			oa, ecode, err := t.headColdVersion(lom, r, versionID, dpq.latestVer)
+			if err != nil {
+				return ecode, err
+			}
+			oa.Atime = 0
+			voa, exists = oa, false
+		}
+		if apc.IsFltNoProps(fltPresence) {
+			return 0, nil
+		}
+	}
+
 	whdr.Set(cmn.HdrObjPresent, strconv.FormatBool(exists))
 
 	// cold-HEAD: check remote backend if object not found locally or if latest version requested
@@ -75,7 +96,12 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 		oah    *cmn.ObjAttrs
 		latest = dpq.latestVer
 	)
-	if !exists || latest {
+	switch {
+	case voa != nil:
+		oah = voa
+	case versionID != "":
+		oah = lom.ObjAttrs() // in-cluster copy is the requested version
+	case !exists || latest:
 		oa, ecode, err := t.HeadCold(context.Background(), lom, r)
 		if err != nil {
 			switch {
@@ -104,7 +130,7 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 			oa.Atime = 0
 			oah = oa
 		}
-	} else {
+	default:
 		oah = lom.ObjAttrs()
 	}
 
@@ -248,18 +274,22 @@ func _objHeadV2(lom *core.LOM, exists bool, attrs *cmn.ObjAttrs, requestedProps 
 	}
 	cmn.ToHeader(&sel, hdr, cksum)
 
-	// finally, ETag and LastModified (NOTE: may execute syscall)
+	// only local validators may fall back to filesystem metadata
 	var (
+		source   s3.OAH = attrs
 		mtimeStr string
 		mtime    time.Time
 	)
+	if exists {
+		source = lom
+	}
 	if withLastModified {
-		if mtimeStr, mtime = lom.LastModifiedStr(); mtimeStr != "" {
+		if mtimeStr, mtime = source.LastModifiedStr(); mtimeStr != "" {
 			hdr.Set(cos.HdrLastModified, mtimeStr)
 		}
 	}
 	if withETag {
-		if etag := lom.ETag(mtime, true /*allow syscall*/); etag != "" { // empty w/ no checksum
+		if etag := source.ETag(mtime, exists /*allow syscall*/); etag != "" { // empty w/ no checksum
 			hdr.Set(cos.HdrETag, cmn.QuoteETag(etag))
 		}
 	}

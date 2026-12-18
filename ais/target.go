@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/NVIDIA/aistore/ais/backend"
-	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
@@ -928,7 +927,7 @@ func (t *target) httpobjget(w http.ResponseWriter, r *http.Request, apireq *apiR
 	)
 	lom, ecode, err = t.getObject(w, r, apireq.dpq, apireq.bck, lom)
 	if err != nil {
-		t._erris(w, r, err, ecode, apireq.dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
 	core.FreeLOM(lom)
 }
@@ -948,15 +947,17 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		blobDownload = cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload))
 		thresholdStr = r.Header.Get(apc.HdrBlobThreshold)
 	)
-
 	if dpq.get(apc.QparamETLName) != "" {
+		if versionID := dpq.get(apc.QparamVersionID); versionID != "" {
+			return lom, http.StatusNotImplemented, errVersionNA(versionID)
+		}
 		t.inlineETL(w, r, dpq, lom)
 		return lom, 0, nil
 	}
 
-	hasConds := dpq.s3conds(r.Header)
-	if (blobDownload || thresholdStr != "") && !hasConds {
-		// (S3 preconditions are evaluated by regular GET prior to transmitting - see txfini)
+	hasS3Conds := dpq.s3conds(r.Header)
+	if (blobDownload || thresholdStr != "") && !dpq.has(apc.QparamVersionID) && !hasS3Conds {
+		// regular GET handles S3 preconditions and version selection
 		if done, ecode, err := t.getBlob(w, r, dpq, lom, blobDownload, thresholdStr); done {
 			return lom, ecode, err
 		}
@@ -978,6 +979,7 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		goi.t = t
 		goi.lom = lom
 		goi.dpq = dpq
+		goi.hasS3Conds = hasS3Conds
 		goi.req = r
 		goi.w = w
 		goi.ctx = context.Background()
@@ -1003,62 +1005,9 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 	}
 
 	// do
-	if ecode, err := goi.getObject(hasConds); err != nil {
-		// stats
-		vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
-		switch {
-		// checked first: an object that loaded with goi.isIOErr set (e.g., the
-		// rebalance double-check) and then failed during response transmission
-		// is still a client-side transmit error
-		case goi.txerr == txerrSlowClient:
-			t.statsT.IncWith(stats.ErrGetSlowClientCount, vlabs)
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-
-			cnt := t.statsT.Get(stats.ErrGetSlowClientCount)
-			cos.SparseWarn(cmn.Rom.V(5, cos.ModAIS), cnt, "(transmit)", goi.lom.Cname(), "err:", goi.slowClient())
-		case goi.txerr == txerrClientGone:
-			if goi.lom.IsFeatureSet(feat.CountClientDisconnectStats) {
-				t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			}
-
-		// I/O error by:
-		// (a) local context (see `goi.isIOErr = true`), or by
-		// (b) wrapped syscall/errno
-		case goi.isIOErr || cos.IsIOError(err):
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			t.statsT.IncWith(stats.IOErrGetCount, vlabs)
-
-			cnt := t.statsT.Get(stats.IOErrGetCount)
-			cos.SparseWarn(cmn.Rom.V(5, cos.ModAIS), cnt, t, "GET local I/O error:", goi.lom.Cname(), "err:", err)
-
-		case cos.IsNotExist(err, ecode):
-			if goi.lom.IsFeatureSet(feat.CountObjectNotFoundStats) {
-				t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			}
-
-		default:
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-		}
-
-		// handle right here, return nil
-		if err != cmn.ErrGetTxBenign && !isErrGetTxSevere(err) {
-			goi.lom.UncacheDel()
-
-			// remote backend stopped sending (see ais/backend/rdl.go); includes mid-body cold GET
-			if cmn.IsErrRemoteGetTimeout(err) {
-				ecode = http.StatusGatewayTimeout
-			}
-
-			if dpq.isS3 {
-				ei := s3.ErrInfo{Err: err, Status: ecode}
-				if ecode == http.StatusNotFound {
-					ei.Code = s3.NoSuchKey
-				}
-				s3.WriteErr(w, r, ei)
-			} else {
-				t._erris(w, r, err, ecode, !goi.isIOErr /*silent*/)
-			}
-		}
+	if ecode, err := goi.getObject(); err != nil {
+		goi.statsErr(err, ecode)
+		goi.writeErr(err, ecode)
 	}
 	lom = goi.lom
 	freeGOI(goi)
@@ -1070,14 +1019,16 @@ func _validateWarmGet(lom *core.LOM, latestVer bool /*apc.QparamLatestVer*/) boo
 	case !lom.Bck().IsCloud() && !lom.Bck().IsRemoteAIS():
 		return false
 	case !latestVer:
-		return lom.VersionConf().ValidateWarmGet || lom.VersionConf().Sync // bucket prop
+		conf := lom.VersionConf()
+		return conf.ValidateWarmGet || conf.Sync
 	default:
 		return true
 	}
 }
 
-func (t *target) _erris(w http.ResponseWriter, r *http.Request, err error, code int, silent bool) {
-	if silent /*e.g,. apc.QparamSilent*/ || code == http.StatusNotFound {
+// write error; do not log when requested (e.g., apc.QparamSilent) or 404
+func (t *target) writeErrSilentIf(w http.ResponseWriter, r *http.Request, err error, code int, silent bool) {
+	if silent || code == http.StatusNotFound {
 		t.writeErr(w, r, err, code, Silent)
 	} else {
 		t.writeErr(w, r, err, code)
@@ -1478,7 +1429,7 @@ func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *api
 	}
 	core.FreeLOM(lom)
 	if err != nil {
-		t._erris(w, r, err, ecode, apireq.dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
 }
 
@@ -1494,6 +1445,7 @@ func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *api
 func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.Bck, lom *core.LOM) (int, error) {
 	var (
 		started     = mono.NanoTime()
+		versionID   = dpq.get(apc.QparamVersionID)
 		fltPresence int
 		exists      bool
 		err         error
@@ -1519,7 +1471,7 @@ func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.
 		if fltPresence == apc.FltExistsOutside {
 			return 0, fmt.Errorf(fmtOutside, lom.Cname(), fltPresence)
 		}
-		if apc.IsFltNoProps(fltPresence) {
+		if apc.IsFltNoProps(fltPresence) && versionID == "" {
 			return 0, nil // early return: found locally, no props needed
 		}
 	case cmn.IsErrObjNought(err):
@@ -1535,6 +1487,28 @@ func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.
 	// 2. handle not-found-locally for AIS buckets or presence-required filters
 	if !exists && (bck.IsAIS() || apc.IsFltPresent(fltPresence)) {
 		return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
+	}
+
+	// version ID: when the in-cluster copy is absent or differs, respond with the matching remote object
+	var voa *cmn.ObjAttrs
+	if versionID != "" {
+		if exists && versionMatches(lom.Bck(), lom, versionID) {
+			if apc.IsFltNoProps(fltPresence) {
+				return 0, nil
+			}
+		} else {
+			if apc.IsFltPresent(fltPresence) {
+				return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
+			}
+			oa, ecode, err := t.headColdVersion(lom, r, versionID, dpq.latestVer)
+			if err != nil {
+				return ecode, err
+			}
+			if apc.IsFltNoProps(fltPresence) {
+				return 0, nil
+			}
+			voa, exists = oa, false
+		}
 	}
 
 	// 3. build object properties from local data
@@ -1561,7 +1535,13 @@ func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.
 
 	// 4. Cold HEAD: check remote backend if object not found locally or if latest version requested
 	latest := dpq.latestVer
-	if !exists || latest {
+	switch {
+	case voa != nil:
+		op.ObjAttrs = *voa
+		op.ObjAttrs.Atime = 0
+	case versionID != "":
+		// in-cluster copy is the requested version
+	case !exists || latest:
 		oa, ecode, err := t.HeadCold(context.Background(), lom, r)
 		if err != nil {
 			switch {

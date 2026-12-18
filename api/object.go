@@ -109,10 +109,11 @@ type (
 type (
 	// optional
 	HeadArgs struct {
-		FltPresence   int  // `apc.QparamFltPresence`  - in-cluster vs remote; for enumerated values, see api/apc/query
-		Silent        bool // `apc.QparamSilent`       - when true, do not log (not-found) error
-		LatestVer     bool // `apc.QparamLatestVer`    - check (with remote backend) whether in-cluster version is the latest
-		ValidateCksum bool // `apc.QparamValidateCksum`- validate (ie., recompute and check) in-cluster object's checksums
+		VersionID     string // `apc.QparamVersionID`    - exact version only (no multi-versioning); see docs/s3compat
+		FltPresence   int    // `apc.QparamFltPresence`  - in-cluster vs remote; for enumerated values, see api/apc/query
+		Silent        bool   // `apc.QparamSilent`       - when true, do not log (not-found) error
+		LatestVer     bool   // `apc.QparamLatestVer`    - check (with remote backend) whether in-cluster version is the latest
+		ValidateCksum bool   // `apc.QparamValidateCksum`- validate (ie., recompute and check) in-cluster object's checksums
 	}
 )
 
@@ -508,6 +509,9 @@ func HeadObject(bp BaseParams, bck cmn.Bck, objName string, args HeadArgs) (op *
 	if args.ValidateCksum {
 		q.Set(apc.QparamValidateCksum, "true")
 	}
+	if args.VersionID != "" {
+		q.Set(apc.QparamVersionID, args.VersionID)
+	}
 
 	reqParams := AllocRp()
 	bp.Method = http.MethodHead
@@ -575,6 +579,9 @@ func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadAr
 	}
 	if args.ValidateCksum {
 		q.Set(apc.QparamValidateCksum, "true")
+	}
+	if args.VersionID != "" {
+		q.Set(apc.QparamVersionID, args.VersionID)
 	}
 
 	if props == "" {
