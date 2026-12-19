@@ -70,6 +70,8 @@ type (
 		uploadID    string
 		body        []byte
 		parts       apc.MptCompletedParts
+		expct       *cos.Cksum // if set, validated prior to completing
+		compt       *cos.Cksum // to validate `expct`, when computed separately
 		isS3        bool
 		skipBackend bool
 		locked      bool // true if the LOM is already locked by the caller
@@ -535,6 +537,27 @@ func (args *completeArgs) closedErr(err error) error {
 	return fmt.Errorf("upload %q failed to complete locally; start a new upload: %w", args.uploadID, err)
 }
 
+// validate the expected checksum against the one computed separately, if any;
+// otherwise, against the whole-object checksum or (CRC32C only) combined chunk checksums
+func (args *completeArgs) validateCksum(manifest *core.Ufest, whole *cos.Cksum) (err error) {
+	compt := args.compt
+	if compt == nil {
+		compt = whole
+		if args.expct.Type() == cos.ChecksumCRC32C && whole.Type() != cos.ChecksumCRC32C {
+			if compt, err = manifest.CombineCRC32C(); err != nil {
+				return err
+			}
+		}
+	}
+	if compt.Type() != args.expct.Type() {
+		return fmt.Errorf("%s: cannot validate %s: have %s", args.lom.Cname(), args.expct, compt)
+	}
+	if !compt.Equal(args.expct) {
+		return cos.NewErrDataCksum(args.expct, compt, args.lom.Cname())
+	}
+	return nil
+}
+
 func (ups *ups) complete(args *completeArgs) (string, int, error) {
 	args.backendCompleted = false
 	args.uploadClosed = false
@@ -561,6 +584,11 @@ func (ups *ups) complete(args *completeArgs) (string, int, error) {
 	cksum, err := manifest.WholeChecksum()
 	if err != nil {
 		return "", http.StatusInternalServerError, err
+	}
+	if args.expct != nil {
+		if err := args.validateCksum(manifest, cksum); err != nil {
+			return "", http.StatusInternalServerError, err
+		}
 	}
 
 	for k, v := range metadata {

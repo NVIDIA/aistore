@@ -240,6 +240,10 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 	var (
 		lom      = poi.lom
+		ckconf   = lom.CksumConf()
+		src      = io.Reader(poi.r)
+		expct    *cos.Cksum     // caller-provided (aka "end-to-end protection")
+		compt    *cos.CksumHash // compute to validate `expct` - unless its type is the bucket's or CRC32C (see ups.complete)
 		uploadID string
 	)
 	defer func() {
@@ -255,6 +259,17 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		chunkSize = cmn.ChunkSizeDflt
 	case chunkSize < 0:
 		return http.StatusInternalServerError, fmt.Errorf("%s: invalid chunk size %d", lom.Cname(), chunkSize)
+	}
+
+	if ckconf.Type != cos.ChecksumNone && !poi.skipVC && !cos.NoneC(poi.cksumToUse) && poi.validateCksum(ckconf) {
+		expct = poi.cksumToUse
+		if ty := expct.Type(); ty != ckconf.Type && ty != cos.ChecksumCRC32C {
+			if err = cos.ValidateCksumType(ty); err != nil {
+				return http.StatusBadRequest, err
+			}
+			compt = cos.NewCksumHash(ty)
+			src = io.TeeReader(poi.r, compt.H)
+		}
 	}
 
 	lom.OwnCustomMD(!poi.locked) // ups.start and ups.complete modify custom MD
@@ -278,7 +293,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 
 		// Create a limited reader for this chunk
 		limitedReader := &io.LimitedReader{
-			R: poi.r,
+			R: src,
 			N: thisChunkSize,
 		}
 		chunkReader := io.NopCloser(limitedReader)
@@ -311,6 +326,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 
 	cmn.CloseRemote(poi.r, lom, 4, cos.ModAIS) // ditto
 	poi.r = nil
+
 	cargs := completeArgs{
 		r:           poi.oreq,
 		lom:         lom,
@@ -320,9 +336,17 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		isS3:        false,
 		skipBackend: poi.skipBackend,
 		locked:      poi.locked,
+		expct:       expct,
+	}
+	if compt != nil {
+		compt.Finalize()
+		cargs.compt = &compt.Cksum
 	}
 	_, ecode, err = poi.t.ups.complete(&cargs)
 	if err != nil && !cargs.uploadClosed {
+		if cos.IsErrBadCksum(err) {
+			poi.t.statsT.IncWith(stats.ErrPutCksumCount, poi._vlabs(true /*detailed*/))
+		}
 		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 	}
 	return ecode, err
@@ -343,7 +367,6 @@ func (poi *putOI) condWrite() bool {
 
 func (poi *putOI) putObject() (ecode int, err error) {
 	chunkSize := poi.lom.Bprops().Chunks.ChunkSizeFor(poi.size)
-	// TODO: validate cksumToUse while chunking before completing the internal upload
 	// NOTE: if `poi.size` is not set, don't trigger chunking
 	if chunkSize > 0 {
 		if cmn.Rom.V(5, cos.ModAIS) {
@@ -2490,6 +2513,7 @@ func (coi *coi) _chunk(t *target, lom, dst *core.LOM, dstChunkSize int64) (res x
 		poi.lom = dst
 		poi.r = resp.R // transfer ownership
 		poi.size = lom.Lsize()
+		poi.cksumToUse = resp.OAH.Checksum()
 		poi.xctn = coi.Xact // on behalf of
 		poi.owt = coi.OWT
 		poi.config = coi.Config

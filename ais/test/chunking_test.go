@@ -62,6 +62,244 @@ func TestPutObjectAutoChunks(t *testing.T) {
 	})
 }
 
+func TestPutObjectAutoChunksCksum(t *testing.T) {
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: "put-auto-chunk-cksum-" + trand.String(8), Provider: apc.AIS}
+		other    = []byte(trand.String(16))
+	)
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumCesXxh)},
+		Chunks: &cmn.ChunksConfToSet{
+			ObjSizeLimit: apc.Ptr(cos.SizeIEC(chunkPolicyLimit)), ChunkSize: apc.Ptr(cos.SizeIEC(chunkPolicySize)),
+		},
+	}, true /*cleanup*/)
+
+	put := func(objName string, data []byte, cksum *cos.Cksum, skipVC bool) error {
+		_, err := api.PutObject(&api.PutArgs{
+			BaseParams: bp, Bck: bck, ObjName: objName, Cksum: cksum, SkipVC: skipVC,
+			Reader: readers.NewBytes(data), Size: uint64(len(data)),
+		})
+		return err
+	}
+	checkContent := func(t *testing.T, objName string, data []byte) {
+		t.Helper()
+		var buf bytes.Buffer
+		_, err := api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &buf})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, bytes.Equal(buf.Bytes(), data), "%s: content differs from the PUT payload", bck.Cname(objName))
+
+		op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsChecksum, api.HeadArgs{})
+		tassert.CheckFatal(t, err)
+		want := cos.NewCksum(cos.ChecksumCesXxh, cos.ChecksumB2S(data, cos.ChecksumCesXxh))
+		tassert.Fatalf(t, op.Checksum().Equal(want), "%s: expected checksum %s, got %s", bck.Cname(objName), want, op.Checksum())
+	}
+
+	for _, test := range []struct {
+		name      string
+		cksumType string
+		size      int
+		mismatch  bool
+		skipVC    bool
+	}{
+		{name: "same-type", cksumType: cos.ChecksumCesXxh, size: chunkPolicyLimit + 1},
+		{name: "same-type-mismatch", cksumType: cos.ChecksumCesXxh, size: chunkPolicyLimit + 1, mismatch: true},
+		{name: "other-type", cksumType: cos.ChecksumMD5, size: chunkPolicyLimit},
+		{name: "other-type-mismatch", cksumType: cos.ChecksumMD5, size: chunkPolicyLimit, mismatch: true},
+		{name: "crc32c", cksumType: cos.ChecksumCRC32C, size: chunkPolicyLimit + 1},
+		{name: "crc32c-mismatch", cksumType: cos.ChecksumCRC32C, size: chunkPolicyLimit + 1, mismatch: true},
+		{name: "below-limit-mismatch", cksumType: cos.ChecksumMD5, size: chunkPolicyLimit - 1, mismatch: true},
+		{name: "skip-vc-mismatch", cksumType: cos.ChecksumMD5, size: chunkPolicyLimit + 1, mismatch: true, skipVC: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var (
+				objName = test.name
+				data    = []byte(trand.String(test.size))
+				cksum   = cos.NewCksum(test.cksumType, cos.ChecksumB2S(data, test.cksumType))
+			)
+			if test.mismatch {
+				cksum = cos.NewCksum(test.cksumType, cos.ChecksumB2S(other, test.cksumType))
+			}
+			err := put(objName, data, cksum, test.skipVC)
+			if test.mismatch && !test.skipVC {
+				checkErrBadCksum(t, err)
+				checkFailedChunkedWriteCleanup(t, bp, bck, objName)
+				return
+			}
+			tassert.CheckFatal(t, err)
+			checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
+			checkContent(t, objName, data)
+		})
+	}
+
+	t.Run("overwrite-mismatch", func(t *testing.T) {
+		var (
+			objName = "overwrite"
+			orig    = []byte(trand.String(chunkPolicyLimit + 1))
+			props   = apc.JoinProps(apc.GetPropsChecksum, apc.GetPropsVersion)
+		)
+		tassert.CheckFatal(t, put(objName, orig, nil, false))
+		before, err := api.HeadObjectV2(bp, bck, objName, props, api.HeadArgs{})
+		tassert.CheckFatal(t, err)
+
+		err = put(objName, []byte(trand.String(chunkPolicyLimit+1)),
+			cos.NewCksum(cos.ChecksumCesXxh, cos.ChecksumB2S(other, cos.ChecksumCesXxh)), false)
+		checkErrBadCksum(t, err)
+
+		after, err := api.HeadObjectV2(bp, bck, objName, props, api.HeadArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, after.Checksum().Equal(before.Checksum()) && after.Version() == before.Version(),
+			"%s: expected checksum %s and version %q, got %s and %q", bck.Cname(objName),
+			before.Checksum(), before.Version(), after.Checksum(), after.Version())
+		checkContent(t, objName, orig)
+	})
+
+	t.Run("unsupported-type", func(t *testing.T) {
+		objName := "unsupported-type"
+		err := put(objName, []byte(trand.String(chunkPolicyLimit+1)), cos.NewCksum("unsupported", "0123456789abcdef"), false)
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusBadRequest, "expected status %d, got %v", http.StatusBadRequest, err)
+		checkFailedChunkedWriteCleanup(t, bp, bck, objName)
+	})
+
+	// keep it last: changes the bucket's checksum type
+	t.Run("bucket-none-mismatch", func(t *testing.T) {
+		_, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumNone)}})
+		tassert.CheckFatal(t, err)
+		var (
+			buf     bytes.Buffer
+			objName = "bucket-none"
+			data    = []byte(trand.String(chunkPolicyLimit + 1))
+		)
+		err = put(objName, data, cos.NewCksum(cos.ChecksumCRC32C, cos.ChecksumB2S(other, cos.ChecksumCRC32C)), false)
+		tassert.CheckFatal(t, err)
+		checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
+		_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &buf})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, bytes.Equal(buf.Bytes(), data), "%s: content differs from the PUT payload", bck.Cname(objName))
+	})
+}
+
+// with validate_obj_move, a corrupted source must not be stored:
+// - on another target - monolithic or chunked
+// - on the same target, when the copy gets chunked
+func TestCopyObjectAutoChunksCksum(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2, RequiredDeployment: tools.ClusterTypeLocal})
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		src      = ioContext{t: t, bck: cmn.Bck{Name: "copy-auto-chunk-cksum-src-" + trand.String(8), Provider: apc.AIS}}
+		dstBck   = cmn.Bck{Name: "copy-auto-chunk-cksum-dst-" + trand.String(8), Provider: apc.AIS}
+	)
+	initMountpaths(t, proxyURL)
+	tools.CreateBucket(t, proxyURL, src.bck, nil, true /*cleanup*/)
+	tools.CreateBucket(t, proxyURL, dstBck, &cmn.BpropsToSet{
+		Cksum: &cmn.CksumConfToSet{ValidateObjMove: apc.Ptr(true)},
+		Chunks: &cmn.ChunksConfToSet{
+			ObjSizeLimit: apc.Ptr(cos.SizeIEC(chunkPolicyLimit)), ChunkSize: apc.Ptr(cos.SizeIEC(chunkPolicySize)),
+		},
+	}, true /*cleanup*/)
+	smap := tools.GetClusterMap(t, proxyURL)
+	smap.InitDigests()
+
+	for _, test := range []struct {
+		name       string
+		size       int
+		sameTarget bool
+	}{
+		{name: "below-limit", size: chunkPolicyLimit - 1},
+		{name: "above-limit", size: chunkPolicyLimit + 1},
+		{name: "above-limit-same-target", size: chunkPolicyLimit + 1, sameTarget: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srcName := test.name
+			_, err := api.PutObject(&api.PutArgs{
+				BaseParams: bp, Bck: src.bck, ObjName: srcName,
+				Reader: readers.NewBytes([]byte(trand.String(test.size))), Size: uint64(test.size),
+			})
+			tassert.CheckFatal(t, err)
+			corruptSingleBitInFile(&src, srcName, false /*eced*/)
+
+			owner, err := smap.HrwObjName2T(meta.CloneBck(&src.bck), srcName)
+			tassert.CheckFatal(t, err)
+			var tsi *meta.Snode
+			for _, si := range smap.Tmap.ActiveNodes() {
+				if (si.ID() == owner.ID()) == test.sameTarget {
+					tsi = si
+					break
+				}
+			}
+			dstName := tools.GenerateObjectNameOnTarget(srcName+"-copy-", dstBck, smap, tsi)
+			err = api.CopyObject(bp, &api.CopyArgs{
+				FromBck: src.bck, FromObjName: srcName, ToBck: dstBck, ToObjName: dstName,
+			})
+			checkErrBadCksum(t, err)
+			checkFailedChunkedWriteCleanup(t, bp, dstBck, dstName)
+		})
+	}
+}
+
+// with validate_cold_get, a corrupted remote object must not be cached; the next (valid) read must succeed
+func TestColdGetAutoChunksCksum(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+	const objName = "object"
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		smap     = meta.Smap{Pmap: make(meta.NodeMap), Tmap: make(meta.NodeMap), UUID: cos.GenUUID(), Version: 1}
+		data     = []byte(trand.String(chunkPolicyLimit + 1))
+		corrupt  atomic.Bool
+	)
+	initMountpaths(t, proxyURL)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == apc.URLPathDae.S:
+			w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+			w.Write(cos.MustMarshal(&smap))
+		case strings.HasPrefix(r.URL.Path, apc.URLPathBuckets.S):
+			w.Header().Set(apc.HdrBucketProps, "{}")
+		default:
+			payload := data
+			if corrupt.Load() {
+				payload = bytes.Clone(data)
+				payload[len(payload)/2] ^= 1
+			}
+			w.Header().Set(apc.HdrObjCksumType, cos.ChecksumCesXxh)
+			w.Header().Set(apc.HdrObjCksumVal, cos.ChecksumB2S(data, cos.ChecksumCesXxh))
+			http.ServeContent(w, r, objName, time.Time{}, bytes.NewReader(payload))
+		}
+	}))
+	t.Cleanup(server.Close)
+	alias := tools.MockRemoteAISAliasPrefix + strings.ToLower(trand.String(8))
+	tassert.CheckFatal(t, api.AttachRemoteAIS(bp, alias, server.URL))
+	t.Cleanup(func() { tassert.CheckError(t, api.DetachRemoteAIS(bp, alias)) })
+	bck := cmn.Bck{Name: "cold-get-cksum-" + trand.String(8), Provider: apc.AIS, Ns: cmn.Ns{UUID: smap.UUID}}
+	_, err := api.HeadBucket(bp, bck, false /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { tassert.CheckError(t, api.EvictRemoteBucket(bp, bck, false)) })
+	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+		Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumCesXxh), ValidateColdGet: apc.Ptr(true)},
+		Chunks: &cmn.ChunksConfToSet{
+			ObjSizeLimit: apc.Ptr(cos.SizeIEC(chunkPolicyLimit)), ChunkSize: apc.Ptr(cos.SizeIEC(chunkPolicySize)),
+		},
+	})
+	tassert.CheckFatal(t, err)
+
+	corrupt.Store(true)
+	_, err = api.GetObject(bp, bck, objName, nil)
+	checkErrBadCksum(t, err)
+	checkFailedChunkedWriteCleanup(t, bp, bck, objName)
+	m := ioContext{t: t, bck: bck}
+	m.validateChunksOnDisk(bck, objName, 0)
+
+	corrupt.Store(false)
+	var buf bytes.Buffer
+	_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &buf})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, bytes.Equal(buf.Bytes(), data), "%s: content differs from the remote object", bck.Cname(objName))
+	checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
+}
+
 func TestRebalanceAutoChunks(t *testing.T) {
 	const multipartChunkSize = 48 * cos.KiB
 	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2, Long: true})
@@ -739,6 +977,13 @@ func checkFailedChunkedWriteCleanup(t *testing.T, bp api.BaseParams, bck cmn.Bck
 	for _, upload := range uploads.Uploads {
 		tassert.Fatalf(t, upload.Key != objName, "%s: upload %q remains active", bck.Cname(objName), upload.UploadID)
 	}
+}
+
+func checkErrBadCksum(t *testing.T, err error) {
+	t.Helper()
+	herr := cmn.AsErrHTTP(err)
+	tassert.Fatalf(t, herr != nil && herr.Status == http.StatusInternalServerError && herr.TypeCode == "ErrBadCksum",
+		"expected bad checksum error, got %v", err)
 }
 
 // putObjectsAndCheckPolicy issues regular, non-multipart PUTs and verifies the
