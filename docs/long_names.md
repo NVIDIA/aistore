@@ -9,7 +9,7 @@ The byte counts apply to the object name alone. For example, a 256-byte director
 
 ## Storage and maintenance
 
-For a long name, the target stores the main object under a filename beginning with `.x` followed by a hex digest. Its metadata records the original full path in `orig_fntl`. AIS uses this mapping to recover the logical name when walking the filesystem. In the source, FNTL stands for “file name too long.”
+For a long name, the target stores the main object under a filename beginning with `.x` followed by a hex digest. Its metadata records the original full path in `orig_fntl`. AIS uses this mapping to recover the logical name when walking the filesystem. Chunks and other files derived from a long-name object share its shortened name; chunks written by earlier versions keep the paths recorded in the object's chunk manifest. In the source, FNTL stands for "file name too long."
 
 The shortened filename is local to storage operations. Placement, object locks, metadata caching, listing, and transfers between targets use the original object identity.
 

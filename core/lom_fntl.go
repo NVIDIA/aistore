@@ -16,6 +16,10 @@ import (
 // the logical name stays in ObjName. only the main file's FQN is shortened -
 // at init time (see linit), so that lom.FQN is always the physical path.
 // orig_fntl records the original full path whose hash names the file.
+// derived local files (chunks, work files, completed chunk manifest) take the same
+// short basename (see diskName); partial manifests keep hash(ObjName) (see LOM.GenFQN).
+// existing chunks are always addressed by the paths recorded in their manifest -
+// chunks written before 5.3 keep their earlier hash(ObjName) base.
 // names longer than maxLenPath previously stored under their full path are not supported.
 
 func (lom *LOM) IsFntl() bool { return lom.md.lid.haslmfl(lmflFntl) }

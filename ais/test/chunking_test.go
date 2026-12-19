@@ -496,7 +496,8 @@ func TestRemaisColdGetRanges(t *testing.T) {
 			}
 			diskName := objName
 			if fs.IsFntl(objName) {
-				diskName = fs.ShortenFntl(objName)
+				_, ofqn := fntlObjectFQN(t, bp, tools.GetClusterMap(t, proxyURL), bck, objName)
+				diskName = fs.ShortenFntl(ofqn)
 			}
 			m.validateChunksOnDisk(bck, diskName, int(cos.DivCeil(size, chunk)))
 			before := full.Load() + ranges.Load()
