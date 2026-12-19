@@ -33,25 +33,17 @@ const (
 	VersionAuthN   = "2.4"
 )
 
-// Software compatibility thresholds:
-//   - keep all current and future capability and upgrade boundaries here, as string constants;
-//     do not retain parsed cos.Version values in package-level variables;
-//   - name thresholds for the capability they gate, even when several share the same release;
-//     each value records when support was introduced and does not advance with VersionAIStore;
-//   - use major.minor only: cos.VersionAtLeast parses on demand and ignores RC/build suffixes;
-//     empty or malformed peer versions do not establish support;
-//   - minimum-version checks establish capability support, not exact-version compatibility;
-//     policies requiring identical versions must compare VersionAIStore separately;
-//   - these software thresholds are independent of the on-disk MetaVer* constants below.
+// node admission policy (see ais/soft_ver)
+const MinVerNodeJoin = "5.0" // mandatory bridge release and HdrNodeVersion
+
+// one threshold per release, shared by nodes and CLI
+// - compare major.minor via cos.VersionAtLeast (ignores RC/build suffixes)
+// - use VersionAIStore for exact matches
+// - list releases with mixed-version checks in TestMinVerAboveJoinFloor
 const (
-	MinVerSysCPUStats      = "4.5" // MemCPUInfo CPU stats; older nodes report load averages
-	MinVerNodeJoin         = "5.0" // mandatory bridge release and HdrNodeVersion
-	MinVerIntraClusterAuth = "5.1" // node verifying keys and intra-cluster request authentication
-	MinVerKaliveReject     = "5.2" // typed keepalive rejection understood by the sender
-	MinVerPlacement        = "5.2" // weighted Smap and bucket placement overrides
-	MinVerBsummPerTarget   = "5.2" // per-target bucket summary (apc.BsummCtrlMsg.PerTarget; proxy-side)
-	MinVerBackendOnDemand  = "5.3" // on_demand field in cluster config and BMD
-	MinVerPageCache        = "5.3" // proxy page cache (NBI listing)
+	Ver5_1 = "5.1" // node verifying keys and intra-cluster authentication
+	Ver5_2 = "5.2" // typed keepalive rejection, placement, per-target bucket summary
+	Ver5_3 = "5.3" // backend on-demand, proxy page cache, first Smap software level
 )
 
 // NOTE: for (local) LOM meta-versions, see core/lom*

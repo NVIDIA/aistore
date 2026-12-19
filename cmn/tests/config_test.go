@@ -28,6 +28,16 @@ var (
 	invalidIssUrls = []string{"invalid-scheme"}
 )
 
+func TestMergeBackendOnDemand(t *testing.T) {
+	prev := &cmn.AdaptiveToSet{RateLimitBaseToSet: cmn.RateLimitBaseToSet{MaxTokens: apc.Ptr(20)}, OnDemand: apc.Ptr(true)}
+	override := &cmn.ConfigToSet{RateLimit: &cmn.RateLimitConfToSet{Backend: prev}}
+	update := &cmn.AdaptiveToSet{RateLimitBaseToSet: cmn.RateLimitBaseToSet{Enabled: apc.Ptr(true)}, OnDemand: apc.Ptr(false)}
+	override.Merge(&cmn.ConfigToSet{RateLimit: &cmn.RateLimitConfToSet{Backend: update}})
+	if *prev.OnDemand || !*prev.Enabled || *prev.MaxTokens != 20 {
+		t.Fatalf("merged override: %s", cos.MustMarshal(override))
+	}
+}
+
 func TestRateLimitBackendModes(t *testing.T) {
 	for _, tc := range []struct {
 		enabled, onDemand, invalid bool

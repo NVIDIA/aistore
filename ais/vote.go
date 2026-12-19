@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	VoteYes = "YES"
-	VoteNo  = "NO"
+	VoteYes         = "YES"
+	VoteNo          = "NO"
+	voteHigherLevel = "NO: higher cluster software level"
 )
 
 const maxRetryElectReq = 3
@@ -53,12 +54,6 @@ type (
 
 	VoteResultMessage struct {
 		Result VoteResult `json:"vote_result"`
-	}
-
-	voteResult struct {
-		err      error
-		daemonID string
-		yes      bool
 	}
 )
 
@@ -330,36 +325,46 @@ func (p *proxy) elect(vr *VoteRecord, xele *xs.Election) {
 
 // phase 1: prepare (via simple majority voting)
 func (p *proxy) electPhase1(vr *VoteRecord) (winner bool, errors cos.StrSet) {
-	var (
-		resCh = p.requestVotes(vr)
-		y, n  int
-	)
-	for res := range resCh {
+	results := p.requestVotes(vr)
+	defer freeBcastRes(results)
+	return p.tallyVotes(results)
+}
+
+func (p *proxy) tallyVotes(results sliceResults) (winner bool, errors cos.StrSet) {
+	var y, n int
+	for _, res := range results {
+		sid := res.si.ID()
 		if res.err != nil {
 			if errors == nil {
-				errors = cos.NewStrSet(res.daemonID)
+				errors = cos.NewStrSet(sid)
 			} else {
-				errors.Set(res.daemonID)
+				errors.Set(sid)
 			}
 			n++
+			continue
+		}
+		vote := cos.UnsafeS(res.bytes)
+		if vote == voteHigherLevel {
+			// even one such reply requires max-version recovery before retrying
+			nlog.Warningln(p.String(), "cannot become primary:", sid, "has a higher cluster software level")
+			return false, errors
+		}
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Infof("Node %s responded with %s", sid, vote)
+		}
+		if vote == VoteYes {
+			y++
 		} else {
-			if cmn.Rom.V(4, cos.ModAIS) {
-				nlog.Infof("Node %s responded with (winner: %t)", res.daemonID, res.yes)
-			}
-			if res.yes {
-				y++
-			} else {
-				n++
-			}
+			n++
 		}
 	}
 
 	winner = y > n || (y+n == 0) // No Votes: Default Winner
 	nlog.Infof("Vote Results:\n Y: %d, N: %d\n Victory: %t\n", y, n, winner)
-	return
+	return winner, errors
 }
 
-func (p *proxy) requestVotes(vr *VoteRecord) chan voteResult {
+func (p *proxy) requestVotes(vr *VoteRecord) sliceResults {
 	var (
 		msg = VoteMessage{Record: *vr}
 		q   = url.Values{}
@@ -375,25 +380,7 @@ func (p *proxy) requestVotes(vr *VoteRecord) chan voteResult {
 	args.to = core.AllNodes
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
-	resCh := make(chan voteResult, len(results))
-	for _, res := range results {
-		if res.err != nil {
-			resCh <- voteResult{
-				yes:      false,
-				daemonID: res.si.ID(),
-				err:      res.err,
-			}
-		} else {
-			resCh <- voteResult{
-				yes:      VoteYes == cos.UnsafeS(res.bytes),
-				daemonID: res.si.ID(),
-				err:      nil,
-			}
-		}
-	}
-	freeBcastRes(results)
-	close(resCh)
-	return resCh
+	return results
 }
 
 // phase 2: confirm and commit
@@ -573,7 +560,14 @@ func (h *htrun) httpgetvote(w http.ResponseWriter, r *http.Request, smap *smapX)
 		return
 	}
 
-	if err := h.owner.smap.synchronize(h.si, newSmap, nil /*ms payload*/, h.smapUpdatedCB); err != nil {
+	err := h.owner.smap.synchronize(h.si, newSmap, nil /*ms payload*/, h.smapUpdatedCB)
+	if h.owner.smap.get().higherSoftVersion(newSmap) {
+		w.Header().Set(cos.HdrContentLength, strconv.Itoa(len(voteHigherLevel)))
+		_, err = w.Write(cos.UnsafeB(voteHigherLevel))
+		debug.AssertNoErr(err)
+		return
+	}
+	if err != nil {
 		// double-checking errDowngrade
 		if isErrDowngrade(err) {
 			newSmap2 := h.owner.smap.get()

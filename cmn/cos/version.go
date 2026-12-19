@@ -65,7 +65,7 @@ func VersionGap(expected, actual Version) (gap int, incompat bool) {
 }
 
 // compare software versions by major and minor, parsing the minimum on demand
-// - use capability constants from cmn/ver_const.go as minimums
+// - use release constants from cmn/ver_const.go as minimums
 // - ignore RC/build suffixes; return false if either version is empty or malformed
 func VersionAtLeast(raw, minimum string) bool {
 	minVer, minOk := ParseVersion(minimum)

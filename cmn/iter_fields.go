@@ -505,6 +505,11 @@ func mergeProps(src, dst any) {
 			dstField = dstVal.FieldByName(srcVal.Type().Field(i).Name)
 		)
 
+		// embedded value structs (e.g. RateLimitBaseToSet) contain optional fields
+		if srcField.Kind() == reflect.Struct {
+			mergeProps(srcField.Interface(), dstField.Addr().Interface())
+			continue
+		}
 		if srcField.IsNil() {
 			continue
 		}

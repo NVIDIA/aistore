@@ -82,6 +82,9 @@ type (
 
 		// added in v5.2: nil follows target weights; not inherited
 		Placement *PlacementConf `json:"placement,omitempty" list:"omitempty"`
+
+		// added in v5.3: on-disk format - one nibble per subsystem (see OdfShift*); zero selects the existing layouts (see ais/soft_ver)
+		OnDiskFormat uint64 `json:"on_disk_format,string,omitempty" list:"omit"`
 	}
 
 	// bucket placement (compare w/ meta.PlacementConf)
@@ -301,6 +304,17 @@ func (bp *Bprops) SetProvider(provider string) {
 	debug.AssertFunc(func() bool { return apc.IsProvider(provider) })
 	bp.Provider = provider
 }
+
+// on-disk format nibbles (Bprops.OnDiskFormat); remaining nibbles are reserved
+const (
+	OdfShiftEC   = 0
+	OdfShiftFntl = 4
+
+	odfMask = 0xf
+)
+
+func (bp *Bprops) ECFormat() uint64   { return (bp.OnDiskFormat >> OdfShiftEC) & odfMask }
+func (bp *Bprops) FntlFormat() uint64 { return (bp.OnDiskFormat >> OdfShiftFntl) & odfMask }
 
 func (bp *Bprops) Clone() *Bprops {
 	to := *bp

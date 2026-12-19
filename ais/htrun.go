@@ -567,6 +567,16 @@ func (h *htrun) loadSmap() (smap *smapX, reliable bool) {
 		return nil, false // no local replica of a cluster map - bootstrapping (joining from scratch)
 	}
 
+	if err := smap.checkSoftVersion(); err != nil {
+		cos.ExitLog(err)
+	}
+	// keep the cluster level, discard node reports from before the restart
+	smap.Primary.SoftVersion = "" // decoded separately from Pmap
+	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for _, si := range nodes {
+			si.SoftVersion = ""
+		}
+	}
 	node := smap.GetNode(h.SID())
 	if node == nil {
 		var (
@@ -1195,11 +1205,6 @@ func (h *htrun) bcastNodes(bargs *bcastArgs) sliceResults {
 			if !bargs.ignoreMaintenance && si.InMaintOrDecomm() {
 				continue
 			}
-			if bargs.minVer != "" && bargs.nodeVer != nil {
-				if ver := bargs.nodeVer(si.ID()); ver != "" && !cos.VersionAtLeast(ver, bargs.minVer) {
-					continue
-				}
-			}
 			wg.Add(1)
 			go f(si)
 		}
@@ -1508,6 +1513,8 @@ func (h *htrun) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Val
 		body, err = h.cluMeta(cmetaFillOpt{htext: htext, skipPrimeTime: true})
 		if err != nil {
 			nlog.Errorln("clu-meta failure:", err)
+		} else {
+			w.Header().Set(apc.HdrNodeVersion, cmn.VersionAIStore)
 		}
 	case apc.WhatSnode:
 		body = h.si
@@ -2058,6 +2065,9 @@ func (h *htrun) extractSmap(payload msPayload, sender string, skipValidation boo
 	if _, err1 := jsp.Decode(reader, newSmap, newSmap.JspOpts(), act); err1 != nil {
 		return nil, nil, fmt.Errorf(cmn.FmtErrUnmarshal, h, "new Smap", cos.BHead(smapValue), err1)
 	}
+	if err := newSmap.checkSoftVersion(); err != nil {
+		return nil, nil, err
+	}
 	if msgValue, ok := payload[revsSmapTag+revsActionTag]; ok {
 		if err1 := jsoniter.Unmarshal(msgValue, msg); err1 != nil {
 			err := fmt.Errorf(cmn.FmtErrUnmarshal, h, "action message", cos.BHead(msgValue), err1)
@@ -2073,7 +2083,7 @@ func (h *htrun) extractSmap(payload msPayload, sender string, skipValidation boo
 		curVer      = smap.version()
 		isManualReb = msg.Action == apc.ActRebalance && msg.Value != nil
 	)
-	if newSmap.version() == curVer && !isManualReb {
+	if newSmap.version() == curVer && !isManualReb && smap.SoftVersion == newSmap.SoftVersion {
 		return nil, nil, nil
 	}
 	if !newSmap.isValid() {
@@ -2099,7 +2109,7 @@ func (h *htrun) extractSmap(payload msPayload, sender string, skipValidation boo
 	}
 	_, sameOrigin, _, eq := smap.Compare(&newSmap.Smap)
 	debug.Assert(sameOrigin)
-	if newSmap.version() < curVer {
+	if newSmap.version() < curVer && !newSmap.higherSoftVersion(smap) {
 		if !eq {
 			err := newErrDowngrade(h.si, smap.StringEx(), newSmap.StringEx())
 			return newSmap, msg, err

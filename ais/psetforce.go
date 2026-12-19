@@ -123,32 +123,42 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	var (
 		urlPath = apc.URLPathDaeProxy.Join(npsi.ID())
 		q       = url.Values{apc.QparamPrepare: []string{"true"}}
-		args    = allocBcArgs()
+		npname  = npsi.StringEx()
 	)
-	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
 
 	cluMeta, errM := p.cluMeta(cmetaFillOpt{skipSmap: true, skipPrimeTime: true})
 	if errM != nil {
 		p.writeErr(w, r, errM)
 		return
 	}
-	args.req.Body = cos.MustMarshal(cluMeta)
-
-	npname := npsi.StringEx()
-
-	args.to = core.AllNodes
-	results := p.bcastGroup(args)
-	freeBcArgs(args)
-	for _, res := range results {
-		if res.err == nil {
-			continue
-		}
-		err := res.errorf("node %s failed to set primary %s in the prepare phase (err: %v)", res.si, npname, res.err)
-		p.writeErr(w, r, err)
-		freeBcastRes(results)
-		return
+	// settingNewPrimary blocks new publications; wait out one already in progress
+	p.owner.smap.mu.Lock()
+	smap := p.owner.smap.get()
+	p.owner.smap.mu.Unlock()
+	if smap.SoftVersion != "" {
+		cluMeta.Smap = smap
 	}
-	freeBcastRes(results)
+
+	// targets only acknowledge prepare; send cluster metadata to proxies only
+	for _, group := range []int{core.Proxies, core.Targets} {
+		args := allocBcArgs()
+		args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
+		if group == core.Proxies {
+			args.req.Body = cos.MustMarshal(cluMeta)
+		}
+		args.to, args.smap = group, smap
+		results := p.bcastGroup(args)
+		freeBcArgs(args)
+		for _, res := range results {
+			if res.err != nil {
+				err := res.errorf("node %s failed to set primary %s in the prepare phase (err: %v)", res.si, npname, res.err)
+				p.writeErr(w, r, err)
+				freeBcastRes(results)
+				return
+			}
+		}
+		freeBcastRes(results)
+	}
 
 	//
 	// (I.2) Prepare phase - local changes.
@@ -164,10 +174,10 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	// (II) Commit phase.
 	//
 	q.Set(apc.QparamPrepare, "false")
-	args = allocBcArgs()
+	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
 	args.to = core.AllNodes
-	results = p.bcastGroup(args)
+	results := p.bcastGroup(args)
 	freeBcArgs(args)
 	for _, res := range results {
 		if res.err == nil {
@@ -361,6 +371,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 		p.owner.smap.put(cm.Smap)
 		p.owner.bmd.put(cm.BMD)
 		p.owner.rmd.put(cm.RMD)
+		p.regSoftVersionHK()
 
 		p.writeErr(w, r, err)
 		return
@@ -607,6 +618,7 @@ func (p *proxy) becomeNewPrimary(proxyIDToRemove string) {
 	}
 	err := p.owner.smap.modify(ctx)
 	cos.AssertNoErr(err)
+	p.regSoftVersionHK()
 }
 
 func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
@@ -624,6 +636,9 @@ func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 
 	p.iniPrimaryState() // allocate _before_ publishing the clone that makes isPrimary(self) true
 	clone.Primary = clone.GetProxy(p.SID())
+	if clone.SoftVersion != "" {
+		clone.Primary.SoftVersion = cmn.VersionAIStore
+	}
 	clone.Version += 100
 	clone.staffIC()
 	return nil
@@ -849,6 +864,11 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := p.recvCluMeta(&cluMeta, "set-primary", cluMeta.SI.String()); err != nil {
 			p.writeErrf(w, r, "%s: failed to receive clu-meta: %v", p, err)
+			return
+		}
+		// recvCluMeta tolerates older and equal revisions
+		if cluMeta.Smap != nil && cluMeta.Smap.higherSoftVersion(p.owner.smap.get()) {
+			p.writeErrf(w, r, "%s: cannot prepare primary change without cluster software level %s", p, cluMeta.Smap.SoftVersion)
 			return
 		}
 	}

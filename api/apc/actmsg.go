@@ -120,6 +120,8 @@ const (
 	// added in 5.2
 	ActSetPlacementWeights = "set-placement-weights"
 
+	ActSetSoftVersion = "set-soft-version"
+
 	// IC (intra-cluster)
 	ActListenToNotif     = "watch-xaction"
 	ActMergeOwnershipTbl = "ic-merge-own-tbl"
@@ -298,6 +300,12 @@ type (
 	TSysInfo struct {
 		MemCPUInfo
 		CapacityInfo
+	}
+
+	// node software versions: primary's observations until published, then the Smap (see ais/soft_ver)
+	SoftVersions struct {
+		Nodes cos.StrKVs `json:"nodes"`           // node name => software version (empty if unknown)
+		Level string     `json:"level,omitempty"` // published cluster software level (empty if not yet published)
 	}
 
 	ClusterSysInfo struct {

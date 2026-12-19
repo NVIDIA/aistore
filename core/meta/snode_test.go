@@ -54,3 +54,24 @@ func TestSnodePlacementWeightWire(t *testing.T) {
 		tassert.Fatalf(t, hasWeight == (weight != 0), "weight field omission mismatch for %d", weight)
 	}
 }
+
+func TestSnodeSoftVersionWire(t *testing.T) {
+	for _, ver := range []string{"", "5.3", "5.4.rc1"} {
+		si := &meta.Snode{}
+		si.Init("t1234567", apc.Target, nil)
+		si.SoftVersion = ver
+		var buf bytes.Buffer
+		writer := msgp.NewWriter(&buf)
+		tassert.CheckFatal(t, si.EncodeMsg(writer))
+		tassert.CheckFatal(t, writer.Flush())
+		tassert.Fatalf(t, buf.Len() <= si.Msgsize(), "encoded size exceeds Msgsize")
+		var decoded meta.Snode
+		tassert.CheckFatal(t, decoded.DecodeMsg(msgp.NewReader(bytes.NewReader(buf.Bytes()))))
+		tassert.Fatalf(t, decoded.SoftVersion == ver, "soft version %q became %q", ver, decoded.SoftVersion)
+
+		b, err := cos.JSON.Marshal(si)
+		tassert.CheckFatal(t, err)
+		has := bytes.Contains(b, []byte(`"soft_version"`))
+		tassert.Fatalf(t, has == (ver != ""), "soft_version omission mismatch for %q: %s", ver, b)
+	}
+}

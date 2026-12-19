@@ -1,0 +1,497 @@
+// Package ais provides AIStore's proxy and target nodes.
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
+package ais
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/atomic"
+	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/hk"
+)
+
+// Software compatibility between nodes running different versions (rolling upgrade).
+// Rules:
+// - members of a mixed-version cluster must always be able to exchange cluster-level metadata;
+// - an added `omitempty` field stays zero until every member decodes it; downgrade is not supported;
+// - stored-data fields (placement, backend on-demand, on-disk format): set only when every member supports them;
+//   once set, refuse to join older nodes (see joinReq);
+// - Smap.SoftVersion: persisted join floor, independent of the current primary's build;
+// - Snode.SoftVersion: last known version for display, cleared when loading the Smap;
+// - release thresholds and join floor: cmn/ver_const.go.
+//
+// Node-version tracking (primary-side): only direct reports from the current term.
+// - observed: absence means unknown, including after primary reelection;
+// - startup discovery: fill missing observations from HdrNodeVersion in Smap-vote replies;
+// - check incarnation when relying on a report, not when comparing a fresh header;
+// - clean up the map after all members report our version; restart on a mixed join;
+// - self-join, admin-join, and slow keepalive: recorded under the Smap lock once accepted;
+// - fast keepalive: first and unchanged reports skip the Smap lock; changed reports take it;
+// - callers must enforce the version boundary first.
+//
+// TODO:
+// - once cmn.MinVerNodeJoin >= 5.3:
+//   * stamp Snode.SoftVersion upon join
+//   * remove pre-5.3 paths: unversioned fast keepalive, pgcBcast version filter
+//     (see TestMinVerAboveJoinFloor)
+// - joinReq: add cmn.Bprops.OnDiskFormat once the first format bit is defined
+// - raise Smap.SoftVersion beyond cmn.Ver5_3: when and by whom
+// - force-join: check every source node against the destination's join requirements before commit (ais/psetforce)
+// - housekeeping: reset the publication backoff upon an admitted version change
+
+// join floor: refuse peers older than cmn.MinVerNodeJoin in both directions
+// (pre-5.0 nodes do not send apc.HdrNodeVersion - hence, empty is rejected)
+const (
+	uptip = "(tip: upgrade the cluster to " + cmn.MinVerNodeJoin + " or later first)"
+)
+
+type nodeReport struct {
+	ver string
+	key []byte // immutable verifying key
+}
+
+func (p *proxy) noteNodeVersion(nsi *meta.Snode, nverStr string, nversParsed cos.Version) {
+	debug.Assert(nverStr != "", nsi) // boundary enforced prior to tracking
+	versions := p.primary().reg.softVers.Load()
+	if versions == nil {
+		return
+	}
+	old, ok := versions.Swap(nsi.ID(), &nodeReport{nverStr, nsi.VerifyingKey})
+	if nverStr != cmn.VersionAIStore && (!ok || old.(*nodeReport).ver != nverStr) {
+		_warnNodeVer(nsi, nverStr, nversParsed)
+	}
+}
+
+// fill gaps from startup discovery; a join or keepalive takes precedence
+func (p *proxy) noteDiscoveredVersions(smap *smapX, results sliceResults) {
+	p.owner.smap.mu.Lock()
+	defer p.owner.smap.mu.Unlock()
+	if p.owner.smap.get() != smap || p.prim == nil {
+		return
+	}
+	versions := p.prim.reg.softVers.Load()
+	if versions == nil {
+		return
+	}
+	for _, res := range results {
+		if res.err != nil {
+			continue
+		}
+		cm := res.v.(*cluMeta)
+		ver := res.header.Get(apc.HdrNodeVersion)
+		if !cos.VersionAtLeast(ver, cmn.MinVerNodeJoin) || !res.si.EqNetID(cm.SI) || !res.si.SameIncarnation(cm.SI) {
+			continue
+		}
+		versions.LoadOrStore(res.si.ID(), &nodeReport{ver, res.si.VerifyingKey})
+	}
+}
+
+// never use a saved or relayed Snode version to authorize a change
+func (pr *primary) nodeVer(si *meta.Snode) string {
+	versions := pr.reg.softVers.Load()
+	if versions == nil {
+		return cmn.VersionAIStore
+	}
+	if v, ok := versions.Load(si.ID()); ok {
+		report := v.(*nodeReport)
+		if cos.CryptoEqual(si.VerifyingKey, report.key) {
+			return report.ver
+		}
+		// let the next keepalive refresh even an unchanged version
+		versions.CompareAndDelete(si.ID(), report)
+	}
+	return ""
+}
+
+// node name => version: published Smap entries, otherwise the primary's observations
+func (p *proxy) softVersions(smap *smapX) *apc.SoftVersions {
+	var (
+		pr  = p.primary()
+		out = &apc.SoftVersions{Nodes: cos.NewStrKVs(smap.Count()), Level: smap.SoftVersion}
+	)
+	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for sid, si := range nodes {
+			ver := si.SoftVersion
+			switch {
+			case sid == p.SID():
+				ver = cmn.VersionAIStore
+			case ver == "":
+				ver = pr.nodeVer(si)
+			}
+			out.Nodes[si.Name()] = ver
+		}
+	}
+	return out
+}
+
+// skip the housekeeping timer; recheck under the Smap lock as usual
+func (p *proxy) forceSoftVersion(w http.ResponseWriter, r *http.Request) {
+	smap := p.owner.smap.get()
+	if smap.SoftVersion == "" {
+		if err := p.checkMembersVer(smap, apc.ActSetSoftVersion, cmn.Ver5_3, 0); err != nil {
+			p.writeErr(w, r, err, http.StatusConflict)
+			return
+		}
+	}
+	if err := p.publishSoftVersions(); err != nil {
+		if err == errSmapNoChange {
+			p.writeErrStatusf(w, r, http.StatusConflict, "%s: membership or node versions changed - retry", apc.ActSetSoftVersion)
+			return
+		}
+		p.writeErr(w, r, err)
+	}
+}
+
+// under the Smap lock, including members in maintenance
+func (p *proxy) cleanupSoftVers(smap *smapX) bool {
+	pr := p.primary()
+	if smap.SoftVersion == "" || !smap.isPrimary(p.si) {
+		return false
+	}
+	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for sid, si := range nodes {
+			if sid != p.SID() && (pr.nodeVer(si) != cmn.VersionAIStore || si.SoftVersion != cmn.VersionAIStore) {
+				return false
+			}
+		}
+	}
+	if versions := pr.reg.softVers.Swap(nil); versions != nil {
+		versions.Clear()
+	}
+	return true
+}
+
+const hkSoftVersions = "soft-versions" + hk.NameSuffix
+
+type softVersionHK struct {
+	p     *proxy
+	retry time.Duration // owned by hk, reset on promotion
+	busy  atomic.Bool
+}
+
+// primary startup, election, force-join rollback, or first mixed join
+func (p *proxy) regSoftVersionHK() {
+	smap := p.owner.smap.get()
+	if !smap.isPrimary(p.si) || p.primary().reg.softVers.Load() == nil {
+		return
+	}
+	startup := cmn.GCO.Get().Timeout.Startup.D()
+	h := &softVersionHK{p: p, retry: min(startup, cos.SoftVerRetryMax)}
+	// rapid re-election may precede the previous callback's next run
+	hk.UnregIf(hkSoftVersions, h.housekeep)
+	hk.Reg(hkSoftVersions, h.housekeep, startup)
+}
+
+func (h *softVersionHK) backoff() time.Duration {
+	d := h.retry
+	h.retry = min(2*d, cos.SoftVerRetryMax)
+	return d
+}
+
+func (h *softVersionHK) housekeep(now int64) time.Duration {
+	p := h.p
+	smap := p.owner.smap.get()
+	if !smap.isPrimary(p.si) || p.primary().reg.softVers.Load() == nil || nlog.Stopping() {
+		return hk.UnregInterval
+	}
+	if remaining := cmn.GCO.Get().Timeout.Startup.D() - p.cluUptime(now); remaining > 0 {
+		return remaining
+	}
+	if p.owner.rmd.starting.Load() {
+		return h.backoff()
+	}
+
+	if smap.SoftVersion != "" {
+		if !p.owner.smap.mu.TryLock() {
+			return h.backoff()
+		}
+		defer p.owner.smap.mu.Unlock()
+		if p.cleanupSoftVers(p.owner.smap.get()) {
+			return hk.UnregInterval
+		}
+		return h.backoff()
+	}
+
+	// check all members (including maintenance) before cloning the Smap
+	pr := p.primary()
+	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for sid, si := range nodes {
+			if sid != p.SID() && !cos.VersionAtLeast(pr.nodeVer(si), cmn.Ver5_3) {
+				return h.backoff()
+			}
+		}
+	}
+
+	// stop on the next run after cleanup or demotion
+	if h.busy.CAS(false, true) {
+		go func() {
+			defer h.busy.Store(false)
+			if err := p.publishSoftVersions(); err != nil && err != errSmapNoChange {
+				nlog.Errorln(err)
+			}
+		}()
+	}
+	return h.backoff()
+}
+
+func (p *proxy) publishSoftVersions() error {
+	// a retry must confirm distribution even if the local Smap already has the level
+	smap := p.owner.smap.get()
+	if smap.SoftVersion == "" {
+		ctx := &smapModifier{pre: p._publishVersions, final: func(_ *smapModifier, clone *smapX) {
+			smap = clone
+		}}
+		if err := p.owner.smap.modify(ctx); err != nil {
+			return err
+		}
+	}
+	if !smap.isPrimary(p.si) || p.settingNewPrimary.Load() {
+		return errSmapNoChange
+	}
+
+	// outside the Smap lock; a drained request never updates the count
+	failed := atomic.NewInt32(-1)
+	msg := p.newAmsgStr("publish node software versions", nil)
+	p.metasyncer.syncWithCount(failed, revsPair{smap, msg}).Wait()
+	if failed.Load() != 0 || nlog.Stopping() || p.owner.smap.get() != smap {
+		err := fmt.Errorf("%s: software level %s saved locally, distribution unconfirmed for %s - retry", p, smap.SoftVersion, smap)
+		return cmn.NewErrHTTP(nil, err, http.StatusServiceUnavailable)
+	}
+	nlog.Infoln(p.String(), "published node software versions:", smap.StringEx(), "cluster software level", smap.SoftVersion)
+	return nil
+}
+
+// recheck under the Smap lock (join, changed version, or primary change)
+func (p *proxy) _publishVersions(ctx *smapModifier, clone *smapX) error {
+	if !clone.isPrimary(p.si) || clone.SoftVersion != "" || p.settingNewPrimary.Load() {
+		return errSmapNoChange
+	}
+	if !p.primary().setSoftVersion(clone, p.SID()) {
+		return errSmapNoChange
+	}
+	clone.SoftVersion = cmn.Ver5_3
+	clone.Version++
+	// the same completed rebalance still covers this Smap (fast rejoin)
+	ctx.post = func(ctx *smapModifier, clone *smapX) {
+		p.owner.rmd.get().doneSmapVer.CAS(ctx.smap.Version, clone.Version)
+		p.cleanupSoftVers(clone)
+	}
+	return nil
+}
+
+func (m *smapX) checkSoftVersion() error {
+	level := m.SoftVersion
+	if level != "" && (!cos.VersionAtLeast(level, cmn.Ver5_3) || !cos.VersionAtLeast(cmn.VersionAIStore, level)) {
+		return fmt.Errorf("%s: unsupported cluster software level %q (running %s)", m, level, cmn.VersionAIStore)
+	}
+	return nil
+}
+
+// compare compatibility levels independently of the Smap revision
+func (m *smapX) higherSoftVersion(other *smapX) bool {
+	return m.SoftVersion != "" && m.SoftVersion != other.SoftVersion && !cos.VersionAtLeast(other.SoftVersion, m.SoftVersion)
+}
+
+// under the Smap lock:
+// - first publication requires all reports (including maintenance)
+// - startup: stamp compatible reports only; recheckStartup removes known incompatible members
+func (pr *primary) setSoftVersion(clone *smapX, pid string) bool {
+	level := cos.Left(clone.SoftVersion, cmn.Ver5_3)
+	for _, nodes := range []meta.NodeMap{clone.Pmap, clone.Tmap} {
+		for sid, si := range nodes {
+			if sid == pid {
+				continue
+			}
+			ver := pr.nodeVer(si)
+			if cos.VersionAtLeast(ver, level) {
+				si.SoftVersion = ver
+				continue
+			}
+			if clone.SoftVersion == "" {
+				return false
+			}
+			si.SoftVersion = ""
+		}
+	}
+	clone.Primary.SoftVersion = cmn.VersionAIStore
+	return true
+}
+
+// a returning member may be the first to report a level missed during failover.
+// keep our membership and direct reports, never the peer's saved node versions.
+func (c *clupost) restoreSoftVersion() error {
+	p, saved := c.p, c.regReq.Smap
+	if err := c.smap.validateUUID(p.si, saved, c.nsi.StringEx(), cieSmapUUIDJoin); err != nil {
+		return err
+	}
+	if p.primary().startingUp {
+		return nil // see startupWeights
+	}
+	if p.settingNewPrimary.Load() {
+		return newErrJoinUnresolved(c.r, fmt.Errorf("%s: changing primary", p))
+	}
+	if c.smap.UUID != saved.UUID || !saved.isPresent(c.nsi) || !cos.VersionAtLeast(c.nversStr, saved.SoftVersion) {
+		return newErrJoinRejected(c.r, fmt.Errorf("cannot restore software level %s from %s", saved.SoftVersion, c.nsi))
+	}
+
+	clone := c.smap.clone()
+	clone.SoftVersion = saved.SoftVersion
+	// the saved level covers unknown members, but a conflicting direct report takes precedence
+	if err := p.checkMembersVer(clone, apc.SelfJoin, saved.SoftVersion, 0); err != nil {
+		return cmn.NewErrHTTP(c.r, err, http.StatusConflict)
+	}
+	p.primary().setSoftVersion(clone, p.SID())
+	clone.Version = max(clone.Version, saved.Version) + 1
+	if err := p.owner.smap.persist(clone); err != nil {
+		return err
+	}
+	p.owner.smap.put(clone)
+	c.smap, c.restored = clone, clone
+	return nil
+}
+
+// am primary here
+func _warnNodeVer(nsi *meta.Snode, nverStr string, nversParsed cos.Version) {
+	selfVer, ok := cos.ParseVersion(cmn.VersionAIStore)
+	debug.Assert(ok)
+
+	sname := nsi.StringEx()
+	switch {
+	case nversParsed.Major > selfVer.Major || (nversParsed.Major == selfVer.Major && nversParsed.Minor > selfVer.Minor):
+		// TODO: configurable option to fail the join
+		nlog.Errorln(sname, "runs newer version:", nverStr, "[ have:", cmn.VersionAIStore, "]")
+	case nversParsed.Major < selfVer.Major || (nversParsed.Major == selfVer.Major && nversParsed.Minor < selfVer.Minor):
+		// expected during rolling upgrade
+		nlog.Warningln(sname, "runs older version:", nverStr)
+	default:
+		nlog.Warningln(sname, "runs version:", nverStr, "with a different (release candidate) suffix [ have:", cmn.VersionAIStore, "]")
+	}
+}
+
+// node (self) => primary
+func checkPrimVer(sname string, hdr http.Header) error {
+	primVer := hdr.Get(apc.HdrNodeVersion)
+	if !cos.VersionAtLeast(primVer, cmn.MinVerNodeJoin) {
+		return fmt.Errorf("%s: %s node cannot join via primary older than %s: '%s=%s'\n"+uptip,
+			sname, cmn.VersionAIStore, cmn.MinVerNodeJoin, apc.HdrNodeVersion, primVer)
+	}
+	return nil
+}
+
+// check the last reported software version of each member:
+// - minVer == "": same as the primary's; otherwise, at least minVer
+// - skip: pass zero to include every member; nodes in maintenance are version-checked on rejoin (see joinReq)
+func (p *proxy) checkMembersVer(smap *smapX, action, minVer string, skip cos.BitFlags) error {
+	if !smap.isPrimary(p.si) {
+		return newErrNotPrimary(p.si, smap, action)
+	}
+	var (
+		differ  []string
+		unknown []string
+		primary = p.primary()
+		// the cluster level can guarantee a minimum, never an exact build
+		covered = minVer != "" && cos.VersionAtLeast(smap.SoftVersion, minVer)
+	)
+	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for sid, si := range nodes {
+			if sid == p.SID() || si.Flags.IsAnySet(skip) {
+				continue
+			}
+			ver := primary.nodeVer(si)
+			switch {
+			case ver == "":
+				if !covered {
+					unknown = append(unknown, si.StringEx())
+				}
+			case minVer == "" && ver != cmn.VersionAIStore, minVer != "" && !cos.VersionAtLeast(ver, minVer):
+				differ = append(differ, _verTag(si, ver))
+			}
+		}
+	}
+	switch {
+	case len(differ) > 0:
+		for _, name := range unknown {
+			differ = append(differ, name+"(unknown)")
+		}
+		slices.Sort(differ)
+		return &errNodeVersDiffer{si: p.si, action: action, differ: differ}
+	case len(unknown) > 0:
+		slices.Sort(unknown)
+		return cmn.NewErrBusy(membershipTag, action,
+			fmt.Sprintf("node versions not yet known: %v", unknown))
+	}
+	return nil
+}
+
+// new stored-data bucket props: every member must support them (see joinReq)
+// - creating: old == nil
+func (p *proxy) checkBpropsVer(old, nprops *cmn.Bprops, smap *smapX, action string) error {
+	if nprops.Placement != nil && (old == nil || old.Placement == nil) {
+		if err := p.checkMembersVer(smap, action, "" /*same*/, meta.SnodeMaintDecomm); err != nil {
+			return cmn.NewErrHTTP(nil, err, http.StatusConflict)
+		}
+	}
+	if nprops.RateLimit.Backend.OnDemand && (old == nil || !old.RateLimit.Backend.OnDemand) {
+		if err := p.checkMembersVer(smap, action, cmn.Ver5_3, 0); err != nil {
+			return cmn.NewErrHTTP(nil, err, http.StatusConflict)
+		}
+	}
+	return nil
+}
+
+func _verTag(si *meta.Snode, ver string) string {
+	if ver == "" {
+		ver = "unknown"
+	}
+	return si.StringEx() + "(" + ver + ")"
+}
+
+// return the minimum version required to join the cluster in its current state,
+// and what requires it (empty: the join floor)
+// - newest requirement first; a requirement newer than the published level goes above it
+// - fast keepalive, self-join, admin-join, and slow keepalive (see clupost.checkJoinVer)
+func (p *proxy) joinReq(smap *smapX, bmd *bucketMD) (minVer, what string) {
+	if smap.SoftVersion != "" {
+		return smap.SoftVersion, "published software level"
+	}
+	if rl := cmn.GCO.Get().RateLimit; p.owner.config.diskOnDemand.Load() || (rl != nil && rl.Backend.OnDemand) {
+		return cmn.Ver5_3, "backend on-demand rate limiting"
+	}
+	if bmd.minVer == cmn.Ver5_3 {
+		return bmd.minVer, bmd.requiredBy
+	}
+	if smap.weighted {
+		return cmn.Ver5_2, "placement weights"
+	}
+	if bmd.minVer != "" {
+		return bmd.minVer, bmd.requiredBy
+	}
+	return cmn.MinVerNodeJoin, ""
+}
+
+// joining node => primary: admit the node's version given the cluster's current state
+func (c *clupost) checkJoinVer(smap *smapX, bmd *bucketMD) error {
+	if c.nversStr == cmn.VersionAIStore {
+		return nil
+	}
+	minVer, what := c.p.joinReq(smap, bmd)
+	if cos.VersionAtLeast(c.nversStr, minVer) {
+		return nil
+	}
+	if what == "" {
+		return fmt.Errorf("%s: cannot join %s (version %q) "+uptip, c.p, c.nsi.StringEx(), c.nversStr)
+	}
+	return fmt.Errorf("%s: cannot join %s (version %q) - cluster has %s that requires version %s or later",
+		c.p, c.nsi.StringEx(), c.nversStr, what, minVer)
+}

@@ -78,9 +78,10 @@ type (
 		Ext          any     `json:"ext,omitempty"`
 		Pmap         NodeMap `json:"pmap"` // [pid => Snode]
 		Primary      *Snode  `json:"proxy_si"`
-		Tmap         NodeMap `json:"tmap"`          // [tid => Snode]
-		UUID         string  `json:"uuid"`          // is assigned once at creation time, never changes
-		CreationTime string  `json:"creation_time"` // UTC creation timestamp, cos.DateTimeSec
+		Tmap         NodeMap `json:"tmap"`                   // [tid => Snode]
+		UUID         string  `json:"uuid"`                   // is assigned once at creation time, never changes
+		SoftVersion  string  `json:"soft_version,omitempty"` // persisted cluster compatibility level (major.minor)
+		CreationTime string  `json:"creation_time"`          // UTC creation timestamp, cos.DateTimeSec
 		Version      int64   `json:"version,string"`
 	}
 )

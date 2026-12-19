@@ -23,6 +23,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/tools/tassert"
 )
 
@@ -501,16 +502,20 @@ func placementTestSmap() *smapX {
 }
 
 func plTestProxy() *proxy {
-	p := &proxy{prim: &primary{}}
+	p := &proxy{}
+	p.iniPrimaryState()
+	p.owner.config = &configOwner{}
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	p.owner.bmd.put(newBucketMD())
 	p.si = &meta.Snode{}
 	p.si.Init("p1234567", apc.Proxy, nil)
 	return p
 }
 
 func plSetVersions(p *proxy, versions map[string]string) {
-	p.prim.reg.nodeVersions.Clear()
+	p.iniPrimaryState()
 	for sid, ver := range versions {
-		p.prim.reg.nodeVersions.Store(sid, ver)
+		p.prim.reg.softVers.Load().Store(sid, &nodeReport{ver: ver})
 	}
 }
 
@@ -732,25 +737,28 @@ func TestMustRebalanceJoin(t *testing.T) {
 
 func TestPlacementVersionGate(t *testing.T) {
 	m := placementTestSmap()
-	p := &proxy{prim: &primary{}}
+	p := plTestProxy()
 	p.si = m.Primary
 
-	if err := p.checkPlacementVer(m, apc.ActSetPlacementWeights); err == nil || !cmn.IsErrBusy(err) {
+	if err := p.checkMembersVer(m, apc.ActSetPlacementWeights, "", meta.SnodeMaintDecomm); err == nil || !cmn.IsErrBusy(err) {
 		t.Fatalf("expected busy (unknown versions), got %v", err)
 	}
 	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: cmn.VersionAIStore, "t-gone": "5.0"})
-	if err := p.checkPlacementVer(m, apc.ActSetPlacementWeights); err != nil {
+	if err := p.checkMembersVer(m, apc.ActSetPlacementWeights, "", meta.SnodeMaintDecomm); err != nil {
 		t.Fatal(err)
 	}
-	p.prim.reg.nodeVersions.Store(plT2, "5.0")
-	if err := p.checkPlacementVer(m, apc.ActSetPlacementWeights); err == nil || cmn.IsErrBusy(err) || !strings.Contains(err.Error(), plT2) {
+	p.prim.reg.softVers.Load().Store(plT2, &nodeReport{ver: "5.0"})
+	if err := p.checkMembersVer(m, apc.ActSetPlacementWeights, "", meta.SnodeMaintDecomm); err == nil || cmn.IsErrBusy(err) || !strings.Contains(err.Error(), plT2) {
 		t.Fatalf("expected version mismatch for %s, got %v", plT2, err)
 	}
 	// maintenance: version-checked on rejoin
 	maint := m.clone()
 	maint.Tmap[plT2].Flags = meta.SnodeMaint
-	p.prim.reg.nodeVersions.Delete(plT2)
-	if err := p.checkPlacementVer(maint, apc.ActSetPlacementWeights); err != nil {
+	p.prim.reg.softVers.Load().Delete(plT2)
+	if err := p.checkMembersVer(maint, "all members", "", 0); !cmn.IsErrBusy(err) {
+		t.Fatalf("expected unknown maintenance node, got %v", err)
+	}
+	if err := p.checkMembersVer(maint, apc.ActSetPlacementWeights, "", meta.SnodeMaintDecomm); err != nil {
 		t.Fatalf("maintenance target must not block: %v", err)
 	}
 
@@ -763,6 +771,8 @@ func TestPlacementVersionGate(t *testing.T) {
 		nsi      = &meta.Snode{}
 	)
 	nsi.Init("t-new", apc.Target, nil)
+	newSmapOwner(cmn.GCO.Get(), false).put(weighted)
+	newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache).put(override)
 	for _, test := range []struct {
 		smap *smapX
 		bmd  *bucketMD
@@ -776,13 +786,798 @@ func TestPlacementVersionGate(t *testing.T) {
 		{weighted, plain, "", false},
 		{m, override, "5.2.rc1", true},
 		{m, override, "5.1", false},
+		{m, plain, "4.9", false},
+		{m, plain, "", false},
 	} {
 		c := &clupost{p: p, nsi: nsi, nversStr: test.ver}
-		err := c.checkJoinPlacement(test.smap, test.bmd)
+		err := c.checkJoinVer(test.smap, test.bmd)
 		if (err == nil) != test.ok {
 			t.Fatalf("join %q (weighted=%t, bmd=%v): expected ok=%t, got %v",
 				test.ver, test.smap.IsWeighted(), test.bmd, test.ok, err)
 		}
+	}
+}
+
+func TestSoftVersionFirstReport(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	si := m.Tmap[plT1]
+	versions := p.prim.reg.softVers.Load()
+
+	// a join wins between the miss and insertion
+	p.noteNodeVersion(si, cmn.VersionAIStore, cos.Version{})
+	for _, ver := range []string{"5.2", "invalid"} {
+		if noteFirstKaliveVer(versions, si, ver) || p.prim.nodeVer(si) != cmn.VersionAIStore {
+			t.Fatalf("late %q report replaced or deleted a newer observation", ver)
+		}
+	}
+
+	// a delayed first report belongs to the previous term
+	versions.Delete(si.ID())
+	p.iniPrimaryState()
+	p.noteNodeVersion(si, cmn.VersionAIStore, cos.Version{})
+	noteFirstKaliveVer(versions, si, "5.2")
+	if got := p.prim.nodeVer(si); got != cmn.VersionAIStore {
+		t.Fatalf("previous term changed the current report to %q", got)
+	}
+}
+
+func TestSoftVersionVote(t *testing.T) {
+	m := placementTestSmap()
+	next := newSnode("p9999999", apc.Proxy)
+	m.addProxy(next)
+	candidate := m.clone()
+	m.SoftVersion = cmn.Ver5_3
+	m.Version++
+	h := &htrun{}
+	h.si = m.Tmap[plT1]
+	h.owner.smap = newSmapOwner(cmn.GCO.Get(), true)
+	h.owner.smap.put(m)
+	h.keepalive = &talive{keepalive: keepalive{hb: newHB(time.Second)}}
+
+	// same network identity permits an older revision only at the same level
+	for _, test := range []struct{ level, want string }{
+		{"", voteHigherLevel}, {cmn.Ver5_3, VoteYes},
+	} {
+		candidate.SoftVersion = test.level
+		msg := VoteMessage{Record: VoteRecord{Smap: candidate, Candidate: next.ID(), Primary: m.Primary.ID()}}
+		r := httptest.NewRequest(http.MethodGet, apc.URLPathVoteProxy.S, bytes.NewReader(cos.MustMarshal(msg)))
+		w := httptest.NewRecorder()
+		h.httpgetvote(w, r, m)
+		if w.Code != http.StatusOK || w.Body.String() != test.want {
+			t.Fatalf("level %q: got %d %q, expected %q", test.level, w.Code, w.Body.String(), test.want)
+		}
+	}
+
+	// a single higher level overrides a majority, an ordinary no does not
+	p := plTestProxy()
+	p.si = next
+	votes := sliceResults{
+		{si: m.Tmap[plT1], bytes: []byte(VoteYes)},
+		{si: m.Tmap[plT2], bytes: []byte(VoteYes)},
+		{si: newSnode("t9999999", apc.Target), bytes: []byte(voteHigherLevel)},
+	}
+	if won, _ := p.tallyVotes(votes); won {
+		t.Fatal("elected a candidate missing the published level")
+	}
+	votes[2].bytes = []byte(VoteNo)
+	if won, _ := p.tallyVotes(votes); !won {
+		t.Fatal("ordinary no overrode a majority")
+	}
+}
+
+func TestSoftVersionStartupAdmission(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	cfg := cmn.GCO.Clone()
+	cfg.ConfigDir = t.TempDir()
+	p.owner.smap = newSmapOwner(cfg, false)
+	p.owner.smap.put(m)
+	p.owner.bmd = newBMDOwnerPrx(cfg, &p.pagecache)
+	old := placementTestBMD(false)
+	old.UUID, old.Version = m.UUID, 10
+	p.owner.bmd.put(old)
+	c := &clupost{p: p, nsi: m.Tmap[plT1], nversStr: "5.2"}
+	if err := c.checkJoinVer(m, old); err != nil {
+		t.Fatal(err)
+	}
+	plSetVersions(p, map[string]string{plT1: "5.2", plT2: cmn.VersionAIStore})
+
+	// t2 supplies a newer BMD after t1 has joined
+	bmd := newBucketMD()
+	bmd.UUID, bmd.Version = m.UUID, old.Version+1
+	props := &cmn.Bprops{}
+	props.RateLimit.Backend.OnDemand = true
+	bmd.Add(meta.NewBck("bpl", apc.AIS, cmn.NsGlobal, props))
+	p.prim.reg.pool = nodeRegPool{{SI: c.nsi}, {SI: m.Tmap[plT2], BMD: bmd}}
+	before, after := cluMeta{Smap: m, BMD: old}, cluMeta{}
+	p.owner.smap.mu.Lock()
+	defer p.owner.smap.mu.Unlock()
+	got := p.regpoolMaxVer(&before, &after, false)
+	if after.BMD != bmd || got.GetNode(plT1) != nil || got.GetNode(plT2) == nil || got.Version <= m.Version || m.GetNode(plT1) == nil {
+		t.Fatal("first metasync must exclude the incompatible join without modifying the original Smap")
+	}
+
+	// discovery can also raise the requirement via cluster config
+	p.owner.bmd.put(old)
+	p.owner.config.diskOnDemand.Store(true)
+	if got, _ := p.startupWeights(m); got.GetNode(plT1) != nil || got.GetNode(plT2) == nil {
+		t.Fatal("missed recovered on-demand config before final metasync")
+	}
+}
+
+func TestSoftVersionHousekeeping(t *testing.T) {
+	const startup = time.Minute
+	config := cmn.GCO.BeginUpdate()
+	saved := config.Timeout.Startup
+	config.Timeout.Startup = cos.Duration(startup)
+	cmn.GCO.CommitUpdate(config)
+	t.Cleanup(func() {
+		config := cmn.GCO.BeginUpdate()
+		config.Timeout.Startup = saved
+		cmn.GCO.CommitUpdate(config)
+	})
+
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.smap.put(m)
+	p.owner.rmd = &rmdOwner{}
+	now := mono.NanoTime()
+	h := &softVersionHK{p: p, retry: startup}
+	check := func(want time.Duration) {
+		t.Helper()
+		if got := h.housekeep(now); got != want {
+			t.Fatalf("expected interval %v, got %v", want, got)
+		}
+	}
+
+	check(startup) // cluster not started
+	p.startup.cluster.Store(now)
+	now += int64(startup / 2)
+	check(startup / 2)
+	now += int64(startup / 2)
+	p.owner.rmd.starting.Store(true)
+	check(startup)
+	p.owner.rmd.starting.Store(false)
+	check(2 * startup) // unknown versions
+	plSetVersions(p, map[string]string{plT1: "5.3", plT2: "5.2"})
+	for _, d := range []time.Duration{4 * startup, 8 * startup, 16 * startup, 32 * startup, time.Hour, time.Hour} {
+		check(d) // mixed cluster
+	}
+
+	// a callback already in flight must stop on demotion
+	p.si = newSnode("p8765432", apc.Proxy)
+	p.prim = nil
+	check(hk.UnregInterval)
+	p.si = m.Primary
+	next := m.clone()
+	next.SoftVersion = cmn.Ver5_3
+	next.Tmap[plT1].SoftVersion, next.Tmap[plT2].SoftVersion = cmn.VersionAIStore, cmn.VersionAIStore
+	p.owner.smap.put(next)
+	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: "5.4"})
+	check(time.Hour) // published but still mixed
+	p.noteNodeVersion(next.Tmap[plT2], cmn.VersionAIStore, cos.Version{})
+	check(hk.UnregInterval)
+	if p.prim.reg.softVers.Load() != nil {
+		t.Fatal("retained reports after convergence")
+	}
+}
+
+func TestSoftVersionAdmin(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	m.Tmap[plT2].Flags = meta.SnodeMaint
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.smap.put(m)
+	plSetVersions(p, map[string]string{plT1: "5.3"})
+	r := httptest.NewRequest(http.MethodPut, apc.URLPathClu.S, http.NoBody)
+	for _, ver := range []string{"", "5.2"} {
+		if ver != "" {
+			p.prim.reg.softVers.Load().Store(plT2, &nodeReport{ver: ver})
+		}
+		got := p.softVersions(m)
+		if got.Level != "" || len(got.Nodes) != m.Count() || got.Nodes[p.si.Name()] != cmn.VersionAIStore ||
+			got.Nodes[meta.Tname(plT1)] != "5.3" || got.Nodes[meta.Tname(plT2)] != ver {
+			t.Fatalf("unexpected observations: %+v", got)
+		}
+		w := httptest.NewRecorder()
+		p.forceSoftVersion(w, r)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), plT2) || p.owner.smap.get() != m {
+			t.Fatalf("maintenance member %q: %d %s", ver, w.Code, w.Body)
+		}
+	}
+
+	// published: read the Smap, fall back to observations for unstamped entries
+	cur := m.clone()
+	cur.SoftVersion = cmn.Ver5_3
+	cur.Primary.SoftVersion = cmn.VersionAIStore
+	cur.Tmap[plT1].SoftVersion = "5.3.rc2"
+	p.owner.smap.put(cur)
+	p.metasyncer = &metasyncer{p: p, workCh: make(chan revsReq)}
+	for _, failed := range []int32{1, -1, 0} {
+		go func() {
+			req := <-p.metasyncer.workCh
+			if failed >= 0 { // -1: drained on demotion
+				req.failedCnt.Store(failed)
+			}
+			req.wg.Done()
+		}()
+		w := httptest.NewRecorder()
+		p.forceSoftVersion(w, r)
+		if want := cos.Ternary(failed == 0, http.StatusOK, http.StatusServiceUnavailable); w.Code != want {
+			t.Fatalf("failed %d: got %d, want %d", failed, w.Code, want)
+		}
+	}
+	got := p.softVersions(cur)
+	if p.owner.smap.get() != cur || got.Level != cmn.Ver5_3 ||
+		got.Nodes[meta.Tname(plT1)] != "5.3.rc2" || got.Nodes[meta.Tname(plT2)] != "5.2" {
+		t.Fatalf("published: %+v", got)
+	}
+}
+
+func TestPublishSoftVersions(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	other := newSnode("p8765432", apc.Proxy)
+	m.addProxy(other)
+	m.Tmap[plT2].Flags = meta.SnodeMaint
+	config := cmn.GCO.Clone()
+	config.ConfigDir = t.TempDir()
+	owner := newSmapOwner(config, false)
+	owner.put(m)
+	p.owner.smap = owner
+	p.owner.bmd = newBMDOwnerPrx(config, &p.pagecache)
+	p.owner.bmd.put(placementTestBMD(false))
+	p.owner.rmd = &rmdOwner{}
+	rmd := &rebMD{}
+	rmd.doneSmapVer.Store(m.Version)
+	p.owner.rmd.put(rmd)
+	ctx := &smapModifier{pre: p._publishVersions}
+
+	plSetVersions(p, map[string]string{plT1: "5.3", other.ID(): "5.3.rc2"})
+	for _, ver := range []string{"", "5.2"} {
+		if ver != "" {
+			p.prim.reg.softVers.Load().Store(plT2, &nodeReport{ver: ver})
+		}
+		if err := owner.modify(ctx); err != errSmapNoChange || owner.get() != m {
+			t.Fatalf("maintenance member %q: %v", ver, err)
+		}
+		if bytes.Contains(cos.MustMarshal(m), []byte("soft_version")) {
+			t.Fatal("partial publication")
+		}
+	}
+
+	// an older join admitted before publication must fail at commit
+	c := &clupost{p: p, nsi: other, smap: m, nversStr: "5.2"}
+	if err := c.checkJoinVer(m, p.owner.bmd.get()); err != nil {
+		t.Fatal(err)
+	}
+	p.prim.reg.softVers.Load().Store(plT2, &nodeReport{ver: "5.3.rc1"})
+	p.si = other
+	if err := owner.modify(ctx); err != errSmapNoChange || owner.get() != m {
+		t.Fatal("published after losing primary role")
+	}
+	p.si = m.Primary
+	if err := owner.modify(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cur := owner.get()
+	if cur.Version != m.Version+1 || cur.SoftVersion != cmn.Ver5_3 || cur.Primary.SoftVersion != cmn.VersionAIStore ||
+		cur.GetProxy(other.ID()).SoftVersion != "5.3.rc2" || cur.GetTarget(plT1).SoftVersion != "5.3" ||
+		cur.GetTarget(plT2).SoftVersion != "5.3.rc1" || m.Primary.SoftVersion != "" {
+		t.Fatalf("unexpected Smap: %s", cos.MustMarshal(cur))
+	}
+	if p.prim.reg.softVers.Load() == nil {
+		t.Fatal("cleaned up reports while builds still differ")
+	}
+	if rmd.doneSmapVer.Load() != cur.Version {
+		t.Fatal("version publication invalidated fast rejoin")
+	}
+	if err := owner.modify(ctx); err != errSmapNoChange || owner.get() != cur {
+		t.Fatal("published twice")
+	}
+	if err := c.recheckJoin(cur); err == nil {
+		t.Fatal("stale admission accepted")
+	}
+
+	// restart, then elect the other proxy with no observations
+	loaded, err := _loadSmap(owner.fpath)
+	if err != nil || loaded.SoftVersion != cmn.Ver5_3 || p.startupSelf(loaded).SoftVersion != cmn.VersionAIStore {
+		t.Fatalf("lost persisted join floor: %v", err)
+	}
+	if loaded.Primary.SoftVersion != cmn.VersionAIStore || loaded.GetTarget(plT2).SoftVersion != "5.3.rc1" {
+		t.Fatal("expected ordinary Smap serialization")
+	}
+	boot, reliable := p.loadSmap()
+	if !reliable || boot.SoftVersion != loaded.SoftVersion || boot.Primary.SoftVersion != "" ||
+		boot.GetProxy(p.SID()).SoftVersion != "" || boot.GetProxy(other.ID()).SoftVersion != "" ||
+		boot.GetTarget(plT2).SoftVersion != "" {
+		t.Fatal("expected only the cluster level after restart")
+	}
+	payload := msPayload{revsSmapTag: cur.marshal()}
+	defer cur._free()
+	wire, _, err := p.extractSmap(payload, "test", true)
+	if err != nil || wire.SoftVersion != loaded.SoftVersion || wire.Primary.SoftVersion != cmn.VersionAIStore ||
+		wire.GetProxy(other.ID()).SoftVersion != "5.3.rc2" || wire.GetTarget(plT2).SoftVersion != "5.3.rc1" {
+		t.Fatalf("lost node versions in metasync: %v", err)
+	}
+	p.iniPrimaryState()
+	recovered := m.clone()
+	p.mergeSoftVersions(recovered, loaded)
+	if recovered.SoftVersion != loaded.SoftVersion || recovered.Primary.SoftVersion == "" || recovered.GetTarget(plT2).SoftVersion != "" {
+		t.Fatal("expected the persisted level but no target reports")
+	}
+	next := loaded.clone()
+	p.si = next.GetProxy(other.ID())
+	p.si.SoftVersion = "" // elected before reporting to the previous primary
+	if err := p._becomePre(&smapModifier{smap: loaded}, next); err != nil {
+		t.Fatal(err)
+	}
+	if next.SoftVersion != cmn.Ver5_3 || next.Primary.SoftVersion != cmn.VersionAIStore {
+		t.Fatal("lost the join floor on election")
+	}
+	if err := c.checkJoinVer(next, p.owner.bmd.get()); err == nil {
+		t.Fatal("new primary admitted 5.2 before first keepalive")
+	}
+	c.nsi = newSnode("t3333333", apc.Target)
+	c.nsi.SoftVersion, c.nversStr = "6.0", "5.3.rc2"
+	c.putNode(next)
+	if next.GetTarget(c.nsi.ID()).SoftVersion != c.nversStr {
+		t.Fatal("did not stamp the admitted version")
+	}
+	c.nsi = c.nsi.Clone()
+	mixed := m.clone()
+	c.putNode(mixed)
+	if mixed.GetTarget(c.nsi.ID()).SoftVersion != "" {
+		t.Fatal("forwarded a node-supplied version during upgrade")
+	}
+}
+
+func TestSoftVersionCleanup(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.rmd = &rmdOwner{}
+	p.owner.rmd.put(&rebMD{})
+	m.Tmap[plT2].Flags = meta.SnodeMaint
+	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: cmn.VersionAIStore})
+	reports := p.prim.reg.softVers.Load()
+	ctx := &smapModifier{smap: m}
+	cur := m.clone()
+	if err := p._publishVersions(ctx, cur); err != nil || p.prim.reg.softVers.Load() == nil {
+		t.Fatalf("expected to track until commit: %v", err)
+	}
+	p.owner.smap.put(cur)
+	ctx.post(ctx, cur)
+	if p.prim.reg.softVers.Load() != nil {
+		t.Fatal("retained reports after publication")
+	}
+	if _, ok := reports.Load(plT1); ok {
+		t.Fatal("detached reports not cleared")
+	}
+	if err := p.checkMembersVer(cur, "exact", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	si := cur.Tmap[plT1]
+	r := &http.Request{Header: http.Header{apc.HdrNodeVersion: []string{cmn.VersionAIStore}}}
+	if !p.fastKaliveVer(r, si, cur) {
+		t.Fatal("expected same-version fast keepalive")
+	}
+	r.Header.Set(apc.HdrNodeVersion, "5.4")
+	if p.fastKaliveVer(r, si, cur) {
+		t.Fatal("changed version bypassed admission")
+	}
+	c := &clupost{p: p, smap: cur, nsi: si, nversStr: "5.2"}
+	c.noteRejectedVer()
+	c.nversStr = cmn.VersionAIStore
+	c.noteVersion()
+	if p.prim.reg.softVers.Load() != nil {
+		t.Fatal("restarted tracking without an admitted mixed join")
+	}
+	c.nversStr = "5.4"
+	c.nversParsed, _ = cos.ParseVersion(c.nversStr)
+	c.noteVersion()
+	if p.prim.nodeVer(si) != "5.4" || p.checkMembersVer(cur, "exact", "", 0) == nil {
+		t.Fatal("missed a later mixed join")
+	}
+	p.iniPrimaryState()
+	p.noteNodeVersion(si, cmn.VersionAIStore, cos.Version{})
+	if p.cleanupSoftVers(cur) {
+		t.Fatal("trusted a previous term's maintenance report")
+	}
+	p.noteNodeVersion(cur.Tmap[plT2], cmn.VersionAIStore, cos.Version{})
+	if !p.cleanupSoftVers(cur) {
+		t.Fatal("expected cleanup after fresh reports")
+	}
+}
+
+func TestSoftVersionStartupFloor(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	p.owner.bmd.put(newBucketMD())
+	older := m.clone()
+	older.SoftVersion = cmn.Ver5_3
+	m.Version++
+	owner := newSmapOwner(cmn.GCO.Get(), false)
+	owner.put(older)
+	if err := owner.synchronize(p.si, m, nil, p.htrun.smapUpdatedCB); err == nil || owner.get() != older {
+		t.Fatal("accepted a newer revision with a lower cluster level")
+	}
+	for _, level := range []string{"5.2", "999.0", "invalid"} {
+		bad := m.clone()
+		bad.SoftVersion = level
+		if err := bad.validate(); err == nil {
+			t.Fatalf("accepted unsupported level %q", level)
+		}
+	}
+	for _, winner := range []*smapX{maxStartupSmap(m, older), maxStartupSmap(older, m)} {
+		if winner.SoftVersion != older.SoftVersion || winner.Version != m.Version || m.SoftVersion != "" {
+			t.Fatal("lost earlier publication or modified the original")
+		}
+		plSetVersions(p, map[string]string{plT1: "5.2"})
+		p.mergeSoftVersions(winner, m)
+		if tsi := winner.GetTarget(plT1); tsi == nil || tsi.SoftVersion != "" {
+			t.Fatal("must stamp compatible reports only (removal is recheckStartup's)")
+		}
+		// removal bumps the version (delTarget/delProxy): the result may follow an earlier startup metasync
+		rechecked, _ := p.recheckStartup(winner)
+		if rechecked.GetTarget(plT1) != nil || rechecked.GetTarget(plT2) == nil || rechecked.Version <= winner.Version {
+			t.Fatal("must exclude only the known incompatible join, under a newer Smap version")
+		}
+	}
+}
+
+func TestSoftVersionObservations(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	si := m.Tmap[plT1]
+	si.SoftVersion = cmn.VersionAIStore
+	plSetVersions(p, map[string]string{plT2: cmn.VersionAIStore})
+	if err := p._publishVersions(&smapModifier{smap: m}, m.clone()); err != errSmapNoChange {
+		t.Fatal("published based on a saved report")
+	}
+	m.SoftVersion = cmn.Ver5_3
+	if err := p.checkMembersVer(m, "minimum", cmn.Ver5_3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.checkMembersVer(m, "exact", "", 0); !cmn.IsErrBusy(err) {
+		t.Fatal("saved report satisfied an exact match")
+	}
+	si.SoftVersion = "5.1"
+	clone := m.clone()
+	p.mergeSoftVersions(clone, m)
+	if checked, _ := p.recheckStartup(clone); checked.GetTarget(plT1) == nil {
+		t.Fatal("removed a member based on its saved version")
+	}
+	p.noteNodeVersion(si, cmn.VersionAIStore, cos.Version{})
+	if err := p.checkMembersVer(m, "exact", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	si.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
+	si.SoftVersion = cmn.VersionAIStore
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.smap.put(m)
+	r := &http.Request{Header: http.Header{apc.HdrNodeVersion: []string{cmn.VersionAIStore}}}
+	if !p.fastKaliveVer(r, si, m) {
+		t.Fatal("expected unchanged version")
+	}
+	if err := p.checkMembersVer(m, "exact", "", 0); !cmn.IsErrBusy(err) {
+		t.Fatal("used a previous incarnation's report")
+	}
+	if !p.fastKaliveVer(r, si, m) || p.prim.nodeVer(si) != cmn.VersionAIStore {
+		t.Fatal("did not refresh the discarded report")
+	}
+}
+
+func TestSoftVersionAfterFailover(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	config := cmn.GCO.Clone()
+	config.ConfigDir = t.TempDir()
+	p.owner.smap = newSmapOwner(config, false)
+	p.owner.smap.put(m)
+	p.owner.rmd = &rmdOwner{}
+	p.startup.cluster.Store(1)
+	p.startup.node.Store(1)
+	saved := m.clone()
+	saved.Version--
+	saved.SoftVersion = cmn.Ver5_3
+	saved.Tmap[plT2].SoftVersion = "5.3.rc2"
+	if err := p.owner.smap.synchronize(p.si, saved, nil, nil); err == nil || isErrDowngrade(err) {
+		t.Fatalf("acknowledged a level we cannot install: %v", err)
+	}
+	c := &clupost{p: p, config: config, apiOp: apc.SelfJoin, nsi: m.Tmap[plT1].Clone(),
+		nversStr: cmn.VersionAIStore, regReq: cluMeta{Smap: saved},
+		r: httptest.NewRequest(http.MethodPost, "/", http.NoBody), w: httptest.NewRecorder()}
+	join := func() error {
+		p.owner.smap.mu.Lock()
+		defer p.owner.smap.mu.Unlock()
+		_, _, err := c.joinKalive()
+		return err
+	}
+	saved.UUID = cos.GenUUID()
+	if err := join(); err == nil || p.owner.smap.get() != m {
+		t.Fatal("accepted another cluster's level")
+	}
+	saved.UUID = m.UUID
+	plSetVersions(p, map[string]string{plT2: "5.2"})
+	if err := join(); err == nil || p.owner.smap.get() != m {
+		t.Fatal("published to an incompatible member")
+	}
+	// a late registration during discovery must survive the startup recheck
+	p.prim.reg.pool = nodeRegPool{{Smap: saved}}
+	boot, _ := p.startupWeights(m)
+	if boot.SoftVersion != cmn.Ver5_3 || boot.GetTarget(plT2) != nil || m.SoftVersion != "" {
+		t.Fatal("lost the late level or retained a known old member")
+	}
+	p.prim.reg.pool = nil
+	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore})
+	if err := join(); err != nil {
+		t.Fatal(err)
+	}
+	cur := p.owner.smap.get()
+	if c.restored != cur || cur.Version != m.Version+1 || cur.SoftVersion != cmn.Ver5_3 ||
+		cur.GetTarget(plT2).SoftVersion != "" || m.SoftVersion != "" {
+		t.Fatalf("unexpected recovery: %s", cos.MustMarshal(cur))
+	}
+	loaded, err := _loadSmap(p.owner.smap.fpath)
+	if err != nil || loaded.SoftVersion != cmn.Ver5_3 {
+		t.Fatalf("missing persisted level: %v", err)
+	}
+	c.nversStr = "5.2"
+	if err := join(); err == nil {
+		t.Fatal("accepted an old version after recovery")
+	}
+}
+
+func TestSoftVersionLateJoin(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.startup.node.Store(1)
+	p.prim.startingUp = true
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
+	config := cmn.GCO.Get()
+	p.owner.rmd = &rmdOwner{}
+	p.owner.smap = newSmapOwner(config, false)
+	p.owner.bmd = newBMDOwnerPrx(config, &p.pagecache)
+	p.owner.bmd.put(placementTestBMD(false))
+
+	// the other Smap records the previous incarnation of t1
+	si := m.Tmap[plT1]
+	si.PubNet.Init("http", "127.0.0.1", "9080")
+	si.ControlNet, si.DataNet = si.PubNet, si.PubNet
+	other := m.clone()
+	other.SoftVersion = cmn.Ver5_3
+	other.Primary.SoftVersion = cmn.VersionAIStore
+	other.Tmap[plT1].SoftVersion = "5.3.rc1"
+	other.Tmap[plT2].SoftVersion = "5.3.rc2"
+	si.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
+	p.mergeSoftVersions(m, other)
+	if m.Primary.SoftVersion == "" || si.SoftVersion != "" || m.Tmap[plT2].SoftVersion != "" {
+		t.Fatalf("unexpected versions after merge: %s", cos.MustMarshal(m))
+	}
+	c := &clupost{p: p, config: config, nsi: si.Clone(), nversStr: "5.2"}
+	if err := c.checkJoinVer(m, p.owner.bmd.get()); err == nil {
+		t.Fatal("admitted 5.2 after merge")
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+	r.Header.Set(apc.HdrNodeVersion, cmn.VersionAIStore)
+	if p.fastKaliveVer(r, si, m) {
+		t.Fatal("missing version must force slow keepalive")
+	}
+
+	// same net-info and key, no restart flag
+	for _, op := range []string{apc.SelfJoin, apc.Keepalive} {
+		p.owner.smap.put(m)
+		c := &clupost{p: p, config: config, apiOp: op, nsi: si.Clone(), nversStr: cmn.VersionAIStore,
+			r: r, w: httptest.NewRecorder()}
+		p.owner.smap.mu.Lock()
+		_, added, err := c.joinKalive()
+		p.owner.smap.mu.Unlock()
+		cur := p.owner.smap.get()
+		if err != nil || !added || cur.Tmap[plT1].SoftVersion != cmn.VersionAIStore || si.SoftVersion != "" {
+			t.Fatalf("%s: expected late version update, got %s, err %v", op, cos.MustMarshal(cur), err)
+		}
+		if !p.fastKaliveVer(r, cur.Tmap[plT1], cur) {
+			t.Fatal("expected fast keepalive after update")
+		}
+	}
+}
+
+func TestRecheckJoinBMD(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	bmd := placementTestBMD(false)
+	p.owner.bmd.put(bmd)
+	c := &clupost{p: p, smap: m, nsi: m.GetTarget(plT1), nversStr: "5.2"}
+	for _, on := range []bool{false, true, false} {
+		clone := bmd.clone()
+		props := &cmn.Bprops{}
+		props.RateLimit.Backend.OnDemand = on
+		clone.add(meta.NewBck("rl", apc.AIS, cmn.NsGlobal), props)
+		p.owner.bmd.put(clone)
+		if err := c.recheckJoin(m); (err != nil) != on {
+			t.Fatalf("on-demand=%t: %v", on, err)
+		}
+	}
+}
+
+func TestPublishedJoinReq(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	bo := newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	so := newSmapOwner(cmn.GCO.Get(), false)
+	check := func(ver, what string) {
+		t.Helper()
+		got, why := p.joinReq(so.get(), bo.get())
+		if got != ver || why != what {
+			t.Fatalf("expected %s (%s), got %s (%s)", ver, what, got, why)
+		}
+	}
+
+	m.Tmap[plT1].SetPlacementWeight(1)
+	so.put(m)
+	bmd := placementTestBMD(true)
+	bck := meta.NewBck("rl", apc.AIS, cmn.NsGlobal)
+	props := &cmn.Bprops{}
+	props.RateLimit.Backend.OnDemand = true
+	bmd.add(bck, props)
+	bo.put(bmd)
+	check(cmn.Ver5_3, "bucket ais://rl backend on-demand rate limiting")
+
+	clone := bmd.clone()
+	both := *props
+	both.Placement = &cmn.PlacementConf{Weighting: cmn.WeightingUniform}
+	clone.set(bck, &both)
+	bo.put(clone)
+	check(cmn.Ver5_3, "bucket ais://rl backend on-demand rate limiting")
+
+	clone = clone.clone()
+	clone.set(bck, &cmn.Bprops{})
+	bo.put(clone)
+	check(cmn.Ver5_2, "placement weights")
+	plain := m.clone()
+	plain.Tmap[plT1].Placement = nil
+	plain.Version++
+	so.put(plain)
+	check(cmn.Ver5_2, "bucket ais://bpl placement override")
+
+	clone = clone.clone()
+	clone.del(meta.NewBck("bpl", apc.AIS, cmn.NsGlobal))
+	bo.put(clone)
+	check(cmn.MinVerNodeJoin, "")
+	if bmd.minVer != cmn.Ver5_3 || !m.weighted {
+		t.Fatal("published snapshot changed")
+	}
+}
+
+// enabling backend on-demand rate limiting requires every member to support it
+func TestBackendOnDemandVer(t *testing.T) {
+	m := placementTestSmap()
+	p := plTestProxy()
+	p.si = m.Primary
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.smap.smap.Store(m)
+
+	var (
+		off, on  = &cmn.Bprops{}, &cmn.Bprops{}
+		config   = &globalConfig{}
+		toUpdate = &cmn.ConfigToSet{RateLimit: &cmn.RateLimitConfToSet{Backend: &cmn.AdaptiveToSet{OnDemand: apc.Ptr(true)}}}
+	)
+	on.RateLimit.Backend.OnDemand = true
+
+	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: "5.2"})
+	if err := p.checkBpropsVer(off, on, m, apc.ActSetBprops); err == nil {
+		t.Fatal("expected pre-5.3 member to block bucket on-demand")
+	}
+	if err := p.checkBpropsVer(nil, on, m, apc.ActCreateBck); err == nil {
+		t.Fatal("expected pre-5.3 member to block bucket creation with on-demand")
+	}
+	if err := p.checkBpropsVer(on, on, m, apc.ActSetBprops); err != nil {
+		t.Fatalf("already enabled: %v", err)
+	}
+	if _, err := _setConfPre(&configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}, gate: p}, config); err == nil {
+		t.Fatal("expected pre-5.3 member to block cluster on-demand")
+	}
+
+	// the placement check alone skips this maintenance member
+	m.Tmap[plT2].Flags = meta.SnodeMaint
+	on.Placement = &cmn.PlacementConf{Weighting: cmn.WeightingUniform}
+	if err := p.checkBpropsVer(nil, on, m, apc.ActCreateBck); err == nil {
+		t.Fatal("maintenance member accepted with both placement and on-demand")
+	}
+	if _, err := _setConfPre(&configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}, gate: p}, config); err == nil {
+		t.Fatal("maintenance member accepted with on-demand config")
+	}
+	on.Placement = nil
+
+	plSetVersions(p, map[string]string{plT1: "5.3", plT2: "5.3.rc2"})
+	if err := p.checkBpropsVer(off, on, m, apc.ActSetBprops); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := _setConfPre(&configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}, gate: p}, config); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// a transient disable masks the persisted value exchanged at join and after promotion
+func TestOnDemandPersistedJoin(t *testing.T) {
+	m, bmd := placementTestSmap(), placementTestBMD(false)
+	p := plTestProxy()
+	p.si = m.Primary
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	p.owner.bmd.put(bmd)
+	cfg := cmn.GCO.Clone()
+	cfg.ConfigDir = t.TempDir()
+	p.owner.config = newConfigOwner(cfg)
+	c := clupost{p: p, smap: m, bmd: bmd, nsi: m.Tmap[plT2], nversStr: "5.2"}
+	if err := c.checkJoinVer(m, bmd); err != nil {
+		t.Fatal(err)
+	}
+
+	saved := &globalConfig{ClusterConfig: cfg.ClusterConfig}
+	rl := *saved.RateLimit
+	rl.Backend.OnDemand = true
+	saved.RateLimit = &rl
+	if err := p.owner.config.persist(saved, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.recheckJoin(m); err == nil {
+		t.Fatal("cached admission survived config activation")
+	}
+	p.owner.config = newConfigOwner(cfg)
+	if err := c.checkJoinVer(m, bmd); err == nil {
+		t.Fatal("restarted proxy admitted a 5.2 peer to persisted on-demand config")
+	}
+	rl.Backend.OnDemand = false
+	if err := p.owner.config.persist(saved, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.recheckJoin(m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTransientOnDemand(t *testing.T) {
+	backend := &cmn.AdaptiveToSet{NumRetries: apc.Ptr(3)}
+	delta := &cmn.ConfigToSet{RateLimit: &cmn.RateLimitConfToSet{Backend: backend}}
+	if err := _checkTransient(delta); err != nil {
+		t.Fatal(err)
+	}
+	for _, on := range []bool{true, false} {
+		backend.OnDemand = &on
+		if err := _checkTransient(delta); !cmn.IsErrUnsupp(err) {
+			t.Fatalf("on_demand=%t: expected unsupported, got %v", on, err)
+		}
+	}
+}
+
+func TestDiscoveredNodeVersion(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.owner.smap = &smapOwner{}
+	p.owner.smap.smap.Store(m)
+	si := m.Tmap[plT1]
+	res := &callResult{si: si, v: &cluMeta{SI: si}, header: make(http.Header)}
+	results := sliceResults{res}
+	p.noteDiscoveredVersions(m, results)
+	if got := p.prim.nodeVer(si); got != "" {
+		t.Fatal("missing header recorded as", got)
+	}
+	res.header.Set(apc.HdrNodeVersion, "5.3")
+	p.noteDiscoveredVersions(m, results)
+	res.header.Set(apc.HdrNodeVersion, "5.2")
+	p.noteDiscoveredVersions(m, results)
+	if got := p.prim.nodeVer(si); got != "5.3" {
+		t.Fatal("expected first observation, got", got)
+	}
+	p.prim.reg.softVers.Load().Delete(si.ID())
+	p.owner.smap.smap.Store(m.clone())
+	p.noteDiscoveredVersions(m, results)
+	if got := p.prim.nodeVer(si); got != "" {
+		t.Fatal("recorded report from superseded Smap", got)
 	}
 }
 
@@ -943,22 +1738,71 @@ func TestPlacementFastKaliveVer(t *testing.T) {
 	p.si = m.Primary
 	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
 	p.owner.bmd.put(placementTestBMD(false))
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.smap.smap.Store(m)
 	si := m.Tmap[plT1]
 
 	r := &http.Request{Header: http.Header{apc.HdrNodeVersion: []string{cmn.VersionAIStore}}}
-	if !p.fastKaliveVer(r, si, m) || p.prim.nodeVer(plT1) != cmn.VersionAIStore {
+	if !p.fastKaliveVer(r, si, m) || p.prim.nodeVer(si) != cmn.VersionAIStore {
 		t.Fatal("expected recorded same-version")
 	}
 	if !p.fastKaliveVer(r, si, m) { // recorded: read-only path
 		t.Fatal("expected same-version accepted")
 	}
 
+	r.Header.Del(apc.HdrNodeVersion)
+	if p.fastKaliveVer(r, si, m) || p.prim.nodeVer(si) != "" {
+		t.Fatal("expected slow keepalive to refresh the missing version")
+	}
+
 	// weighted: reject pre-5.2
 	m.Tmap[plT1].SetPlacementWeight(1)
 	m.Tmap[plT2].SetPlacementWeight(1)
+	p.owner.smap.put(m)
 	r.Header.Set(apc.HdrNodeVersion, "5.1")
 	if p.fastKaliveVer(r, si, m) {
 		t.Fatal("expected pre-5.2 rejected")
+	}
+	if got := p.prim.nodeVer(si); got != "5.1" {
+		t.Fatalf("expected observed version 5.1, got %q", got)
+	}
+	c := clupost{p: p, smap: m, nsi: si}
+	c.noteRejectedVer()
+	if got := p.prim.nodeVer(si); got != "" {
+		t.Fatalf("retained version %q after a rejected unversioned join", got)
+	}
+	r.Header.Set(apc.HdrNodeVersion, cmn.VersionAIStore)
+	if !p.fastKaliveVer(r, si, m) {
+		t.Fatal("expected current version accepted")
+	}
+	p.iniPrimaryState()
+	if p.prim.nodeVer(si) != "" {
+		t.Fatal("retained previous primary term's report")
+	}
+
+	// a matching fast keepalive after election is a fresh report (recorded without the Smap lock)
+	m.SoftVersion = cmn.Ver5_3
+	si.SoftVersion = cmn.VersionAIStore
+	if p.prim.nodeVer(si) != "" {
+		t.Fatal("retained a report across terms")
+	}
+	p.owner.smap.mu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- p.fastKaliveVer(r, si, m) }()
+	select {
+	case ok := <-done:
+		p.owner.smap.mu.Unlock()
+		if !ok || p.prim.nodeVer(si) != cmn.VersionAIStore {
+			t.Fatal("expected the first fast keepalive to establish the version")
+		}
+	case <-time.After(5 * time.Second):
+		p.owner.smap.mu.Unlock()
+		t.Fatal("first report waited for the Smap lock")
+	}
+	r.Header.Set(apc.HdrNodeVersion, "5.2")
+	si.SoftVersion = "5.2"
+	if p.fastKaliveVer(r, si, m) {
+		t.Fatal("matching a stale Snode bypassed the cluster level")
 	}
 }
 

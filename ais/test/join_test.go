@@ -269,6 +269,25 @@ func TestRejoinMissingRestartMarker(t *testing.T) {
 	m.ensureNoGetErrors()
 }
 
+// allow for the startup grace period and one housekeeping retry
+func waitSoftVersions(t *testing.T, proxyURL string) {
+	t.Helper()
+	startup := tools.GetClusterConfig(t).Timeout.Startup.D()
+	tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
+		m := tools.GetClusterMap(t, proxyURL)
+		if m.SoftVersion == "" {
+			return false
+		}
+		for _, nodes := range []meta.NodeMap{m.Pmap, m.Tmap} {
+			for _, si := range nodes {
+				tassert.Fatalf(t, cos.VersionAtLeast(si.SoftVersion, cmn.Ver5_3),
+					"partial version publication: %s reports %q", si, si.SoftVersion)
+			}
+		}
+		return true
+	}, tools.WaitRetryOpts{Interval: time.Second, MaxRetries: int(2*startup/time.Second) + 10}))
+}
+
 func TestJoinBackendOnDemand(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{MinProxies: 2})
 	var (
@@ -277,6 +296,7 @@ func TestJoinBackendOnDemand(t *testing.T) {
 		smap     = tools.GetClusterMap(t, proxyURL)
 		bck      = cmn.Bck{Name: "join-on-demand-" + cos.GenTie(), Provider: apc.AIS}
 	)
+	waitSoftVersions(t, proxyURL)
 	node, err := smap.GetRandProxy(true)
 	tassert.CheckFatal(t, err)
 	joinBP := bp
@@ -293,6 +313,13 @@ func TestJoinBackendOnDemand(t *testing.T) {
 	})
 	tools.CreateBucket(t, proxyURL, bck, nil, true)
 	join := func(t *testing.T, version string, reject bool) {
+		// restore the real report before the next subtest tries to enable on-demand
+		if version != cmn.VersionAIStore {
+			t.Cleanup(func() {
+				rp.Header.Set(apc.HdrNodeVersion, cmn.VersionAIStore)
+				tassert.CheckError(t, rp.DoRequest())
+			})
+		}
 		rp.Header.Set(apc.HdrNodeVersion, version)
 		err := rp.DoRequest()
 		if reject {
@@ -313,13 +340,13 @@ func TestJoinBackendOnDemand(t *testing.T) {
 		enabled  bool
 		reject   bool
 	}{
-		{name: "5.2-without-on-demand", version: "5.2"},
-		{name: "5.2-with-bucket-configured", version: "5.2", enabled: true},
+		{name: "5.2-without-on-demand", version: "5.2", reject: true},
+		{name: "5.2-with-bucket-configured", version: "5.2", reject: true, enabled: true},
 		{name: "5.2-with-on-demand", version: "5.2", onDemand: true, reject: true},
 		{name: "5.3-with-on-demand", version: "5.3", onDemand: true},
 		{name: "5.3-rc-with-on-demand", version: "5.3.rc1", onDemand: true},
 		{name: "current-version-with-on-demand", version: cmn.VersionAIStore, onDemand: true},
-		{name: "5.2-after-clearing-on-demand", version: "5.2"},
+		{name: "5.2-after-clearing-on-demand", version: "5.2", reject: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{RateLimit: &cmn.RateLimitConfToSet{
@@ -347,7 +374,7 @@ func TestJoinBackendOnDemand(t *testing.T) {
 	}{
 		{name: "5.2-with-cluster-on-demand", version: "5.2", onDemand: true, reject: true},
 		{name: "current-version-with-cluster-on-demand", version: cmn.VersionAIStore, onDemand: true},
-		{name: "5.2-after-clearing-cluster-on-demand", version: "5.2"},
+		{name: "5.2-after-clearing-cluster-on-demand", version: "5.2", reject: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tools.SetClusterConfig(t, cos.StrKVs{
@@ -366,18 +393,19 @@ func TestJoinBackendOnDemandRefreshedBMD(t *testing.T) {
 		bp       = tools.BaseAPIParams(proxyURL)
 		config   = tools.GetClusterConfig(t)
 	)
+	// after publication 5.2 is rejected before early GFN (see TestRecheckJoinBMD)
+	waitSoftVersions(t, proxyURL)
 	t.Cleanup(func() {
 		tools.SetClusterConfig(t, cos.StrKVs{"rebalance.enabled": strconv.FormatBool(config.Rebalance.Enabled)})
 	})
 	for _, tc := range []struct {
-		name     string
-		version  string
-		onDemand bool
-		reject   bool
+		name          string
+		onDemand      bool
+		clusterConfig bool
 	}{
-		{name: "5.2-rejected-after-on-demand-is-set", version: "5.2", onDemand: true, reject: true},
-		{name: "5.2-accepted-after-unrelated-bmd-update", version: "5.2"},
-		{name: "5.3-accepted-after-on-demand-is-set", version: "5.3", onDemand: true},
+		{name: "unrelated-bmd-update"},
+		{name: "bucket-on-demand", onDemand: true},
+		{name: "cluster-on-demand", onDemand: true, clusterConfig: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tassert.CheckFatal(t, api.EnableRebalance(bp))
@@ -387,7 +415,7 @@ func TestJoinBackendOnDemandRefreshedBMD(t *testing.T) {
 			joinedRebID, _, err := api.JoinCluster(bp, observer.si, 0)
 			tools.LogRebalanceID(joinedRebID, err)
 			tassert.CheckFatal(t, err)
-			joiner := newJoinBMDTarget(t, bp, tc.version, false)
+			joiner := newJoinBMDTarget(t, bp, "5.3", false)
 			joined, updated, disabled := make(chan error, 1), make(chan error, 1), make(chan error, 1)
 			go joiner.join(bp, joined)
 			select {
@@ -401,27 +429,38 @@ func TestJoinBackendOnDemandRefreshedBMD(t *testing.T) {
 			tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
 				return !tools.GetClusterConfig(t).Rebalance.Enabled
 			}, tools.WaitRetryOpts{Interval: 10 * time.Millisecond, MaxRetries: 100}))
-			go updateJoinBMD(bp, bck, tc.onDemand, updated)
-			tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
-				bmd, err := api.GetBMD(bp)
-				tassert.CheckFatal(t, err)
-				props, exists := bmd.Get(meta.CloneBck(&bck))
-				return exists && props.RateLimit.Backend.Enabled != tc.onDemand && props.RateLimit.Backend.OnDemand == tc.onDemand
-			}, tools.WaitRetryOpts{Interval: 10 * time.Millisecond, MaxRetries: 100}))
+			if tc.clusterConfig {
+				t.Cleanup(func() {
+					tools.SetClusterConfig(t, cos.StrKVs{
+						"rate_limit.backend.enabled":   strconv.FormatBool(config.RateLimit.Backend.Enabled),
+						"rate_limit.backend.on_demand": strconv.FormatBool(config.RateLimit.Backend.OnDemand),
+					})
+				})
+				go func() {
+					updated <- api.SetClusterConfig(bp, cos.StrKVs{
+						"rate_limit.backend.enabled": "false", "rate_limit.backend.on_demand": "true",
+					}, false)
+				}()
+				tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
+					return tools.GetClusterConfig(t).RateLimit.Backend.OnDemand
+				}, tools.WaitRetryOpts{Interval: 10 * time.Millisecond, MaxRetries: 100}))
+			} else {
+				go updateJoinBMD(bp, bck, tc.onDemand, updated)
+				tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
+					bmd, err := api.GetBMD(bp)
+					tassert.CheckFatal(t, err)
+					props, exists := bmd.Get(meta.CloneBck(&bck))
+					return exists && props.RateLimit.Backend.Enabled != tc.onDemand && props.RateLimit.Backend.OnDemand == tc.onDemand
+				}, tools.WaitRetryOpts{Interval: 10 * time.Millisecond, MaxRetries: 100}))
+			}
 			close(observer.resume)
 			tassert.CheckFatal(t, <-disabled)
 			tassert.CheckFatal(t, <-updated)
-			err = <-joined
-			if tc.reject {
-				herr := cmn.AsErrHTTP(err)
-				tassert.Errorf(t, herr != nil && herr.Status == http.StatusConflict,
-					"expected refreshed BMD to reject join with HTTP 409, got %v", err)
-			} else {
-				tassert.CheckError(t, err)
-			}
+			tassert.CheckError(t, <-joined)
 			smap := tools.GetClusterMap(t, proxyURL)
-			tassert.Errorf(t, (smap.GetNode(joiner.si.ID()) == nil) == tc.reject,
-				"unexpected membership after BMD refresh: %s", smap.StringEx())
+			si := smap.GetNode(joiner.si.ID())
+			tassert.Errorf(t, si != nil && si.SoftVersion == joiner.version,
+				"unexpected membership after metadata refresh: %s", smap.StringEx())
 		})
 	}
 }

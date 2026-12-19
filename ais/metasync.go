@@ -268,8 +268,12 @@ func (y *metasyncer) notify(wait bool, pair revsPair, selected meta.Nodes) (fail
 }
 
 func (y *metasyncer) sync(pairs ...revsPair) *sync.WaitGroup {
+	return y.syncWithCount(nil, pairs...)
+}
+
+func (y *metasyncer) syncWithCount(failed *atomic.Int32, pairs ...revsPair) *sync.WaitGroup {
 	debug.Assert(len(pairs) > 0)
-	req := revsReq{pairs: pairs}
+	req := revsReq{pairs: pairs, failedCnt: failed}
 	req.wg = &sync.WaitGroup{}
 	if err := y.isPrimary(); err != nil {
 		nlog.Errorln(err)

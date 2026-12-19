@@ -319,6 +319,12 @@ func (z *Snode) DecodeMsg(dc *msgp.Reader) (err error) {
 					}
 				}
 			}
+		case "sv":
+			z.SoftVersion, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "SoftVersion")
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -333,8 +339,8 @@ func (z *Snode) DecodeMsg(dc *msgp.Reader) (err error) {
 // EncodeMsg implements msgp.Encodable
 func (z *Snode) EncodeMsg(en *msgp.Writer) (err error) {
 	// check for omitted fields
-	zb0001Len := uint32(11)
-	var zb0001Mask uint16 /* 11 bits */
+	zb0001Len := uint32(12)
+	var zb0001Mask uint16 /* 12 bits */
 	_ = zb0001Mask
 	if z.PubExtra == nil {
 		zb0001Len--
@@ -347,6 +353,10 @@ func (z *Snode) EncodeMsg(en *msgp.Writer) (err error) {
 	if z.Placement == nil {
 		zb0001Len--
 		zb0001Mask |= 0x400
+	}
+	if z.SoftVersion == "" {
+		zb0001Len--
+		zb0001Mask |= 0x800
 	}
 	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
@@ -506,6 +516,18 @@ func (z *Snode) EncodeMsg(en *msgp.Writer) (err error) {
 				}
 			}
 		}
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
+			// write "sv"
+			err = en.Append(0xa2, 0x73, 0x76)
+			if err != nil {
+				return
+			}
+			err = en.WriteString(z.SoftVersion)
+			if err != nil {
+				err = msgp.WrapError(err, "SoftVersion")
+				return
+			}
+		}
 	}
 	return
 }
@@ -522,5 +544,6 @@ func (z *Snode) Msgsize() (s int) {
 	} else {
 		s += 1 + 2 + msgp.Int64Size
 	}
+	s += 3 + msgp.StringPrefixSize + len(z.SoftVersion)
 	return
 }

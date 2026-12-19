@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -29,8 +30,9 @@ type (
 		cmn.ClusterConfig
 	}
 	configOwner struct {
-		globalFpath string
-		immSize     int64
+		globalFpath  string
+		immSize      int64
+		diskOnDemand atomic.Bool // persisted global config, before daemon overrides
 		sync.Mutex
 	}
 
@@ -38,6 +40,7 @@ type (
 		pre   func(ctx *configModifier, clone *globalConfig) (updated bool, err error)
 		final func(ctx *configModifier, clone *globalConfig)
 
+		gate      *proxy // serialize first activation with Smap publication
 		oldConfig *cmn.Config
 		toUpdate  *cmn.ConfigToSet
 		msg       *apc.ActMsg
@@ -112,6 +115,8 @@ func (config *globalConfig) _loadPlain(fpath string) error {
 func newConfigOwner(config *cmn.Config) (co *configOwner) {
 	co = &configOwner{}
 	co.globalFpath = filepath.Join(config.ConfigDir, fname.GlobalConfig)
+	saved, err := co.get()
+	co.diskOnDemand.Store(err != nil || (saved != nil && saved.RateLimit != nil && saved.RateLimit.Backend.OnDemand))
 	return
 }
 
@@ -173,11 +178,17 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 	return clone, nil
 }
 
-// Update the global config on primary proxy.
+// lock order: Smap -> config; release before metasync
 func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err error) {
+	if ctx.gate != nil {
+		ctx.gate.owner.smap.mu.Lock()
+	}
 	co.Lock()
 	config, err = co._runPre(ctx)
 	co.Unlock()
+	if ctx.gate != nil {
+		ctx.gate.owner.smap.mu.Unlock()
+	}
 	if err != nil || config == nil {
 		return config, err
 	}
@@ -187,7 +198,12 @@ func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err er
 	return config, nil
 }
 
-func (co *configOwner) persist(clone *globalConfig, payload msPayload) error {
+func (co *configOwner) persist(clone *globalConfig, payload msPayload) (err error) {
+	defer func() {
+		if err == nil {
+			co.diskOnDemand.Store(clone.RateLimit != nil && clone.RateLimit.Backend.OnDemand)
+		}
+	}()
 	if co.persistBytes(payload, co.globalFpath) {
 		return nil
 	}

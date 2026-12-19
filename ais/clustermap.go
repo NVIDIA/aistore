@@ -56,8 +56,9 @@ const metasyncWaitForever time.Duration = -1
 
 type (
 	smapX struct {
-		_sgl *memsys.SGL // jsp-formatted
-		vstr string      // itoa(Version)
+		_sgl     *memsys.SGL // jsp-formatted
+		vstr     string      // itoa(Version)
+		weighted bool        // published Smap only (joinReq)
 		meta.Smap
 	}
 	smapOwner struct {
@@ -287,7 +288,7 @@ func (m *smapX) validate() error {
 	if !cos.IsValidUUID(m.UUID) {
 		return fmt.Errorf(clusterMap+": invalid UUID %q", m.UUID)
 	}
-	return nil
+	return m.checkSoftVersion()
 }
 
 func (m *smapX) isPrimary(self *meta.Snode) bool {
@@ -634,7 +635,11 @@ func (r *smapOwner) put(smap *smapX) {
 	for _, psi := range smap.Pmap {
 		psi.SetName()
 	}
+	smap.weighted = false
 	for _, tsi := range smap.Tmap {
+		if tsi.Placement != nil {
+			smap.weighted = true
+		}
 		tsi.SetName()
 		tsi.InitNetNamer()
 	}
@@ -658,6 +663,10 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 	)
 	r.mu.Lock()
 	smap := r.get()
+	if smap != nil && smap.UUID == newSmap.UUID && newSmap.Version >= smap.Version && smap.higherSoftVersion(newSmap) {
+		r.mu.Unlock()
+		return fmt.Errorf("%s: cannot lower cluster software version from %q to %q", si, smap.SoftVersion, newSmap.SoftVersion)
+	}
 	if nsi := newSmap.GetNode(si.ID()); nsi != nil && si.Flags != nsi.Flags {
 		ofl, nfl = si.Flags, nsi.Flags
 		ofs, nfs = si.Fl2S(), nsi.Fl2S()
@@ -666,6 +675,10 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 	if smap != nil {
 		curVer, newVer := smap.Version, newSmap.version()
 		if newVer <= curVer {
+			if newSmap.UUID == smap.UUID && newSmap.higherSoftVersion(smap) {
+				r.mu.Unlock()
+				return fmt.Errorf("%s: cannot install software level %s from %s over %s", si, newSmap.SoftVersion, newSmap, smap)
+			}
 			var err error
 			if newVer < curVer {
 				// considered benign in most cases
@@ -676,13 +689,11 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 		}
 	}
 
-	if !r.persistBytes(payload) {
-		if err := r.persist(newSmap); err != nil {
-			r.mu.Unlock()
-			return err
-		}
+	if err := r.save(r.fpath, newSmap, payload); err != nil {
+		r.mu.Unlock()
+		return err
 	}
-	r.storeBackup(newSmap) // best-effort 2nd copy
+	r.storeBackup(newSmap, payload) // best-effort 2nd copy
 	r.put(newSmap)
 
 	r.mu.Unlock()
@@ -695,33 +706,24 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 	return nil
 }
 
-// write metasync-sent bytes directly (no json)
-func (r *smapOwner) persistBytes(payload msPayload) (done bool) {
-	if payload == nil {
-		return
-	}
-	smapValue := payload[revsSmapTag]
-	if smapValue == nil {
-		return
-	}
-	var (
-		smap *meta.Smap
-		wto  = cos.NewBuffer(smapValue)
-		err  = jsp.SaveMeta(r.fpath, smap, wto)
-	)
-	done = err == nil
-	return
+func (r *smapOwner) persist(newSmap *smapX) error {
+	return r.save(r.fpath, newSmap, nil)
 }
 
-// Must be called under lock
-func (r *smapOwner) persist(newSmap *smapX) error {
+// reuse the metasync bytes for both copies (under the Smap lock)
+func (r *smapOwner) save(fpath string, newSmap *smapX, payload msPayload) error {
+	if b := payload[revsSmapTag]; b != nil {
+		if err := jsp.SaveMeta(fpath, newSmap, cos.NewBuffer(b)); err == nil {
+			return nil
+		}
+	}
 	sgl := newSmap._sgl
 	if sgl == nil {
 		sgl = newSmap._encode(r.immSize)
 		r.immSize = max(r.immSize, sgl.Len())
 		defer sgl.Free()
 	}
-	return jsp.SaveMeta(r.fpath, newSmap, sgl)
+	return jsp.SaveMeta(fpath, newSmap, sgl)
 }
 
 // executes under lock
@@ -765,7 +767,7 @@ func (r *smapOwner) modify(ctx *smapModifier) error {
 // - best-effort: no error propagation, never fatal
 // - seed, not a replica: contributes UUID + peer URLs at startup, never authoritative
 // - caller must hold r.mu
-func (r *smapOwner) storeBackup(smap *smapX) {
+func (r *smapOwner) storeBackup(smap *smapX, payload msPayload) {
 	if !r.isTarget {
 		return
 	}
@@ -773,14 +775,7 @@ func (r *smapOwner) storeBackup(smap *smapX) {
 	if err != nil {
 		return // no mountpaths
 	}
-	sgl := smap._sgl
-	if sgl == nil {
-		sgl = smap._encode(r.immSize)
-		r.immSize = max(r.immSize, sgl.Len())
-		defer sgl.Free()
-	}
-
-	if err := jsp.SaveMeta(filepath.Join(mi.Path, fname.Smap), smap, sgl); err != nil {
+	if err := r.save(filepath.Join(mi.Path, fname.Smap), smap, payload); err != nil {
 		nlog.Errorln("failed to backup", smap.String(), "=>", mi.String(), "err:", err)
 		return
 	}

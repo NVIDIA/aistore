@@ -195,6 +195,26 @@ func GetNodeMeta(bp BaseParams, sid, what string) (out any, err error) {
 	return out, err
 }
 
+// GetSoftVersions returns all members, including those in maintenance.
+func GetSoftVersions(bp BaseParams) (versions apc.SoftVersions, err error) {
+	q := qalloc()
+	q.Set(apc.QparamWhat, apc.WhatSoftVersion)
+	bp.Method = http.MethodGet
+	reqParams := AllocRp()
+	reqParams.BaseParams = bp
+	reqParams.Path = apc.URLPathClu.S
+	reqParams.Query = q
+	_, err = reqParams.DoReqAny(&versions)
+	FreeRp(reqParams)
+	qfree(q)
+	return versions, err
+}
+
+// SetSoftVersion requests immediate publication of the observed node versions.
+func SetSoftVersion(bp BaseParams) error {
+	return _putCluster(bp, apc.ActMsg{Action: apc.ActSetSoftVersion})
+}
+
 // GetClusterSysInfo retrieves cluster's system information
 func GetClusterSysInfo(bp BaseParams) (info apc.ClusterSysInfo, err error) {
 	q := qalloc()

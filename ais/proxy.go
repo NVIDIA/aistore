@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	ratomic "sync/atomic"
 	"syscall"
 	"time"
 
@@ -53,9 +54,9 @@ type (
 	// proxy runner
 	primary struct {
 		reg struct {
-			pool         nodeRegPool // bootstrap (see ais/earlystart)
-			nodeVersions sync.Map    // observed node versions (node ID => version string); an absent entry is unknown
-			mpl          sync.RWMutex
+			pool     nodeRegPool               // bootstrap (see ais/earlystart)
+			softVers ratomic.Pointer[sync.Map] // node ID => *nodeReport, nil once all run our version
+			mpl      sync.RWMutex
 		}
 
 		wver          atomic.Int64 // startup weights: 0 - not involved, -1 - pending, otherwise reconciled Smap version
@@ -108,6 +109,7 @@ func (p *proxy) iniPrimaryState() {
 	if p.prim == nil {
 		p.prim = &primary{}
 	}
+	p.prim.reg.softVers.Store(&sync.Map{}) // new term, no observations
 }
 
 func (p *proxy) init(config *cmn.Config) {
@@ -2913,7 +2915,10 @@ func (p *proxy) _prfStarted(res *callResult, action, phase string) error {
 	if res.err != nil {
 		return res.errorf("%s failed to %q [%s]", res.si, action, phase)
 	}
-	return p.checkPeerVer(res, action)
+	if ver := res.header.Get(apc.HdrNodeVersion); ver != cmn.VersionAIStore {
+		return &errNodeVersDiffer{si: p.si, action: action, differ: []string{_verTag(res.si, ver)}}
+	}
+	return nil
 }
 
 func (p *proxy) _prfAbort(xid string, smap *smapX, active meta.Nodes, cause error) {

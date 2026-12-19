@@ -197,12 +197,15 @@ func (c *txnCln) bcastAbort(what fmt.Stringer, err error) {
 func (c *txnCln) createDstBck(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, waitmsync bool) (existsTo bool, _ error) {
 	p := c.p
 	ctx := &bmdModifier{
-		pre:   bmodCpProps,
+		pre:   p.bmodCpProps,
 		final: p.bmodSync,
 		msg:   msg,
 		txnID: c.uuid,
 		bcks:  []*meta.Bck{bckFrom, bckTo},
 		wait:  waitmsync,
+	}
+	if !bckFrom.IsAIS() && !bckFrom.IsRemoteAIS() {
+		ctx.smap = p.owner.smap // destination inherits current defaults
 	}
 	bmd, err := p.owner.bmd.modify(ctx)
 	if err != nil {
@@ -317,13 +320,16 @@ func (p *proxy) _createBucketWithProps(msg *apc.ActMsg, bck *meta.Bck, bprops *c
 
 	// 3. update BMD locally & metasync updated BMD
 	ctx := &bmdModifier{
-		pre:      bmodCreate,
+		pre:      p.bmodCreate,
 		final:    p.bmodSync,
 		wait:     waitmsync,
 		msg:      &c.msg.ActMsg,
 		txnID:    c.uuid,
 		bcks:     []*meta.Bck{bck},
 		setProps: bprops,
+	}
+	if bprops.Placement != nil || bprops.RateLimit.Backend.OnDemand {
+		ctx.smap = p.owner.smap
 	}
 	if _, err := p.owner.bmd.modify(ctx); err != nil {
 		c.bcastAbort(bck, err)
@@ -338,8 +344,11 @@ func (p *proxy) _createBucketWithProps(msg *apc.ActMsg, bck *meta.Bck, bprops *c
 	return err
 }
 
-func bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
+func (p *proxy) bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
 	bck := ctx.bcks[0]
+	if err := p.checkBpropsVer(nil, ctx.setProps, p.owner.smap.get(), ctx.msg.Action); err != nil {
+		return err
+	}
 	added := clone.add(bck, ctx.setProps)
 	if !added {
 		err = cmn.NewErrBckAlreadyExists(bck.Bucket())
@@ -472,6 +481,7 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 			bargs.hdr = remoteBckProps
 		}
 		nprops = bargs.inheritMerge()
+		nprops.OnDiskFormat = bprops.OnDiskFormat
 	default:
 		return "", fmt.Errorf(fmtErrInvaldAction, msg.Action, []string{apc.ActSetBprops, apc.ActResetBprops})
 	}
@@ -523,6 +533,9 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 		txnID:    c.uuid,
 		setProps: nprops,
 		bcks:     []*meta.Bck{bck},
+	}
+	if nprops.Placement != nil || nprops.RateLimit.Backend.OnDemand {
+		ctx.smap = p.owner.smap
 	}
 	bmd, err := p.owner.bmd.modify(ctx)
 	if err != nil {
@@ -1133,7 +1146,7 @@ func prmBegin(c *txnCln, bck *meta.Bck, singleT bool) (num int64, allAgree bool,
 ///
 
 // two helpers to create ais:// destination on the fly, copy source bucket  props
-func bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
+func (p *proxy) bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bckFrom, bckTo  = ctx.bcks[0], ctx.bcks[1]
 		bprops, present = clone.Get(bckFrom) // TODO: Bucket could be removed during begin.
@@ -1154,6 +1167,9 @@ func bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	} else {
 		bargs := bckPropsArgs{bck: bckTo}
 		bckTo.Props = bargs.inheritMerge()
+		if err := p.checkBpropsVer(nil, bckTo.Props, ctx.smap.get(), ctx.msg.Action); err != nil {
+			return err
+		}
 	}
 	added := clone.add(bckTo, bckTo.Props)
 	debug.Assert(added)
@@ -1284,9 +1300,9 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 	}
 
 	// creating: updates are checked by checkBckPlacement
-	if len(creating) > 0 && nprops.Placement != nil {
-		if err := p.checkPlacementVer(smap, apc.ActCreateBck); err != nil {
-			return nil, cmn.NewErrHTTP(nil, err, http.StatusConflict)
+	if len(creating) > 0 {
+		if err := p.checkBpropsVer(nil, nprops, smap, apc.ActCreateBck); err != nil {
+			return nil, err
 		}
 	}
 	return nprops, nil
@@ -1295,10 +1311,13 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 // validate a bucket policy change before publishing BMD (repeat under the BMD lock)
 func (p *proxy) checkBckPlacement(bck *meta.Bck, nprops *cmn.Bprops, smap *smapX) error {
 	replace := _rePlacement(bck.Props, nprops, smap)
-	if replace || (nprops.Placement != nil && bck.Props.Placement == nil) {
-		if err := p.checkPlacementVer(smap, apc.ActSetBprops); err != nil {
+	if replace && bck.Props.Placement != nil {
+		if err := p.checkMembersVer(smap, apc.ActSetBprops, "" /*same*/, meta.SnodeMaintDecomm); err != nil {
 			return cmn.NewErrHTTP(nil, err, http.StatusConflict)
 		}
+	}
+	if err := p.checkBpropsVer(bck.Props, nprops, smap, apc.ActSetBprops); err != nil {
+		return err
 	}
 	if !replace {
 		return nil

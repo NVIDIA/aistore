@@ -27,6 +27,9 @@ const (
 	SchedLatencyCritMax = 500 * time.Millisecond
 )
 
+// primary: max retry interval to publish node software versions (ais/soft_ver)
+const SoftVerRetryMax = time.Hour
+
 // sparse logging intervals
 const (
 	StatsLogMin = time.Minute      // internal stats
