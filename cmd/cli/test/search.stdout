@@ -1,0 +1,4 @@
+ais advanced remove-from-smap
+ais cluster add-remove-nodes join
+ais cluster reload-backend-creds
+ais cluster soft-version

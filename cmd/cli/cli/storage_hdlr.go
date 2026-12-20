@@ -580,8 +580,8 @@ func summaryStorageHandler(c *cli.Context) error {
 	}
 	if err != nil {
 		// failure path only: a pre-5.2 proxy rejects the unknown field
-		if perTarget && proxiesOlderThan(c, cmn.MinVerBsummPerTarget) {
-			return fmt.Errorf("%s requires v%s or later: %v", qflprn(bsummPerTargetFlag), cmn.MinVerBsummPerTarget, err)
+		if perTarget && proxiesOlderThan(c, cmn.Ver5_2) {
+			return fmt.Errorf("%s requires v%s or later: %v", qflprn(bsummPerTargetFlag), cmn.Ver5_2, err)
 		}
 		return err
 	}

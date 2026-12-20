@@ -283,7 +283,7 @@ func warnIntraClusterAuthPrestage(c *cli.Context, nvs cos.StrKVs) {
 		return
 	}
 
-	if clusterSupportsAtLeast(c, cmn.MinVerIntraClusterAuth) {
+	if clusterSupportsAtLeast(c, cmn.Ver5_1) {
 		return
 	}
 

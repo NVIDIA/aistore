@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmd/cli/teb"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/xact"
@@ -211,6 +214,14 @@ var (
 				Flags:        sortFlags(clusterCmdsFlags[cmdPrimary]),
 				Action:       setPrimaryHandler,
 				BashComplete: suggestProxies,
+			},
+			{
+				Name: cmdSoftVersion,
+				Usage: "Show node software versions observed by the primary or published in the cluster map.\n" +
+					indent1 + "Use '--force' to publish now; every member, including nodes in maintenance, must run v" + cmn.Ver5_3 + " or later.\n" +
+					indent1 + "Once published, nodes older than v" + cmn.Ver5_3 + " cannot join.",
+				Flags:  sortFlags([]cli.Flag{forceFlag, jsonFlag}),
+				Action: softVersionHandler,
 			},
 			{
 				Name:      cmdDownloadLogs,
@@ -619,6 +630,55 @@ func nodeMaintShutDecommHandler(c *cli.Context) error {
 		}
 	}
 	return nil
+}
+
+func softVersionHandler(c *cli.Context) error {
+	if c.NArg() != 0 {
+		return incorrectUsageMsg(c, "%s takes no arguments", cmdSoftVersion)
+	}
+	if flagIsSet(c, forceFlag) {
+		if err := api.SetSoftVersion(apiBP); err != nil {
+			return softVersionErr(c, err)
+		}
+	}
+	versions, err := api.GetSoftVersions(apiBP)
+	if err != nil {
+		return softVersionErr(c, err)
+	}
+	if flagIsSet(c, jsonFlag) {
+		return teb.Print(versions, "", teb.Jopts(true))
+	}
+
+	names := versions.Nodes.Keys()
+	slices.Sort(names)
+	tw := newTabWriter(c)
+	fmt.Fprintln(tw, "NODE\tSOFTWARE VERSION")
+	for _, name := range names {
+		ver := versions.Nodes[name]
+		if ver == "" {
+			ver = "unknown"
+		}
+		fmt.Fprintf(tw, "%s\t%s\n", name, ver)
+	}
+	tw.Flush()
+	if versions.Level != "" {
+		fmt.Fprintln(c.App.Writer, "Published in the cluster map: nodes older than", versions.Level, "cannot join")
+	} else {
+		fmt.Fprintln(c.App.Writer, "Observed by the primary, pending publication")
+	}
+	return nil
+}
+
+// failure path only: explain a pre-5.3 primary
+func softVersionErr(c *cli.Context, err error) error {
+	smap, errV := getClusterMap(c)
+	if errV != nil {
+		return err
+	}
+	if ver, errV := api.GetSoftwareVersion(apiBP, smap.Primary); errV == nil && !cos.VersionAtLeast(ver, cmn.Ver5_3) {
+		return fmt.Errorf("primary %s runs %s: '%s' requires v%s or later", smap.Primary.StringEx(), ver, cmdSoftVersion, cmn.Ver5_3)
+	}
+	return err
 }
 
 func setPrimaryHandler(c *cli.Context) error {

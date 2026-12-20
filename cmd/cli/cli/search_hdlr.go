@@ -97,10 +97,21 @@ func findCmdByKey(key string) cos.StrSet {
 	result := make(cos.StrSet)
 	_find(key, result)
 
-	// in addition:
+	// match a hyphen-delimited prefix (remove-from) or a whole part (version)
+	prefix := key + "-"
 	for w := range keywordMap {
-		if strings.HasPrefix(w, key+"-") { // e.g., ("reset-stats", "reset")
+		if w == key || !strings.Contains(w, "-") {
+			continue
+		}
+		if strings.HasPrefix(w, prefix) {
 			_find(w, result)
+			continue
+		}
+		for part := range strings.SplitSeq(w, "-") {
+			if part == key {
+				_find(w, result)
+				break
+			}
 		}
 	}
 	return result

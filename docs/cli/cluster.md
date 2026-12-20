@@ -94,6 +94,7 @@ COMMANDS:
 - [Cluster Dashboard](#cluster-dashboard)
 - [Cluster and Node status](#cluster-and-node-status)
 - [Show cluster map](#show-cluster-map)
+- [Node software versions](#node-software-versions)
 - [Show cluster stats](#show-cluster-stats)
 - [Show disk stats](#show-disk-stats)
 - [Managing cluster membership](#managing-cluster-membership)
@@ -424,6 +425,19 @@ Non-Electable:
 Primary Proxy: pufGp8080
 Proxies: 5       Targets: 5      Smap Version: 14
 ```
+
+## Node software versions
+
+Run `ais cluster soft-version` to see each member's reported software version, including nodes in maintenance.
+Before publication, the primary shows its own observations. An `unknown` entry means the primary still needs a version report.
+After publication, the command reads the versions in the cluster map. Use `--json` for the node list and the published `level` (omitted until publication).
+
+The primary waits for the cluster startup timeout before the first automatic attempt.
+If a member is missing a version or runs an older release, the primary doubles the retry interval up to one hour.
+
+An administrator can run `ais cluster soft-version --force` to publish immediately.
+Every member must report version 5.3 or later. The command accepts no version overrides.
+**Once published, nodes older than 5.3 cannot join the cluster.**
 
 ## Show cluster stats
 

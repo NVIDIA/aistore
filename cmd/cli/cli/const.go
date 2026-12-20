@@ -141,6 +141,8 @@ const (
 	cmdPlacementSet   = "set-weights"
 	cmdPlacementClear = "clear-weights"
 
+	cmdSoftVersion = "soft-version"
+
 	cmdReloadCreds = "reload-backend-creds"
 
 	cmdDownloadLogs = "download-logs"

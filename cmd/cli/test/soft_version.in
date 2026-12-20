@@ -1,0 +1,4 @@
+ais cluster soft-version | grep -c 'SOFTWARE VERSION'
+ais cluster soft-version | grep -c -E 'Published in the cluster map|pending publication'
+ais cluster soft-version --json | grep -c '"nodes"'
+ais cluster soft-version --force 5.3 // FAIL "takes no arguments"

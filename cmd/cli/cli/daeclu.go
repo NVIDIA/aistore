@@ -27,6 +27,8 @@ import (
 	"github.com/urfave/cli"
 )
 
+const ver4_5 = "4.5" // CLI only: older clusters report load averages instead of system CPU usage
+
 type (
 	cluWarnNodes struct {
 		alerts       []string
@@ -123,8 +125,8 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.No
 	//
 	// Unified opts so both tables agree on SysCPU/Load columns during rolling upgrades
 	var (
-		showSysCPU = supportsAllAtLeast(tstatusMap, cmn.MinVerSysCPUStats) &&
-			supportsAllAtLeast(pstatusMap, cmn.MinVerSysCPUStats)
+		showSysCPU = supportsAllAtLeast(tstatusMap, ver4_5) &&
+			supportsAllAtLeast(pstatusMap, ver4_5)
 		opts = teb.ClusterTabOpts{
 			Units:      units,
 			Verbose:    verbose,
@@ -200,7 +202,7 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.No
 // - SysCPU shown iff every live node supports it;
 // - LoadAvg - in verbose mode or as a fallback when SysCPU is hidden.
 func _clusterTabOpts(units string, verbose bool, m teb.NodeStatusMap) teb.ClusterTabOpts {
-	showSysCPU := supportsAllAtLeast(m, cmn.MinVerSysCPUStats)
+	showSysCPU := supportsAllAtLeast(m, ver4_5)
 	return teb.ClusterTabOpts{
 		Units:      units,
 		Verbose:    verbose,
