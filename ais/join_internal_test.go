@@ -940,10 +940,20 @@ func TestSoftVersionHousekeeping(t *testing.T) {
 	check(startup)
 	p.owner.rmd.starting.Store(false)
 	check(2 * startup) // unknown versions
+	p.owner.smap.mu.Lock()
+	check(4 * startup) // busy: no growth
+	p.owner.smap.mu.Unlock()
 	plSetVersions(p, map[string]string{plT1: "5.3", plT2: "5.2"})
 	for _, d := range []time.Duration{4 * startup, 8 * startup, 16 * startup, 32 * startup, time.Hour, time.Hour} {
 		check(d) // mixed cluster
 	}
+	// previous incarnation's report: prune and recheck after the next keepalive, keep the backoff
+	stale := m.Tmap[plT2].Clone()
+	stale.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
+	p.noteNodeVersion(stale, cmn.VersionAIStore, cos.Version{})
+	ka := cmn.GCO.Get().Keepalive
+	check(cos.ClampDuration(2*max(ka.Proxy.Interval.D(), ka.Target.Interval.D()), softVerRetryMin, time.Hour))
+	check(time.Hour) // unknown
 
 	// a callback already in flight must stop on demotion
 	p.si = newSnode("p8765432", apc.Proxy)
@@ -985,6 +995,16 @@ func TestSoftVersionAdmin(t *testing.T) {
 		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), plT2) || p.owner.smap.get() != m {
 			t.Fatalf("maintenance member %q: %d %s", ver, w.Code, w.Body)
 		}
+	}
+
+	// failed publication prunes stale reports, even when the version did not change
+	stale := m.Tmap[plT1].Clone()
+	stale.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
+	p.noteNodeVersion(stale, cmn.VersionAIStore, cos.Version{})
+	w := httptest.NewRecorder()
+	p.forceSoftVersion(w, r)
+	if w.Code != http.StatusConflict || p.prim.nodeVer(stale) != "" || p.prim.nodeVer(m.Tmap[plT2]) != "5.2" {
+		t.Fatal("expected only the previous incarnation's report to be discarded")
 	}
 
 	// published: read the Smap, fall back to observations for unstamped entries
@@ -1089,10 +1109,10 @@ func TestPublishSoftVersions(t *testing.T) {
 		t.Fatal("expected ordinary Smap serialization")
 	}
 	boot, reliable := p.loadSmap()
-	if !reliable || boot.SoftVersion != loaded.SoftVersion || boot.Primary.SoftVersion != "" ||
-		boot.GetProxy(p.SID()).SoftVersion != "" || boot.GetProxy(other.ID()).SoftVersion != "" ||
-		boot.GetTarget(plT2).SoftVersion != "" {
-		t.Fatal("expected only the cluster level after restart")
+	if !reliable || boot.SoftVersion != loaded.SoftVersion || boot.Primary.SoftVersion != cmn.VersionAIStore ||
+		boot.GetProxy(p.SID()).SoftVersion != cmn.VersionAIStore || boot.GetProxy(other.ID()).SoftVersion != "5.3.rc2" ||
+		boot.GetTarget(plT2).SoftVersion != "5.3.rc1" {
+		t.Fatal("lost published versions on restart")
 	}
 	payload := msPayload{revsSmapTag: cur.marshal()}
 	defer cur._free()
@@ -1211,6 +1231,16 @@ func TestSoftVersionStartupFloor(t *testing.T) {
 			t.Fatalf("accepted unsupported level %q", level)
 		}
 	}
+	// adopting another primary's Smap keeps the known level (change-of-mind)
+	if adopted := keepSoftVersion(m, older); adopted.SoftVersion != older.SoftVersion || adopted.Version != m.Version ||
+		m.SoftVersion != "" || keepSoftVersion(m, nil) != m {
+		t.Fatal("adoption lost the known level or modified the original")
+	}
+	other := older.clone()
+	other.UUID = cos.GenUUID()
+	if keepSoftVersion(m, other) != m {
+		t.Fatal("copied another cluster's level")
+	}
 	for _, winner := range []*smapX{maxStartupSmap(m, older), maxStartupSmap(older, m)} {
 		if winner.SoftVersion != older.SoftVersion || winner.Version != m.Version || m.SoftVersion != "" {
 			t.Fatal("lost earlier publication or modified the original")
@@ -1225,6 +1255,74 @@ func TestSoftVersionStartupFloor(t *testing.T) {
 		if rechecked.GetTarget(plT1) != nil || rechecked.GetTarget(plT2) == nil || rechecked.Version <= winner.Version {
 			t.Fatal("must exclude only the known incompatible join, under a newer Smap version")
 		}
+	}
+}
+
+func TestSoftVersionStartupAdoption(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.svs.init()
+	p.si.PubNet.Init("http", "127.0.0.1", "8080")
+	p.si.ControlNet, p.si.DataNet = p.si.PubNet, p.si.PubNet
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	p.owner.smap.put(m)
+	p.owner.rmd = &rmdOwner{}
+	p.owner.etl = &etlMDOwnerPrx{}
+	p.prim.startingUp = true
+
+	// change-of-mind #3: a registration arrives while confirming the other primary
+	var (
+		body []byte
+		reg  cluMeta
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !p.owner.smap.mu.TryLock() {
+			t.Error("Smap locked during confirmation")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		p.prim.reg.mpl.Lock()
+		p.prim.reg.pool = append(p.prim.reg.pool, reg)
+		p.prim.reg.mpl.Unlock()
+		p.owner.smap.mu.Unlock()
+		w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	tassert.CheckFatal(t, err)
+	psi := newSnode("p2222222", apc.Proxy)
+	psi.PubNet.Init("http", host, port)
+	psi.ControlNet, psi.DataNet = psi.PubNet, psi.PubNet
+	recovered := m.clone()
+	recovered.Pmap[psi.ID()], recovered.Primary, recovered.Version = psi, psi, 100
+	p.prim.reg.pool = nodeRegPool{{SI: m.Tmap[plT1], Smap: recovered}}
+	late, reply := recovered.clone(), recovered.clone()
+	late.Version, late.SoftVersion = 99, cmn.Ver5_3
+	reply.Version = 101
+	reg = cluMeta{SI: m.Tmap[plT2], Smap: late}
+	body = cos.MustMarshal(&cluMeta{SI: psi, Smap: reply, Flags: cos.ClusterStarted})
+	srv.Start()
+
+	check := func(got *smapX) {
+		t.Helper()
+		if got.Version != reply.Version || got.Primary.ID() != psi.ID() || got.SoftVersion != cmn.Ver5_3 ||
+			got.GetProxy(p.SID()).SoftVersion != cmn.VersionAIStore {
+			t.Fatalf("lost the late level or changed leadership: %s", cos.MustMarshal(got))
+		}
+	}
+	before, after := cluMeta{Smap: m, BMD: p.owner.bmd.get()}, cluMeta{}
+	p.owner.smap.mu.Lock()
+	got := p.regpoolMaxVer(&before, &after, false)
+	p.owner.smap.mu.Unlock()
+	check(got)
+
+	// change-of-mind #1 and #2: no final startupWeights pass
+	p.prim.reg.pool = nodeRegPool{reg}
+	check(p.adoptStartupSmap(reply))
+	if p.prim.reg.pool != nil || reply.SoftVersion != "" {
+		t.Fatal("retained registrations or modified the original Smap")
 	}
 }
 
@@ -1254,20 +1352,117 @@ func TestSoftVersionObservations(t *testing.T) {
 	if err := p.checkMembersVer(m, "exact", "", 0); err != nil {
 		t.Fatal(err)
 	}
+	old := m.clone()
 	si.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
 	si.SoftVersion = cmn.VersionAIStore
 	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
 	p.owner.smap.put(m)
-	r := &http.Request{Header: http.Header{apc.HdrNodeVersion: []string{cmn.VersionAIStore}}}
-	if !p.fastKaliveVer(r, si, m) {
-		t.Fatal("expected unchanged version")
-	}
 	if err := p.checkMembersVer(m, "exact", "", 0); !cmn.IsErrBusy(err) {
 		t.Fatal("used a previous incarnation's report")
 	}
-	if !p.fastKaliveVer(r, si, m) || p.prim.nodeVer(si) != cmn.VersionAIStore {
-		t.Fatal("did not refresh the discarded report")
+	// lookups through an older snapshot do not drop the report
+	if _, ok := p.prim.reg.softVers.Load().Load(si.ID()); !ok {
+		t.Fatal("nodeVer deleted a report")
 	}
+	r := &http.Request{Header: http.Header{apc.HdrNodeVersion: []string{cmn.VersionAIStore}}}
+	if !p.fastKaliveVer(r, si, m) || p.prim.nodeVer(si) != "" {
+		t.Fatal("unchanged fast keepalive refreshed a stale report")
+	}
+	p.owner.rmd = &rmdOwner{}
+	p.startup.cluster.Store(mono.NanoTime())
+	h := &softVersionHK{p: p, retry: time.Minute}
+	h.housekeep(mono.NanoTime() + int64(cmn.GCO.Get().Timeout.Startup.D()))
+	if !p.fastKaliveVer(r, si, m) || p.prim.nodeVer(si) != cmn.VersionAIStore {
+		t.Fatal("did not replace the previous incarnation's report")
+	}
+	p.owner.smap.mu.Lock()
+	p.cleanupSoftVers(old)
+	p.owner.smap.mu.Unlock()
+	if !cmn.IsErrBusy(p.checkMembersVer(old, "exact", "", 0)) {
+		t.Fatal("used the current report for a previous incarnation")
+	}
+	if err := p.checkMembersVer(m, "exact", "", 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSoftVersionProxySelection(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	m.Primary.Flags = meta.SnodeIC
+	add := func(id string, digest uint64) *meta.Snode {
+		psi := newSnode(id, apc.Proxy)
+		psi.IDDigest = digest
+		m.addProxy(psi)
+		return psi
+	}
+	a, b, c, d := add("p1111111", 4), add("p2222222", 3), add("p3333333", 2), add("p4444444", 1)
+	a.Flags, b.Flags = meta.SnodeIC, meta.SnodeIC
+	check := func(want *meta.Snode) {
+		t.Helper()
+		got, err := m.HrwProxy(m.Primary.ID())
+		if err != nil || got != want {
+			t.Fatalf("got %v, want %v, err %v", got, want, err)
+		}
+	}
+	check(a)
+	plSetVersions(p, map[string]string{
+		a.ID(): cmn.VersionAIStore, b.ID(): cmn.VersionAIStore, c.ID(): cmn.VersionAIStore, d.ID(): cmn.VersionAIStore,
+		plT1: cmn.VersionAIStore, plT2: cmn.VersionAIStore,
+	})
+	if err := p._publishVersions(&smapModifier{}, m); err != nil {
+		t.Fatal(err)
+	}
+	check(a)
+
+	// rolling upgrade: prefer proxies at or above the primary's version (major.minor)
+	m.Primary.SoftVersion, c.SoftVersion, d.SoftVersion = "5.4.rc2", "5.4.rc2", "5.4.rc1"
+	check(c)
+	if m.staffIC() || !a.IsIC() || !b.IsIC() {
+		t.Fatal("existing IC members must stay")
+	}
+
+	// after restart, prefer the same candidate even though a and b have higher digests
+	config := cmn.GCO.Clone()
+	config.ConfigDir = t.TempDir()
+	p.owner.smap = newSmapOwner(config, false)
+	if err := p.owner.smap.persist(m); err != nil {
+		t.Fatal(err)
+	}
+	p.iniPrimaryState()
+	boot, reliable := p.loadSmap()
+	if !reliable || boot.Version != m.Version {
+		t.Fatal("failed to reload the same Smap")
+	}
+	if got, err := boot.HrwProxy(p.SID()); err != nil || got.ID() != c.ID() || boot.staffIC() {
+		t.Fatalf("proxy selection changed after restart: %v, %v", got, err)
+	}
+	if p.cleanupSoftVers(boot) || !cmn.IsErrBusy(p.checkMembersVer(boot, "exact", "", 0)) {
+		t.Fatal("saved versions counted as fresh reports")
+	}
+
+	// electability and maintenance take precedence over existing membership
+	b.Flags |= meta.SnodeMaint
+	a.Flags |= meta.SnodeNonElectable
+	if !m.staffIC() || b.IsIC() || a.IsIC() || !c.IsIC() || !d.IsIC() {
+		t.Fatal("electability and maintenance take precedence")
+	}
+	d.Flags |= meta.SnodeDecomm
+	if !m.staffIC() || !a.IsIC() || d.IsIC() {
+		t.Fatal("expected non-electable fallback")
+	}
+
+	// higher than the primary also qualifies; lower does not
+	b.Flags = 0
+	m.Primary.SoftVersion, b.SoftVersion, c.SoftVersion = cmn.VersionAIStore, cmn.VersionAIStore, "5.4"
+	check(b)
+	b.SoftVersion = "5.2"
+	check(c)
+	m.Primary.SoftVersion = ""
+	check(b)
+	m.Primary.SoftVersion = cmn.VersionAIStore
+	m.SoftVersion = ""
+	check(b)
 }
 
 func TestSoftVersionAfterFailover(t *testing.T) {
@@ -1301,10 +1496,15 @@ func TestSoftVersionAfterFailover(t *testing.T) {
 		t.Fatal("accepted another cluster's level")
 	}
 	saved.UUID = m.UUID
-	plSetVersions(p, map[string]string{plT2: "5.2"})
+	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: "5.2"})
+	c.nsi.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
 	if err := join(); err == nil || p.owner.smap.get() != m {
 		t.Fatal("published to an incompatible member")
 	}
+	if p.prim.nodeVer(m.Tmap[plT1]) != cmn.VersionAIStore || p.prim.nodeVer(c.nsi) != "" {
+		t.Fatal("rejected self-join displaced the current incarnation's report")
+	}
+	c.nsi.VerifyingKey = nil
 	// a late registration during discovery must survive the startup recheck
 	p.prim.reg.pool = nodeRegPool{{Smap: saved}}
 	boot, _ := p.startupWeights(m)
@@ -1312,11 +1512,15 @@ func TestSoftVersionAfterFailover(t *testing.T) {
 		t.Fatal("lost the late level or retained a known old member")
 	}
 	p.prim.reg.pool = nil
-	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore})
+	// the joiner's earlier report is superseded by the version it presents now
+	plSetVersions(p, map[string]string{plT1: "5.2"})
 	if err := join(); err != nil {
 		t.Fatal(err)
 	}
 	cur := p.owner.smap.get()
+	if cur.Tmap[plT1].SoftVersion != cmn.VersionAIStore || p.prim.nodeVer(cur.Tmap[plT1]) != cmn.VersionAIStore {
+		t.Fatal("did not record the admitted version")
+	}
 	if c.restored != cur || cur.Version != m.Version+1 || cur.SoftVersion != cmn.Ver5_3 ||
 		cur.GetTarget(plT2).SoftVersion != "" || m.SoftVersion != "" {
 		t.Fatalf("unexpected recovery: %s", cos.MustMarshal(cur))
@@ -1770,6 +1974,15 @@ func TestPlacementFastKaliveVer(t *testing.T) {
 	c.noteRejectedVer()
 	if got := p.prim.nodeVer(si); got != "" {
 		t.Fatalf("retained version %q after a rejected unversioned join", got)
+	}
+	// a rejected join of another incarnation must not replace the member's report
+	p.noteNodeVersion(si, "5.1", cos.Version{})
+	other := si.Clone()
+	other.VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
+	c = clupost{p: p, smap: m, nsi: other, nversStr: "5.4"}
+	c.noteRejectedVer()
+	if got := p.prim.nodeVer(si); got != "5.1" {
+		t.Fatalf("recorded another incarnation's version: %q", got)
 	}
 	r.Header.Set(apc.HdrNodeVersion, cmn.VersionAIStore)
 	if !p.fastKaliveVer(r, si, m) {

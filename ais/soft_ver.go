@@ -28,7 +28,7 @@ import (
 // - stored-data fields (placement, backend on-demand, on-disk format): set only when every member supports them;
 //   once set, refuse to join older nodes (see joinReq);
 // - Smap.SoftVersion: persisted join floor, independent of the current primary's build;
-// - Snode.SoftVersion: last known version for display, cleared when loading the Smap;
+// - Snode.SoftVersion: last known version for display and proxy selection;
 // - release thresholds and join floor: cmn/ver_const.go.
 //
 // Node-version tracking (primary-side): only direct reports from the current term.
@@ -41,6 +41,10 @@ import (
 // - callers must enforce the version boundary first.
 //
 // TODO:
+// - publication retry after unconfirmed distribution: resend config URLs and IC ownership (publishSoftVersions)
+// - before 5.3 ships: a voter with an older or equal Smap and a higher floor can veto every retry
+//   * after voteHigherLevel (see elect), keep the latest membership and the highest same-UUID floor
+//   * if raising the floor on the current Smap, clone it and bump the revision before synchronizing
 // - once cmn.MinVerNodeJoin >= 5.3:
 //   * stamp Snode.SoftVersion upon join
 //   * remove pre-5.3 paths: unversioned fast keepalive, pgcBcast version filter
@@ -54,6 +58,12 @@ import (
 // (pre-5.0 nodes do not send apc.HdrNodeVersion - hence, empty is rejected)
 const (
 	uptip = "(tip: upgrade the cluster to " + cmn.MinVerNodeJoin + " or later first)"
+)
+
+// primary: retry intervals to publish node software versions
+const (
+	softVerRetryMin = 10 * time.Second // recheck after pruning a stale report
+	softVerRetryMax = time.Hour
 )
 
 type nodeReport struct {
@@ -99,19 +109,27 @@ func (p *proxy) noteDiscoveredVersions(smap *smapX, results sliceResults) {
 
 // never use a saved or relayed Snode version to authorize a change
 func (pr *primary) nodeVer(si *meta.Snode) string {
+	ver, _ := pr._nodeVer(si, false)
+	return ver
+}
+
+// prune only while holding the Smap lock and checking the current membership
+func (pr *primary) _nodeVer(si *meta.Snode, prune bool) (ver string, pruned bool) {
 	versions := pr.reg.softVers.Load()
 	if versions == nil {
-		return cmn.VersionAIStore
+		return cmn.VersionAIStore, false
 	}
 	if v, ok := versions.Load(si.ID()); ok {
 		report := v.(*nodeReport)
 		if cos.CryptoEqual(si.VerifyingKey, report.key) {
-			return report.ver
+			return report.ver, false
 		}
-		// let the next keepalive refresh even an unchanged version
-		versions.CompareAndDelete(si.ID(), report)
+		if prune {
+			// let the next fast keepalive refresh even an unchanged version
+			pruned = versions.CompareAndDelete(si.ID(), report)
+		}
 	}
-	return ""
+	return "", pruned
 }
 
 // node name => version: published Smap entries, otherwise the primary's observations
@@ -137,14 +155,17 @@ func (p *proxy) softVersions(smap *smapX) *apc.SoftVersions {
 
 // skip the housekeeping timer; recheck under the Smap lock as usual
 func (p *proxy) forceSoftVersion(w http.ResponseWriter, r *http.Request) {
-	smap := p.owner.smap.get()
-	if smap.SoftVersion == "" {
-		if err := p.checkMembersVer(smap, apc.ActSetSoftVersion, cmn.Ver5_3, 0); err != nil {
-			p.writeErr(w, r, err, http.StatusConflict)
-			return
-		}
+	var err error
+	p.owner.smap.mu.Lock()
+	if smap := p.owner.smap.get(); smap.SoftVersion == "" {
+		err = p._checkMembersVer(smap, apc.ActSetSoftVersion, cmn.Ver5_3, 0, "", true /*prune*/)
 	}
-	if err := p.publishSoftVersions(); err != nil {
+	p.owner.smap.mu.Unlock()
+	if err != nil {
+		p.writeErr(w, r, err, http.StatusConflict)
+		return
+	}
+	if err = p.publishSoftVersions(); err != nil {
 		if err == errSmapNoChange {
 			p.writeErrStatusf(w, r, http.StatusConflict, "%s: membership or node versions changed - retry", apc.ActSetSoftVersion)
 			return
@@ -156,18 +177,26 @@ func (p *proxy) forceSoftVersion(w http.ResponseWriter, r *http.Request) {
 // under the Smap lock, including members in maintenance
 func (p *proxy) cleanupSoftVers(smap *smapX) bool {
 	pr := p.primary()
-	if smap.SoftVersion == "" || !smap.isPrimary(p.si) {
+	if smap.SoftVersion == "" || !smap.isPrimary(p.si) || smap != p.owner.smap.get() {
 		return false
 	}
+	all := true
 	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
 		for sid, si := range nodes {
-			if sid != p.SID() && (pr.nodeVer(si) != cmn.VersionAIStore || si.SoftVersion != cmn.VersionAIStore) {
-				return false
+			if sid == p.SID() {
+				continue
+			}
+			if ver, _ := pr._nodeVer(si, true /*prune*/); ver != cmn.VersionAIStore || si.SoftVersion != cmn.VersionAIStore {
+				all = false // keep pruning
 			}
 		}
 	}
+	if !all {
+		return false
+	}
 	if versions := pr.reg.softVers.Swap(nil); versions != nil {
 		versions.Clear()
+		nlog.Infoln(p.String(), "cleaned up node version reports:", smap.StringEx(), "all members run", cmn.VersionAIStore)
 	}
 	return true
 }
@@ -187,7 +216,7 @@ func (p *proxy) regSoftVersionHK() {
 		return
 	}
 	startup := cmn.GCO.Get().Timeout.Startup.D()
-	h := &softVersionHK{p: p, retry: min(startup, cos.SoftVerRetryMax)}
+	h := &softVersionHK{p: p, retry: min(startup, softVerRetryMax)}
 	// rapid re-election may precede the previous callback's next run
 	hk.UnregIf(hkSoftVersions, h.housekeep)
 	hk.Reg(hkSoftVersions, h.housekeep, startup)
@@ -195,7 +224,7 @@ func (p *proxy) regSoftVersionHK() {
 
 func (h *softVersionHK) backoff() time.Duration {
 	d := h.retry
-	h.retry = min(2*d, cos.SoftVerRetryMax)
+	h.retry = min(2*d, softVerRetryMax)
 	return d
 }
 
@@ -212,12 +241,16 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 		return h.backoff()
 	}
 
+	if !p.owner.smap.mu.TryLock() {
+		return h.retry // busy: retry without growing the backoff
+	}
+	defer p.owner.smap.mu.Unlock()
+	smap = p.owner.smap.get()
+	if !smap.isPrimary(p.si) {
+		return hk.UnregInterval
+	}
 	if smap.SoftVersion != "" {
-		if !p.owner.smap.mu.TryLock() {
-			return h.backoff()
-		}
-		defer p.owner.smap.mu.Unlock()
-		if p.cleanupSoftVers(p.owner.smap.get()) {
+		if p.cleanupSoftVers(smap) {
 			return hk.UnregInterval
 		}
 		return h.backoff()
@@ -225,12 +258,27 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 
 	// check all members (including maintenance) before cloning the Smap
 	pr := p.primary()
+	var ready, pruned = true, false
 	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
 		for sid, si := range nodes {
-			if sid != p.SID() && !cos.VersionAtLeast(pr.nodeVer(si), cmn.Ver5_3) {
-				return h.backoff()
+			if sid == p.SID() {
+				continue
 			}
+			ver, stale := pr._nodeVer(si, true /*prune*/)
+			if !cos.VersionAtLeast(ver, cmn.Ver5_3) {
+				ready = false // keep pruning
+			}
+			pruned = pruned || stale
 		}
+	}
+	if !ready {
+		if pruned {
+			// the next keepalive refreshes the report: recheck soon, without growing the backoff
+			ka := cmn.GCO.Get().Keepalive
+			d := max(ka.Proxy.Interval.D(), ka.Target.Interval.D())
+			return cos.ClampDuration(2*d, softVerRetryMin, h.retry)
+		}
+		return h.backoff()
 	}
 
 	// stop on the next run after cleanup or demotion
@@ -247,10 +295,14 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 
 func (p *proxy) publishSoftVersions() error {
 	// a retry must confirm distribution even if the local Smap already has the level
+	var prev *smapX
 	smap := p.owner.smap.get()
 	if smap.SoftVersion == "" {
-		ctx := &smapModifier{pre: p._publishVersions, final: func(_ *smapModifier, clone *smapX) {
+		ctx := &smapModifier{pre: p._publishVersions, final: func(ctx *smapModifier, clone *smapX) {
 			smap = clone
+			if ctx.icChanged {
+				prev = ctx.smap
+			}
 		}}
 		if err := p.owner.smap.modify(ctx); err != nil {
 			return err
@@ -263,7 +315,18 @@ func (p *proxy) publishSoftVersions() error {
 	// outside the Smap lock; a drained request never updates the count
 	failed := atomic.NewInt32(-1)
 	msg := p.newAmsgStr("publish node software versions", nil)
-	p.metasyncer.syncWithCount(failed, revsPair{smap, msg}).Wait()
+	pairs := []revsPair{{smap, msg}}
+	if prev != nil {
+		if config, err := p.ensureConfigURLs(); err != nil {
+			nlog.Errorln(err)
+		} else if config != nil {
+			pairs = append(pairs, revsPair{config, msg})
+		}
+	}
+	p.metasyncer.syncWithCount(failed, pairs...).Wait()
+	if prev != nil {
+		p.syncNewICOwners(prev, smap)
+	}
 	if failed.Load() != 0 || nlog.Stopping() || p.owner.smap.get() != smap {
 		err := fmt.Errorf("%s: software level %s saved locally, distribution unconfirmed for %s - retry", p, smap.SoftVersion, smap)
 		return cmn.NewErrHTTP(nil, err, http.StatusServiceUnavailable)
@@ -281,6 +344,9 @@ func (p *proxy) _publishVersions(ctx *smapModifier, clone *smapX) error {
 		return errSmapNoChange
 	}
 	clone.SoftVersion = cmn.Ver5_3
+	if len(clone.Pmap) > meta.DfltCountIC {
+		ctx.icChanged = clone.staffIC()
+	}
 	clone.Version++
 	// the same completed rebalance still covers this Smap (fast rejoin)
 	ctx.post = func(ctx *smapModifier, clone *smapX) {
@@ -305,7 +371,7 @@ func (m *smapX) higherSoftVersion(other *smapX) bool {
 
 // under the Smap lock:
 // - first publication requires all reports (including maintenance)
-// - startup: stamp compatible reports only; recheckStartup removes known incompatible members
+// - startup: stamp compatible reports, keep the rest as last known (recheckStartup removes known incompatible members)
 func (pr *primary) setSoftVersion(clone *smapX, pid string) bool {
 	level := cos.Left(clone.SoftVersion, cmn.Ver5_3)
 	for _, nodes := range []meta.NodeMap{clone.Pmap, clone.Tmap} {
@@ -321,7 +387,6 @@ func (pr *primary) setSoftVersion(clone *smapX, pid string) bool {
 			if clone.SoftVersion == "" {
 				return false
 			}
-			si.SoftVersion = ""
 		}
 	}
 	clone.Primary.SoftVersion = cmn.VersionAIStore
@@ -347,11 +412,14 @@ func (c *clupost) restoreSoftVersion() error {
 
 	clone := c.smap.clone()
 	clone.SoftVersion = saved.SoftVersion
-	// the saved level covers unknown members, but a conflicting direct report takes precedence
-	if err := p.checkMembersVer(clone, apc.SelfJoin, saved.SoftVersion, 0); err != nil {
+	// already checked the joiner's current version; record it only upon admission
+	if err := p._checkMembersVer(clone, apc.SelfJoin, saved.SoftVersion, 0, c.nsi.ID(), false); err != nil {
 		return cmn.NewErrHTTP(c.r, err, http.StatusConflict)
 	}
 	p.primary().setSoftVersion(clone, p.SID())
+	if si := clone.GetNode(c.nsi.ID()); si != nil && si.SameIncarnation(c.nsi) {
+		si.SoftVersion = c.nversStr
+	}
 	clone.Version = max(clone.Version, saved.Version) + 1
 	if err := p.owner.smap.persist(clone); err != nil {
 		return err
@@ -393,6 +461,10 @@ func checkPrimVer(sname string, hdr http.Header) error {
 // - minVer == "": same as the primary's; otherwise, at least minVer
 // - skip: pass zero to include every member; nodes in maintenance are version-checked on rejoin (see joinReq)
 func (p *proxy) checkMembersVer(smap *smapX, action, minVer string, skip cos.BitFlags) error {
+	return p._checkMembersVer(smap, action, minVer, skip, "", false)
+}
+
+func (p *proxy) _checkMembersVer(smap *smapX, action, minVer string, skip cos.BitFlags, joining string, prune bool) error {
 	if !smap.isPrimary(p.si) {
 		return newErrNotPrimary(p.si, smap, action)
 	}
@@ -405,10 +477,10 @@ func (p *proxy) checkMembersVer(smap *smapX, action, minVer string, skip cos.Bit
 	)
 	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
 		for sid, si := range nodes {
-			if sid == p.SID() || si.Flags.IsAnySet(skip) {
+			if sid == p.SID() || sid == joining || si.Flags.IsAnySet(skip) {
 				continue
 			}
-			ver := primary.nodeVer(si)
+			ver, _ := primary._nodeVer(si, prune)
 			switch {
 			case ver == "":
 				if !covered {

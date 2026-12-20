@@ -238,11 +238,35 @@ func maxStartupSmap(a, b *smapX) *smapX {
 	if a.Version < b.Version {
 		a, b = b, a
 	}
-	if a.UUID == b.UUID && b.higherSoftVersion(a) {
-		a = a.clone()
-		a.SoftVersion = b.SoftVersion
+	return keepSoftVersion(a, b)
+}
+
+// adopt membership and revision, keep the higher same-UUID level
+// (the self-join that follows reports it - see restoreSoftVersion)
+func keepSoftVersion(adopted, known *smapX) *smapX {
+	if known != nil && adopted.UUID == known.UUID && known.higherSoftVersion(adopted) {
+		adopted = adopted.clone()
+		adopted.SoftVersion = known.SoftVersion
 	}
-	return a
+	return adopted
+}
+
+// change-of-mind #1 and #2 bypass startupWeights: include joins during discovery
+func (p *proxy) adoptStartupSmap(smap *smapX) *smapX {
+	p.owner.smap.mu.Lock()
+	defer p.owner.smap.mu.Unlock()
+
+	smap = keepSoftVersion(smap, p.owner.smap.get())
+	pr := p.primary()
+	pr.reg.mpl.Lock()
+	for _, reg := range pr.reg.pool {
+		smap = keepSoftVersion(smap, reg.Smap)
+	}
+	pr.reg.pool = nil
+	pr.reg.mpl.Unlock()
+	smap.Pmap[p.SID()] = p.startupSelf(smap)
+	p.owner.smap.put(smap)
+	return smap
 }
 
 // preserve the highest published level even if its Smap revision is older
@@ -347,9 +371,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 			if _, err := maxVerSmap.IsDupNet(p.si); err != nil {
 				cos.ExitLogf("%s: %v", cmn.BadSmapPrefix, err)
 			}
-			maxVerSmap.Pmap[p.SID()] = p.startupSelf(maxVerSmap)
-			p.owner.smap.put(maxVerSmap)
-			p.clearRegpool()
+			maxVerSmap = p.adoptStartupSmap(maxVerSmap)
 			nlog.Infof("%s: change-of-mind #1: joining via %s[P])", p.si, maxVerSmap.Primary.StringEx())
 			if err := p.secondaryStartup(maxVerSmap); err != nil {
 				cos.ExitLogf("%s: %v", cmn.BadSmapPrefix, err)
@@ -876,8 +898,7 @@ func (p *proxy) discoverMeta(smap *smapX) {
 				goto merge
 			}
 			nlog.Infof("%s: change-of-mind #2 %s <= max-ver %s", p, smap.StringEx(), cm.Smap.StringEx())
-			cm.Smap.Pmap[p.SID()] = p.startupSelf(cm.Smap)
-			p.owner.smap.put(cm.Smap)
+			p.adoptStartupSmap(cm.Smap)
 			return
 		}
 		// FATAL: cluster integrity error (cie)
@@ -1114,6 +1135,9 @@ func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *
 			after.Smap.Primary.IsProxy() && !after.Smap.Primary.InMaintOrDecomm() &&
 			after.Smap.UUID == confirmed.UUID && after.Smap.Primary.ID() == confirmed.Primary.ID() &&
 			after.Smap.Version <= confirmed.Version {
+			// a registration during confirmation may have raised the level
+			confirmed = keepSoftVersion(confirmed, after.Smap)
+			confirmed.Pmap[p.SID()] = p.startupSelf(confirmed)
 			return confirmed
 		}
 	}
@@ -1191,7 +1215,6 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 		nlog.Warningf("%s: cannot adopt confirmed %s: %v - proceeding with primary startup", p, smap, err)
 		return nil
 	}
-	smap.Pmap[p.SID()] = p.startupSelf(smap)
 	return smap
 }
 

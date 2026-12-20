@@ -466,7 +466,7 @@ func (h *htrun) onPrimaryDown(self *proxy, senderID string) {
 		if nlog.Stopping() {
 			return
 		}
-		// use HRW ordering
+		// at or above the primary's version first, then HRW (see voteOnProxy)
 		nextPrimaryProxy, err := clone.HrwProxy(clone.Primary.ID())
 		if err != nil {
 			if !nlog.Stopping() {
@@ -695,8 +695,7 @@ func (h *htrun) voteOnProxy(daemonID, currPrimaryID string) (bool, error) {
 		return false, nil
 	}
 
-	// Second: Vote according to whether or not the candidate is the Highest Random Weight remaining
-	// in the Smap
+	// use the same version preference and HRW order as the initiator
 	smap := h.owner.smap.get()
 	nextPrimaryProxy, err := smap.HrwProxy(currPrimaryID)
 	if err != nil {

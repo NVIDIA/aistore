@@ -42,7 +42,7 @@ type (
 		// added in v5.2: targets only; nil when not weighted (see weight.go)
 		Placement *PlacementConf `json:"placement,omitempty" msg:"pl,omitempty"`
 
-		// added in v5.3: last reported version, informational only
+		// added in v5.3: last reported version, for display and proxy selection
 		SoftVersion string `json:"soft_version,omitempty" msg:"sv,omitempty"`
 	}
 

@@ -1097,7 +1097,8 @@ func (c *clupost) recheckJoin(smap *smapX) error {
 
 // record the version of an existing member that fails checkJoinVer (see checkMembersVer, startupWeights)
 func (c *clupost) noteRejectedVer() {
-	if c.smap.GetNode(c.nsi.ID()) == nil {
+	osi := c.smap.GetNode(c.nsi.ID())
+	if osi == nil || !osi.SameIncarnation(c.nsi) {
 		return
 	}
 	if parsed, ok := cos.ParseVersion(c.nversStr); ok && cos.VersionAtLeast(c.nversStr, cmn.MinVerNodeJoin) {

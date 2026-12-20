@@ -97,6 +97,7 @@ type (
 		flags       cos.BitFlags // enum cmn.Snode* to set or clear
 		nver        int64        // new Smap version (cloned and modified `smap` - see above)
 		status      int          // resulting http.Status*
+		icChanged   bool         // restaffed on software version publication
 		interrupted bool         // target reports interrupted rebalance
 		restarted   bool         // target reports cold restart (powercycle)
 		skipReb     bool         // skip rebalance when target added/removed
@@ -176,19 +177,12 @@ func (m *smapX) init(tsize, psize int) {
 // executed only by primary
 func (m *smapX) staffIC() (changed bool) {
 	members := meta.NodeMap{m.Primary.ID(): m.Primary}
-	// prefer electable proxies; within each group, retain existing members first
-	for _, nonElectable := range []bool{false, true} {
-		for _, existing := range []bool{true, false} {
-			for pid, psi := range m.Pmap {
-				if len(members) >= meta.DfltCountIC {
-					break
-				}
-				if psi.InMaintOrDecomm() || psi.Flags.IsSet(meta.SnodeNonElectable) != nonElectable || psi.IsIC() != existing {
-					continue
-				}
-				members[pid] = psi
-			}
+	for len(members) < meta.DfltCountIC {
+		psi := m.HrwICMember(members)
+		if psi == nil {
+			break
 		}
+		members[psi.ID()] = psi
 	}
 	// apply only membership changes, without clearing and re-adding retained members
 	for pid, psi := range m.Pmap {

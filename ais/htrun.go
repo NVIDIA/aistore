@@ -570,13 +570,7 @@ func (h *htrun) loadSmap() (smap *smapX, reliable bool) {
 	if err := smap.checkSoftVersion(); err != nil {
 		cos.ExitLog(err)
 	}
-	// keep the cluster level, discard node reports from before the restart
-	smap.Primary.SoftVersion = "" // decoded separately from Pmap
-	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
-		for _, si := range nodes {
-			si.SoftVersion = ""
-		}
-	}
+	// preserve the same HRW inputs on every copy of this Smap (see meta.HrwProxy)
 	node := smap.GetNode(h.SID())
 	if node == nil {
 		var (

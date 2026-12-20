@@ -25,8 +25,7 @@ import (
 // - the result returned by the routines below depends on Smap state, not just membership:
 //   InMaintOrDecomm nodes are skipped
 //   (and at least in one case non-electable proxies are skipped as well)
-// - object selectors break hash ties by target ID; proxy and task selectors retain
-//   their original tie handling (a collision of 64-bit hashes is extremely unlikely).
+// - object, election, and IC membership selectors break hash ties by node ID.
 // - HrwName2T and friends are uniform; HrwObj* apply bucket placement and target weights.
 //
 // See also: fs/hrw.go
@@ -83,27 +82,58 @@ func (smap *Smap) HrwHash2Tall(digest uint64) (si *Snode, err error) {
 	return si, err
 }
 
-func (smap *Smap) HrwProxy(idToSkip string) (pi *Snode, err error) {
-	var maxH uint64
+// election and graceful handoff: prefer proxies at or above the primary's version, then HRW
+func (smap *Smap) HrwProxy(idToSkip string) (*Snode, error) {
+	psi := smap.hrwProxy(idToSkip, nil)
+	if psi == nil {
+		return nil, cmn.NewErrNoNodes(apc.Proxy, len(smap.Pmap))
+	}
+	return psi, nil
+}
+
+// select the next IC member; non-electable proxies can fill vacant seats
+func (smap *Smap) HrwICMember(members NodeMap) *Snode {
+	debug.Assert(members != nil)
+	return smap.hrwProxy("", members)
+}
+
+func (smap *Smap) hrwProxy(skip string, members NodeMap) (best *Snode) {
+	// all voters must use the same published versions, never local observations
+	var ver string
+	if smap.SoftVersion != "" && smap.Primary != nil {
+		ver = smap.Primary.SoftVersion
+	}
 	for pid, psi := range smap.Pmap {
-		if pid == idToSkip {
+		if pid == skip || psi.InMaintOrDecomm() || members[pid] != nil {
 			continue
 		}
-		if psi.Flags.IsSet(SnodeNonElectable) {
+		if members == nil && psi.nonElectable() {
 			continue
 		}
-		if psi.InMaintOrDecomm() {
-			continue
-		}
-		if d := psi.digest(); d >= maxH {
-			maxH = d
-			pi = psi
+		if best == nil || preferProxy(psi, best, ver, members != nil) {
+			best = psi
 		}
 	}
-	if pi == nil {
-		err = cmn.NewErrNoNodes(apc.Proxy, len(smap.Pmap))
+	return best
+}
+
+// - IC: electable first, then existing members (no churn as proxies get upgraded)
+// - prefer proxies at or above the primary's version (major.minor), then HRW
+func preferProxy(psi, best *Snode, ver string, ic bool) bool {
+	if ic {
+		if psi.nonElectable() != best.nonElectable() {
+			return !psi.nonElectable()
+		}
+		if psi.IsIC() != best.IsIC() {
+			return psi.IsIC()
+		}
 	}
-	return pi, err
+	if ver != "" {
+		if pok, bok := cos.VersionAtLeast(psi.SoftVersion, ver), cos.VersionAtLeast(best.SoftVersion, ver); pok != bok {
+			return pok
+		}
+	}
+	return hrwHashGreater(psi.digest(), psi, best.digest(), best)
 }
 
 func (smap *Smap) HrwIC(uuid string) (pi *Snode, err error) {
