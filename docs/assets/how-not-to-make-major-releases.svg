@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="916" viewBox="0 0 1200 916"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Two absent nodes during a rolling upgrade</title>
+  <desc id="desc">Three gateways and four storage nodes start on the old release. A storage node in
+    maintenance remains in the cluster map. Another loses power and is removed. At handoff the
+    new primary knows its own version and collects fresh reports. Five of six members run the new
+    release, with one version unknown. A day later the repaired node reports the new release. The
+    primary then records the new version in the cluster map. A month later the removed node boots
+    the old release and cannot rejoin.</desc>
+  <style>
+    text { font: 22px Arial, "Liberation Sans", sans-serif; fill: #425669 }
+    .head { font-size: 25px; font-weight: 700; fill: #162d3c }
+    .strong { font-weight: 600; fill: #162d3c }
+    .green { font-weight: 700; fill: #326c0c }
+    .red { font-weight: 700; fill: #b52e3e }
+    .axis { font-size: 20px; font-weight: 500; fill: #526678 }
+    .v52 { stroke: #9daebc; stroke-width: 14 }
+    .v53 { stroke: #5a980f; stroke-width: 14 }
+    .primary { stroke: #162d3c; stroke-width: 4 }
+    .guide { stroke: #b5c3cd; stroke-width: 2; stroke-dasharray: 4 7 }
+    .cross { stroke: #bb3041; stroke-width: 5; stroke-linecap: round }
+  </style>
+
+  <!-- shared time axis: handoff 493, last report 846, version in the map 924, rejoin 1100 -->
+  <rect width="1200" height="916" fill="white"/>
+  <rect x="924" y="98" width="252" height="796" fill="#f1f7e9"/>
+  <path d="M24 59H1176 M24 448H1176 M24 710H1176" stroke="#d1dae1" stroke-width="2"/>
+  <path d="M493 98V894" stroke="#8294a4" stroke-width="2" stroke-dasharray="5 7"/>
+  <path d="M924 98V894" stroke="#568d19" stroke-width="2.5"/>
+
+  <g id="legend">
+    <text class="head" x="24" y="38">Rolling upgrade</text>
+    <path class="v52" d="M258 30h42"/>
+    <text class="strong" x="313" y="38">Old</text>
+    <path class="v53" d="M395 30h42"/>
+    <text class="strong" x="450" y="38">New</text>
+    <path class="primary" d="M536 24h44"/>
+    <path class="v53" d="M536 36h44"/>
+    <text x="594" y="38">Primary</text>
+    <text class="axis" x="1096" y="37" text-anchor="end">Time</text>
+    <path d="M1108 30h65m-10-10 10 10-10 10" stroke="#526678" stroke-width="2.5" fill="none"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="strong" x="493" y="89">Planned handoff</text>
+    <text class="green" x="924" y="89">New version in the map</text>
+  </g>
+
+  <!-- node restarts leave a gap; the black line follows the primary -->
+  <g id="nodes">
+    <text x="24" y="141">Gateway 1</text>
+    <text x="24" y="181">Gateway 2</text>
+    <text x="24" y="221">Gateway 3</text>
+    <text x="24" y="268">Storage 1</text>
+    <text x="24" y="308">Storage 2</text>
+    <text class="strong" x="24" y="358">Storage 3</text>
+    <text class="strong" x="24" y="410">Storage 4</text>
+    <text x="135" y="358">Bad disk</text>
+    <text x="135" y="410">Power loss</text>
+    <path class="v52" d="M258 133H320 M258 173H396 M258 213H493 M258 260H584 M258 300H674
+                          M258 350H306 M258 402H292 M1024 402H1081"/>
+    <path class="v53" d="M346 133H1176 M422 173H1176 M541 213H1176 M610 260H1176
+                          M700 300H1176 M846 350H1176"/>
+    <path class="primary" d="M258 200H493 M493 120H1176"/>
+    <path class="guide" d="M506 350H647"/>
+    <text x="316" y="358">In maintenance</text>
+    <text class="green" x="834" y="358" text-anchor="end">Back a day later</text>
+    <path class="cross" d="M303 395l14 14m0-14-14 14 M1093 395l14 14m0-14-14 14"/>
+    <text x="330" y="410">Removed</text>
+    <text class="strong" x="1050" y="384" text-anchor="middle">A month later</text>
+  </g>
+
+  <!-- versions known to the current primary, including its own -->
+  <g id="reports">
+    <text class="head" x="24" y="500">What the</text>
+    <text class="head" x="24" y="531">primary knows</text>
+    <text x="24" y="572">Members known to be</text>
+    <text x="24" y="599">on the new release</text>
+    <g text-anchor="end">
+      <text x="243" y="497">6</text>
+      <text x="243" y="527">5</text>
+      <text x="243" y="677">0</text>
+    </g>
+    <path class="guide" d="M258 489H846 M258 519H700"/>
+    <path d="M258 669H1176" stroke="#ccd6de" stroke-width="2"/>
+    <path d="M258 669H346V639H422V609H493" fill="none" stroke="#7a90a2" stroke-width="5"/>
+    <path d="M493 609V639H517V609H541V579H610V549H700V519H846V489H1176"
+          stroke="#162d3c" stroke-width="5" fill="none" stroke-linejoin="round"/>
+    <circle cx="493" cy="639" r="6" fill="#162d3c"/>
+    <circle cx="846" cy="489" r="8" fill="#162d3c" stroke="white" stroke-width="3"/>
+    <text x="475" y="590" text-anchor="end">Old primary</text>
+    <text x="535" y="649">New primary counts itself first</text>
+    <circle cx="801" cy="519" r="6" fill="#162d3c"/>
+    <text class="strong" x="801" y="552" text-anchor="middle">One unknown</text>
+    <text class="strong" x="1050" y="527" text-anchor="middle">All six are new</text>
+  </g>
+
+  <!-- the version survives a change of primary -->
+  <g id="cluster-version">
+    <text class="head" x="24" y="758">What the</text>
+    <text class="head" x="24" y="789">map says</text>
+    <text x="24" y="830">Cluster software</text>
+    <text x="24" y="857">version</text>
+    <text class="green" x="243" y="777" text-anchor="end">New</text>
+    <path class="guide" d="M258 769H924"/>
+    <path d="M258 847H924V769H1176" stroke="#528e0e" stroke-width="7" fill="none"/>
+    <circle cx="924" cy="769" r="9" fill="#528e0e" stroke="white" stroke-width="3"/>
+    <text x="277" y="827">Field omitted</text>
+    <text class="green" x="1050" y="751" text-anchor="middle">Never lowered</text>
+    <path d="M1100 849V814" stroke="#9daebc" stroke-width="7"/>
+    <path class="cross" d="M1092 785l16 16m0-16-16 16 M1083 813h34"/>
+    <text class="red" x="1050" y="880" text-anchor="middle">Old release refused</text>
+  </g>
+</svg>
