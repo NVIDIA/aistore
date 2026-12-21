@@ -19,7 +19,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/xact"
 )
 
 type bctx struct {
@@ -39,8 +38,9 @@ type bctx struct {
 	reqBody []byte          // request body of original request
 	perms   apc.AccessAttrs // apc.AceGET, apc.AcePATCH etc.
 
-	// 5 user or caller-provided control flags followed by
-	// 3 result flags
+	// 6 user or caller-provided control flags followed by
+	// 2 result flags
+	authorized      bool // skip the access check (the caller has already checked access)
 	skipBackend     bool // initialize bucket via `bck.InitNoBackend`
 	createAIS       bool // create ais bucket on the fly
 	dontAddRemote   bool // do not create (ie., add -> BMD) remote bucket on the fly
@@ -79,6 +79,7 @@ func freeBctx(a *bctx) {
 // initialize bucket and check access permissions
 func (bctx *bctx) init() (int, error) {
 	debug.Assert(bctx.bck != nil)
+	debug.Assert(bctx.perms != apc.AccessNone || bctx.authorized)
 
 	p := bctx.p
 	bck := bctx.bck
@@ -117,13 +118,8 @@ func (bctx *bctx) init() (int, error) {
 
 	bctx.isPresent = true
 
-	// if permissions are not explicitly specified check the default (msg.Action => permissions)
-	if bctx.perms == 0 && bctx.msg != nil {
-		dtor, ok := xact.Table[bctx.msg.Action]
-		if !ok || dtor.Access == 0 {
-			return 0, nil
-		}
-		bctx.perms = dtor.Access
+	if bctx.authorized {
+		return 0, nil
 	}
 	return bctx.accessAllowed(bck)
 }
@@ -295,7 +291,8 @@ func (bctx *bctx) _try() (*meta.Bck, int, error) {
 	}
 
 	// authorize before remote lookup (first touch)
-	if bctx.perms != apc.AccessNone {
+	if !bctx.authorized {
+		debug.Assert(bctx.perms != apc.AccessNone)
 		// bck.Init() returns ErrRemoteBckNotFound and leaves Props nil on first touch
 		if bctx.bck.Props == nil {
 			bargs := bckPropsArgs{bck: bck}

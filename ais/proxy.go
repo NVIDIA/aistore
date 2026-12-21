@@ -1410,15 +1410,14 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 		bckArgs.query = query
 		bckArgs.createAIS = false
 	}
-	bck, err = bckArgs.initAndTry()
-	freeBctx(bckArgs)
-	if err != nil {
-		return
-	}
+	defer freeBctx(bckArgs)
 
 	// action
 	switch msg.Action {
 	case apc.ActArchive:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		var (
 			bckFrom = bck
 			archMsg = &cmn.ArchiveBckMsg{}
@@ -1553,16 +1552,15 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 		bckArgs.query = query
 		bckArgs.createAIS = false
 	}
-	bck, err = bckArgs.initAndTry()
-	freeBctx(bckArgs)
-	if err != nil {
-		return
-	}
+	defer freeBctx(bckArgs)
 
 	// POST {action}
 	var xid string
 	switch msg.Action {
 	case apc.ActMoveBck:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		bckFrom := bck
 		bckTo, err := newBckFromQuname(query, true /*required*/)
 		if err != nil {
@@ -1596,6 +1594,9 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 	case apc.ActCopyBck, apc.ActETLBck:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		var (
 			bckFrom     = bck
 			bckTo       *meta.Bck
@@ -1685,6 +1686,9 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 	case apc.ActCopyObjects, apc.ActETLObjects:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		var (
 			tcomsg = &cmn.TCOMsg{}
 			bckTo  *meta.Bck
@@ -1740,6 +1744,9 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 	case apc.ActPrefetchObjects:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		// TODO: GET vs SYNC?
 		if err := cmn.ValidateRemoteBck(apc.ActPrefetchObjects, bck.Bucket()); err != nil {
 			p.writeErr(w, r, err)
@@ -1759,12 +1766,18 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 	case apc.ActRechunk:
+		if _, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		// re-chunk bucket objects according to bucket props
 		if xid, err = p.bcastBckAction(r.Method, bucket, msg, query); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
 	case apc.ActIndexShard:
+		if _, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		// ensure the system bucket for shard indices exists before starting the xaction
 		if err = p.initTrySysBck(w, r, msg, meta.SysBckShardIdx()); err != nil {
 			return
@@ -1774,11 +1787,17 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 	case apc.ActMakeNCopies:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		if xid, err = p.makeNCopies(msg, bck); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
 	case apc.ActECEncode:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		if cmn.Rom.EcStreams() > 0 {
 			if err = p.ec.on(p, p.ec.timeout()); err != nil {
 				p.writeErr(w, r, err)
@@ -1790,6 +1809,9 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 	case apc.ActCreateNBI:
+		if bck, err = bckArgs.initAndTry(); err != nil {
+			return
+		}
 		if !bck.IsRemote() {
 			p.writeErr(w, r, errRemoteOnlyNBI(bck))
 			return
@@ -2016,7 +2038,7 @@ func (p *proxy) _bcr(w http.ResponseWriter, r *http.Request, query url.Values, m
 
 	// 6. lazy-add backend_bck if present (and not skip-lookup)
 	if backend := bck.Backend(); backend != nil {
-		args := bctx{p: p, w: w, r: r, bck: backend, msg: msg, query: query}
+		args := bctx{p: p, w: w, r: r, bck: backend, msg: msg, authorized: true /*step 2*/, query: query}
 		args.createAIS = false
 		if _, err = args.try(); err != nil {
 			return
@@ -2051,7 +2073,7 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 		return
 	}
 	switch msg.Action {
-	case apc.ActRenameObject, apc.ActCheckLock, apc.ActMptUpload, apc.ActMptAbort, apc.ActMptComplete:
+	case apc.ActRenameObject, apc.ActCheckLock, apc.ActMptUpload, apc.ActMptComplete:
 		apireq.after = 2
 	}
 	if err := p.parseReq(w, r, apireq); err != nil {
@@ -2070,30 +2092,22 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 		bckArgs.w = w
 		bckArgs.r = r
 		bckArgs.msg = msg
-		bckArgs.perms = xact.Table[msg.Action].Access
 		bckArgs.bck = bck
 		bckArgs.dpq = apireq.dpq
 		bckArgs.query = apireq.query
 		bckArgs.createAIS = false
-
-		// for actions that either don't support remote buckets, or don't require that the target remote bucket exists in the cluster,
-		// set dontHeadRemote to skip adding remote bucket.
-		switch msg.Action {
-		case apc.ActRenameObject, apc.ActCheckLock:
-			bckArgs.dontHeadRemote = true
-		}
 	}
-	_, e := bckArgs.initAndTry()
-	freeBctx(bckArgs)
-	if e != nil {
-		return
-	}
+	defer freeBctx(bckArgs)
 
 	// action
 	switch msg.Action {
 	case apc.ActRenameObject:
-		if err := p.checkAccess(w, r, bck, apc.AceObjMOVE); err != nil {
-			p.statsT.IncBck(stats.ErrRenameCount, bck.Bucket())
+		bckArgs.perms = apc.AceObjMOVE
+		bckArgs.dontHeadRemote = true
+		if _, err := bckArgs.initAndTry(); err != nil {
+			if bckArgs.isPresent {
+				p.statsT.IncBck(stats.ErrRenameCount, bck.Bucket())
+			}
 			return
 		}
 		if err := _checkObjMv(bck, msg, apireq); err != nil {
@@ -2104,8 +2118,11 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 		p.relayAction(w, r, bck, apireq.items[1], msg)
 		p.statsT.IncBck(stats.RenameCount, bck.Bucket())
 	case apc.ActPromote:
-		// AcePromote already checked above - bctx.init defaults perms from xact.Table
-		// (bucket ACL, with cluster fall-through when there is no bucket entry).
+		// bucket ACL, with cluster fall-through when there is no bucket entry
+		bckArgs.perms = apc.AcePromote
+		if _, err := bckArgs.initAndTry(); err != nil {
+			return
+		}
 		args := &apc.PromoteArgs{}
 		if err := cos.MorphMarshal(msg.Value, args); err != nil {
 			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
@@ -2138,7 +2155,8 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 			writeXid(w, xid)
 		}
 	case apc.ActBlobDl:
-		if err := p.checkAccess(w, r, bck, apc.AccessRW); err != nil {
+		bckArgs.perms = apc.AccessRW
+		if _, err := bckArgs.initAndTry(); err != nil {
 			return
 		}
 		if err := cmn.ValidateRemoteBck(apc.ActBlobDl, bck.Bucket()); err != nil {
@@ -2147,13 +2165,16 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 		}
 		objName := msg.Name
 		p.relayAction(w, r, bck, objName, msg)
-	case apc.ActMptUpload, apc.ActMptAbort, apc.ActMptComplete:
-		if err := p.checkAccess(w, r, bck, apc.AccessRW); err != nil {
+	case apc.ActMptUpload, apc.ActMptComplete:
+		bckArgs.perms = apc.AccessRW
+		if _, err := bckArgs.initAndTry(); err != nil {
 			return
 		}
 		p.relayAction(w, r, bck, apireq.items[1], msg)
 	case apc.ActCheckLock:
-		if err := p.checkAccess(w, r, bck, apc.AccessRO); err != nil {
+		bckArgs.perms = apc.AccessRO
+		bckArgs.dontHeadRemote = true
+		if _, err := bckArgs.initAndTry(); err != nil {
 			return
 		}
 		p.relayAction(w, r, bck, apireq.items[1], msg)
@@ -2385,7 +2406,9 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 			bckArgs.r = r
 			bckArgs.bck = backendBck
 			bckArgs.msg = msg
-			if !nprops.BackendBck.Equal(&bck.Props.BackendBck) {
+			if nprops.BackendBck.Equal(&bck.Props.BackendBck) {
+				bckArgs.authorized = true // backend unchanged
+			} else {
 				bckArgs.perms = apc.AccessRW
 			}
 			bckArgs.dpq = apireq.dpq

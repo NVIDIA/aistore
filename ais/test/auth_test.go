@@ -22,6 +22,7 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/tools/trand"
@@ -116,6 +117,8 @@ func TestAuthRemoteBucketFirstTouchAccess(t *testing.T) {
 		shardIndex  bool
 		createNBI   bool
 		move        bool
+		cluAccess   apc.AccessAttrs
+		op          func(bp api.BaseParams, bck cmn.Bck) error
 		wantStatus  int
 		wantPresent bool
 	}{
@@ -131,6 +134,21 @@ func TestAuthRemoteBucketFirstTouchAccess(t *testing.T) {
 		{name: "unauthenticated-shard-index", exists: true, shardIndex: true, wantStatus: http.StatusUnauthorized},
 		{name: "unauthenticated-create-inventory", exists: true, createNBI: true, wantStatus: http.StatusUnauthorized},
 		{name: "unauthenticated-move", exists: true, move: true, wantStatus: http.StatusMethodNotAllowed},
+		{name: "unauthenticated-unknown-bck-post", exists: true, op: bckAct(http.MethodPost, "bogus"), wantStatus: http.StatusBadRequest},
+		{name: "unauthenticated-unknown-bck-post-missing", op: bckAct(http.MethodPost, "bogus"), wantStatus: http.StatusBadRequest},
+		{name: "unauthenticated-rebalance-bck-post", exists: true, op: bckAct(http.MethodPost, apc.ActRebalance), wantStatus: http.StatusBadRequest},
+		{name: "unauthenticated-unknown-bck-put", exists: true, op: bckAct(http.MethodPut, "bogus"), wantStatus: http.StatusBadRequest},
+		{name: "list-perm-unsupported-bck-post", exists: true, cluAccess: apc.AceObjLIST, op: bckAct(http.MethodPost, apc.ActList), wantStatus: http.StatusBadRequest},
+		{name: "list-perm-unsupported-bck-put", exists: true, cluAccess: apc.AceObjLIST, op: bckAct(http.MethodPut, apc.ActList), wantStatus: http.StatusBadRequest},
+		{name: "unauthenticated-mpt-upload", exists: true, op: objPostAct(apc.ActMptUpload), wantStatus: http.StatusUnauthorized},
+		{name: "unauthenticated-mpt-upload-missing", op: objPostAct(apc.ActMptUpload), wantStatus: http.StatusUnauthorized},
+		{name: "unauthenticated-mpt-complete", exists: true, op: objPostAct(apc.ActMptComplete), wantStatus: http.StatusUnauthorized},
+		{name: "unauthenticated-mpt-complete-missing", op: objPostAct(apc.ActMptComplete), wantStatus: http.StatusUnauthorized},
+		{name: "read-only-mpt-upload", exists: true, cluAccess: apc.AccessRO, op: objPostAct(apc.ActMptUpload), wantStatus: http.StatusForbidden},
+		{name: "read-only-mpt-complete", exists: true, cluAccess: apc.AccessRO, op: objPostAct(apc.ActMptComplete), wantStatus: http.StatusForbidden},
+		{name: "unauthenticated-mpt-abort-post", exists: true, op: objPostAct(apc.ActMptAbort), wantStatus: http.StatusBadRequest},
+		{name: "unauthenticated-mpt-abort-post-missing", op: objPostAct(apc.ActMptAbort), wantStatus: http.StatusBadRequest},
+		{name: "non-admin-mpt-upload", exists: true, cluAccess: apc.AccessRW, op: mptUpload, wantStatus: http.StatusOK, wantPresent: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			remoteBck := cmn.Bck{Name: "remote-" + trand.String(10), Provider: apc.AIS}
@@ -150,6 +168,9 @@ func TestAuthRemoteBucketFirstTouchAccess(t *testing.T) {
 			}}
 			if test.blob {
 				testBP = loginWithACLs(t, authBP, bp, smap.UUID, nil, apc.AccessRW)
+			}
+			if test.cluAccess != 0 {
+				testBP = loginWithACLs(t, authBP, bp, smap.UUID, nil, test.cluAccess)
 			}
 			if test.prefetch {
 				testBP = loginWithACLs(t, authBP, bp, smap.UUID, nil, apc.AccessRO)
@@ -185,6 +206,8 @@ func TestAuthRemoteBucketFirstTouchAccess(t *testing.T) {
 			}
 			var err error
 			switch {
+			case test.op != nil:
+				err = test.op(testBP, requestBck)
 			case test.blob:
 				_, err = api.BlobDownload(testBP, requestBck, "missing", &apc.BlobMsg{})
 			case test.createBck:
@@ -218,6 +241,41 @@ func TestAuthRemoteBucketFirstTouchAccess(t *testing.T) {
 				linkedBck.String(), test.wantPresent, present)
 		})
 	}
+}
+
+func bckAct(method, action string) func(api.BaseParams, cmn.Bck) error {
+	return func(bp api.BaseParams, bck cmn.Bck) error {
+		return actReq(bp, method, apc.URLPathBuckets.Join(bck.Name), bck, action)
+	}
+}
+
+func objPostAct(action string) func(api.BaseParams, cmn.Bck) error {
+	return func(bp api.BaseParams, bck cmn.Bck) error {
+		return actReq(bp, http.MethodPost, apc.URLPathObjects.Join(bck.Name, "obj-"+trand.String(8)), bck, action)
+	}
+}
+
+func actReq(bp api.BaseParams, method, path string, bck cmn.Bck, action string) error {
+	bp.Method = method
+	reqParams := api.AllocRp()
+	defer api.FreeRp(reqParams)
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = path
+		reqParams.Body = cos.MustMarshal(apc.ActMsg{Action: action})
+		reqParams.Header = http.Header{cos.HdrContentType: []string{cos.ContentJSON}}
+		reqParams.Query = bck.AddToQuery(nil)
+	}
+	return reqParams.DoRequest()
+}
+
+func mptUpload(bp api.BaseParams, bck cmn.Bck) error {
+	args := &api.MptArgs{BaseParams: bp, Bck: bck, ObjName: "mpt-" + trand.String(8)}
+	uploadID, err := api.CreateMultipartUpload(args)
+	if err != nil {
+		return err
+	}
+	return api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: *args, UploadID: uploadID})
 }
 
 func TestAuth(t *testing.T) {
@@ -255,6 +313,29 @@ func TestAuth(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	userBP := aisBP
 	userBP.Token = tok.Token
+
+	for _, test := range []struct {
+		name, token string
+		bck         cmn.Bck
+		status      int
+		wantDelta   int64
+	}{
+		{"rename-no-token", "", bck, http.StatusUnauthorized, 1},
+		{"rename-forbidden", userBP.Token, bck, http.StatusForbidden, 1},
+		{"rename-missing-bucket", aisBP.Token, cmn.Bck{Name: trand.String(10), Provider: apc.AIS}, http.StatusNotFound, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bp := tools.BaseAPIParams(smap.Primary.URL(cmn.NetPublic))
+			bp.Token = test.token
+			before, err := api.GetDaemonStats(aisBP, smap.Primary)
+			tassert.CheckFatal(t, err)
+			expectStatus(t, api.RenameObject(bp, test.bck, "src", "dst"), test.status)
+			after, err := api.GetDaemonStats(aisBP, smap.Primary)
+			tassert.CheckFatal(t, err)
+			delta := tools.GetNamedStatsVal(after, stats.ErrRenameCount) - tools.GetNamedStatsVal(before, stats.ErrRenameCount)
+			tassert.Errorf(t, delta == test.wantDelta, "rename errors increased by %d, expected %d", delta, test.wantDelta)
+		})
+	}
 
 	t.Run("success", func(t *testing.T) {
 		t.Run("bucket", func(t *testing.T) {
