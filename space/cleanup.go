@@ -86,9 +86,9 @@ type (
 	// stats.Tracker (CleanupStoreCount/CleanupStoreSize) and are not
 	// duplicated here.
 	clnStats struct {
-		visits           atomic.Int64 // LOMs classified by visitObj (passed both gates)
-		tooFresh         atomic.Int64 // files skipped by the outer mtime gate (visit: mtime+dont>now)
-		recentlyAccessed atomic.Int64 // LOMs skipped by the inner atime gate (visitObj: xattr atime+dont>now)
+		visits           atomic.Int64 // LOMs classified after both time checks
+		tooFresh         atomic.Int64 // recently written files skipped by visit (mtime)
+		recentlyAccessed atomic.Int64 // recently served objects skipped by visitObj (atime)
 		migrated         atomic.Int64 // classified misplaced via cluster-HRW (peerReply)
 		localMisplc      atomic.Int64 // classified misplaced via local-mpath HRW (default arm)
 		orphans          atomic.Int64 // orphan chunks observed by visitChunk
@@ -677,10 +677,7 @@ func (j *clnJ) visit(fqn string, de fs.DirEntry) error {
 	if finfo, err := os.Lstat(fqn); err == nil {
 		mtime := finfo.ModTime()
 		if mtime.Add(j.dont()).After(j.now) {
-			// skipping - file written/migrated within `dont_cleanup_time`
-			// window; would-have-classified but the outer mtime gate is
-			// closed. Surface the deferral so operators don't conflate
-			// "nothing to clean" with "lots to clean, just too fresh".
+			// count files written or migrated within dont_cleanup_time separately
 			j.ini.Xaction.stats.tooFresh.Add(1)
 			return nil
 		}
@@ -1046,11 +1043,7 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 		return
 	}
 
-	// inner atime gate (LRU semantics): skip if the LOM xattr atime says it
-	// was recently served. Distinct from visit()'s outer mtime gate, which
-	// catches just-written files. Bumping a separate counter so an operator
-	// can tell "deferred because just rebalanced" (too-fresh) apart from
-	// "deferred because actively served" (recently-accessed).
+	// visit checked mtime above. Check LOM atime to skip recently served objects.
 	atime := lom.Atime()
 	if atime.Add(j.dont()).After(j.now) {
 		if cmn.Rom.V(5, cos.ModSpace) {

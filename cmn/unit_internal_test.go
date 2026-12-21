@@ -92,12 +92,12 @@ func omittableNames(c *ClusterConfig) []string {
 // versions -----------------------------------------------------------------
 //
 
-// remove node-to-node checks as the join floor advances
+// remove obsolete node compatibility checks when raising MinVerNodeJoin
 // - CLI and persisted metadata may still need the release constant
-func TestMinVerAboveJoinFloor(t *testing.T) {
+func TestMinVerNodeJoin(t *testing.T) {
 	for _, ver := range []string{Ver5_1, Ver5_2, Ver5_3} {
 		if cos.VersionAtLeast(MinVerNodeJoin, ver) {
-			t.Errorf("join floor %s: remove pre-%s node compatibility checks", MinVerNodeJoin, ver)
+			t.Errorf("MinVerNodeJoin is %s: remove pre-%s node compatibility checks", MinVerNodeJoin, ver)
 		}
 	}
 }

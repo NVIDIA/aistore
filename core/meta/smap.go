@@ -80,7 +80,7 @@ type (
 		Primary      *Snode  `json:"proxy_si"`
 		Tmap         NodeMap `json:"tmap"`                   // [tid => Snode]
 		UUID         string  `json:"uuid"`                   // is assigned once at creation time, never changes
-		SoftVersion  string  `json:"soft_version,omitempty"` // persisted cluster compatibility level (major.minor)
+		SoftVersion  string  `json:"soft_version,omitempty"` // computed software version of the cluster (major.minor)
 		CreationTime string  `json:"creation_time"`          // UTC creation timestamp, cos.DateTimeSec
 		Version      int64   `json:"version,string"`
 	}

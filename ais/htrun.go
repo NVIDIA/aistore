@@ -1000,8 +1000,7 @@ func (h *htrun) signIntra(req *http.Request, smap *smapX) {
 	sbFree(sb)
 }
 
-// verify an intra-cluster control-plane request against the sender's
-// Smap-resident verifying key. Caller gates on cmn.Rom.SignVerifyEnabled().
+// when enabled, verify the control request using the sender's key from the Smap
 func (h *htrun) verifyIntra(r *http.Request, snode *meta.Snode, sid, sname string, smap *smapX) (int, error) {
 	if !cmn.Rom.SignVerifyEnabled() {
 		return 0, nil

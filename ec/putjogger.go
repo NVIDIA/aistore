@@ -523,7 +523,7 @@ func (c *putJogger) invalidate(lom *core.LOM) {
 			nlog.Warningln("ec-encode invalidate: keep", lom.Cname()+":", errL)
 			return
 		}
-		// retain the floor even when failure preceded generation allocation
+		// remember the old generation even if the encode failed before allocating a new one
 		g.gen.next(md.Generation, time.Now().UnixNano())
 		err = cos.RemoveFile(fqn)
 	}

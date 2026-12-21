@@ -352,6 +352,7 @@ func (pkr *palive) closeCh() {
 	pkr.stoppedCh, pkr.toRemoveCh = nil, nil
 }
 
+// after keepalive retries fail, remove only the node incarnations we probed
 func (pkr *palive) _pre(ctx *smapModifier, clone *smapX) error {
 	ctx.smap = pkr.p.owner.smap.get()
 	if !ctx.smap.isPrimary(pkr.p.si) {
@@ -407,6 +408,7 @@ loop:
 	return nil
 }
 
+// after keepalive removes nodes, distribute the Smap and update any new IC members
 func (pkr *palive) _final(ctx *smapModifier, clone *smapX) {
 	msg := pkr.p.newAmsg(ctx.msg, nil)
 	debug.Assert(clone._sgl != nil)

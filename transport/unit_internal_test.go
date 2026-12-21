@@ -690,7 +690,7 @@ func TestRxTimeoutReadSize(t *testing.T) {
 	}{
 		{time.Nanosecond, 1},
 		{600 * time.Millisecond, 26214}, // 400ms at 64KiB/s
-		{16 * time.Second, 699050},      // valid with default idle teardown; no 1MiB floor
+		{16 * time.Second, 699050},      // default idle timeout permits a renewal size below 1MiB
 		{5 * time.Minute, 25 * cos.MiB / 2},
 		{time.Hour, cmn.XferMaxRenew},
 	}

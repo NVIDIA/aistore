@@ -63,7 +63,6 @@ type (
 		put(bmd *bucketMD)
 		putPersist(bmd *bucketMD, payload msPayload) error
 		persist(clone *bucketMD, payload msPayload) error
-		modify(*bmdModifier) (*bucketMD, error)
 	}
 	bmdOwnerBase struct {
 		bmd ratomic.Pointer[bucketMD]
@@ -82,7 +81,6 @@ type (
 
 		msg *apc.ActMsg
 
-		smap          *smapOwner       // serialize version-gated BMD publication with joins
 		propsToUpdate *cmn.BpropsToSet // update existing props
 		revertProps   *cmn.BpropsToSet // props to revert
 		setProps      *cmn.Bprops      // new props to set
@@ -92,6 +90,7 @@ type (
 		bcks  []*meta.Bck
 
 		wait         bool
+		lockSmap     bool // serialize the version check and BMD update with joins
 		needReMirror bool
 		needReEC     bool
 		needReChunks bool
@@ -206,10 +205,10 @@ func (m *bucketMD) clone() *bucketMD {
 
 // compute once before publishing the BMD
 func (m *bucketMD) requiredSoftVer() (minVer, what string) {
-	var placement, onDemand *meta.Bck
+	var placement, rlOnDemand *meta.Bck
 	m.RangeProps(func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool {
 		if props.RateLimit.Backend.OnDemand {
-			onDemand = meta.NewBck(name, provider, ns, props)
+			rlOnDemand = meta.NewBck(name, provider, ns, props)
 			return true // highest requirement
 		}
 		if props.Placement != nil && placement == nil {
@@ -217,8 +216,8 @@ func (m *bucketMD) requiredSoftVer() (minVer, what string) {
 		}
 		return false
 	})
-	if onDemand != nil {
-		return cmn.Ver5_3, "bucket " + onDemand.Cname("") + " backend on-demand rate limiting"
+	if rlOnDemand != nil {
+		return cmn.Ver5_3, "bucket " + rlOnDemand.Cname("") + " backend on-demand rate limiting"
 	}
 	if placement != nil {
 		return cmn.Ver5_2, "bucket " + placement.Cname("") + " placement override"
@@ -352,26 +351,20 @@ func (bo *bmdOwnerPrx) putPersist(bmd *bucketMD, payload msPayload) (err error) 
 
 func (*bmdOwnerPrx) persist(_ *bucketMD, _ msPayload) (err error) { debug.Assert(false); return }
 
-// under lock
-func (bo *bmdOwnerPrx) _pre(ctx *bmdModifier) (clone *bucketMD, err error) {
-	clone = bo.get().clone()
-	if err = ctx.pre(ctx, clone); err != nil || ctx.terminate {
-		return
-	}
-	err = bo.putPersist(clone, nil)
-	return
-}
-
 // lock order: Smap -> BMD -> RMD (placement); release before metasync
-func (bo *bmdOwnerPrx) modify(ctx *bmdModifier) (clone *bucketMD, err error) {
-	if ctx.smap != nil {
-		ctx.smap.mu.Lock()
+func (p *proxy) modifyBMD(ctx *bmdModifier) (clone *bucketMD, err error) {
+	bo := p.owner.bmd
+	if ctx.lockSmap {
+		p.owner.smap.mu.Lock()
 	}
 	bo.Lock()
-	clone, err = bo._pre(ctx)
+	clone = bo.get().clone()
+	if err = ctx.pre(ctx, clone); err == nil && !ctx.terminate {
+		err = bo.putPersist(clone, nil)
+	}
 	bo.Unlock()
-	if ctx.smap != nil {
-		ctx.smap.mu.Unlock()
+	if ctx.lockSmap {
+		p.owner.smap.mu.Unlock()
 	}
 	if err != nil || ctx.terminate {
 		if clone._sgl != nil {
@@ -451,11 +444,6 @@ func (*bmdOwnerTgt) persist(clone *bucketMD, payload msPayload) (err error) {
 	err = fmt.Errorf("failed to store %s on any of the mountpaths (%d)", clone, availCnt)
 	nlog.Errorln(err)
 	return
-}
-
-func (*bmdOwnerTgt) modify(_ *bmdModifier) (*bucketMD, error) {
-	debug.Assert(false)
-	return nil, nil
 }
 
 //nolint:dupl // BMD vs EtlMD: similar code, different types

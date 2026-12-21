@@ -221,7 +221,7 @@ func (p *proxy) secondaryStartup(smap *smapX, primaryURLs ...string) error {
 	return nil
 }
 
-// keep the published join floor while rebuilding or adopting the Smap
+// include our version at startup only if the cluster has published its software level
 func (p *proxy) startupSelf(smap *smapX) *meta.Snode {
 	si := p.si.Clone()
 	if smap != nil && smap.SoftVersion != "" {
@@ -230,7 +230,7 @@ func (p *proxy) startupSelf(smap *smapX) *meta.Snode {
 	return si
 }
 
-// membership and the compatibility level can come from different revisions
+// membership and cluster software version can come from different revisions
 func maxStartupSmap(a, b *smapX) *smapX {
 	if a == nil {
 		return b
@@ -300,7 +300,7 @@ func (p *proxy) mergeSoftVersions(clone, other *smapX) {
 // is key to understanding how network address changes propagate:
 //
 // 1. Primary starts with a fresh Smap seeded with self. The loaded Smap, if any,
-//    contributes UUID, version, creation time and the join floor - its Pmap/Tmap entries are intentionally
+//    contributes UUID, version, creation time and SoftVersion - its Pmap/Tmap entries are intentionally
 //    discarded during this first phase. This eliminates stale-address conflicts and
 //    helps the primary determine whether it is truly the designated leader
 //    (with no prior joins, the chances of a "change-of-mind" are minimized).
@@ -663,9 +663,8 @@ func (p *proxy) _cluConfig(smap *smapX) (config *globalConfig, err error) {
 		}
 	}
 
-	// update _or_ create version 1; set config (primary, original, discovery) URLs
-	// NOTE: using cmn.NetIntraControl network for all  three
-	config, err = p.owner.config.modify(&configModifier{
+	// on primary startup, initialize or refresh the cluster UUID and intra-control URLs
+	config, err = p.modifyConfig(&configModifier{
 		pre: func(_ *configModifier, clone *globalConfig) (bool /*updated*/, error) {
 			clone.Proxy.PrimaryURL = p.si.URL(cmn.NetIntraControl)
 			if orig != "" {
@@ -1283,7 +1282,8 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 	}
 	if after.Config != before.Config {
 		var err error
-		after.Config, err = p.owner.config.modify(&configModifier{
+		// persist the newer config recovered from joining nodes
+		after.Config, err = p.modifyConfig(&configModifier{
 			pre: func(_ *configModifier, clone *globalConfig) (bool, error) {
 				*clone = *after.Config
 				return true, nil
@@ -1343,7 +1343,8 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 
 	after.Smap.Version += 50
 
-	config, errN := p.owner.config.modify(&configModifier{
+	// point the recovered config at the proxy taking over as primary
+	config, errN := p.modifyConfig(&configModifier{
 		pre: func(_ *configModifier, clone *globalConfig) (bool, error) {
 			clone.Proxy.PrimaryURL = p.si.URL(cmn.NetIntraControl)
 			clone.Version++

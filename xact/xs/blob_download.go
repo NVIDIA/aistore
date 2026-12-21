@@ -85,7 +85,7 @@ type (
 		adv      load.Advice
 		xact.Base
 		bdm         bdMetrics   // resolved once in factory.Start
-		finalizing  atomic.Bool // CAS gate to execute once
+		finalizing  atomic.Bool // only one goroutine finalizes
 		wg          sync.WaitGroup
 		pin         *core.ObjPin // remote version to match (see RenewBlobDl)
 		remCksum    *cos.Cksum   // remote checksum, if any, to store as is (see useRemCksum)

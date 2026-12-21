@@ -272,9 +272,8 @@ func etlParseObjectReq(r *http.Request) (etlName, secret string, bck *meta.Bck, 
 // destination for the resulting name), which validates the same secret.
 // The secret lives and dies with its ETL.
 //
-// Pods cannot sign (not in Smap, no signing key) and carry no AuthN token;
-// requests here bypass both verifyObjVerb and checkIntra by design - the
-// secret is the sole gate.
+// Pods carry no AuthN token. The target checks only the ETL secret and
+// skips verifyObjVerb and checkIntra.
 // Pods reach the target via its intra-cluster (NetIntraData) URL.
 //
 // TODO: review/improve the secret's lifecycle

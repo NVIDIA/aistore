@@ -161,7 +161,7 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	}
 
 	//
-	// (I.2) Prepare phase - local changes.
+	// (I.2) stop metasync locally before asking peers to commit the primary change
 	//
 	err := p.owner.smap.modify(&smapModifier{pre: func(_ *smapModifier, clone *smapX) error {
 		clone.Primary = npsi
@@ -573,7 +573,7 @@ func (p *proxy) msyncForceAll(w http.ResponseWriter, r *http.Request, msg *apc.A
 		victimVer = int64(v)
 	}
 
-	// 1. Smap (special care)
+	// 1. after force-join, distribute a Smap newer than both clusters' copies before sending the rest
 	nver := max(cm.Smap.Version, victimVer) + 100
 	nlog.Warningln("metasync \"bumped\" Smap", cm.Smap.Version, "=>", nver)
 	sctx := &smapModifier{
@@ -610,17 +610,21 @@ func (p *proxy) msyncForceAll(w http.ResponseWriter, r *http.Request, msg *apc.A
 // becoming
 //
 
-func (p *proxy) becomeNewPrimary(proxyIDToRemove string) {
+func (p *proxy) becomeNewPrimary(vr *VoteRecord) {
 	ctx := &smapModifier{
 		pre:   p._becomePre,
 		final: p._becomeFinal,
-		sid:   proxyIDToRemove,
+	}
+	if vr != nil {
+		ctx.sid = vr.Primary
+		ctx.voteUUID, ctx.voteVer = vr.Smap.UUID, vr.Smap.SoftVersion
 	}
 	err := p.owner.smap.modify(ctx)
 	cos.AssertNoErr(err)
 	p.regSoftVersionHK()
 }
 
+// on election or handoff, initialize primary state before publishing self as primary
 func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 	if !clone.isPresent(p.si) {
 		cos.Assertf(false, "%s must always be present in the %s", p.si, clone.pp())
@@ -636,6 +640,7 @@ func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 
 	p.iniPrimaryState() // allocate _before_ publishing the clone that makes isPrimary(self) true
 	clone.Primary = clone.GetProxy(p.SID())
+	clone.recoverVoteVersion(ctx.voteUUID, ctx.voteVer)
 	if clone.SoftVersion != "" {
 		clone.Primary.SoftVersion = cmn.VersionAIStore
 	}
@@ -644,6 +649,7 @@ func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
+// after taking over, refresh cluster URLs and distribute metadata and IC ownership
 func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 	var (
 		bmd   = p.owner.bmd.get()
@@ -652,6 +658,7 @@ func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 		pairs = []revsPair{{clone, msg}, {bmd, msg}, {rmd, msg}}
 	)
 	nlog.Infoln(p.String(), "distributing [", clone.String(), bmd.String(), rmd.String(), "]")
+	p.logSoftVersion(clone)
 	config, err := p.ensureConfigURLs()
 	if err != nil {
 		nlog.Errorln(err)
@@ -881,7 +888,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !prepare {
-			p.becomeNewPrimary("")
+			p.becomeNewPrimary(nil)
 		}
 		return
 	}
@@ -900,6 +907,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// commit the handoff locally on the other proxies
 	ctx := &smapModifier{pre: func(_ *smapModifier, clone *smapX) error { clone.Primary = psi; return nil }}
 	err = p.owner.smap.modify(ctx)
 	debug.AssertNoErr(err)

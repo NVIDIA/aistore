@@ -34,7 +34,7 @@ import (
 // TODO:
 // * URL change under an existing alias (persistent set-config) skips refresh on every node:
 //   - EqualRemAIS compares aliases and ignores their URL lists
-//   - the same check gates t.remaisConfig and the proxy-side refresh
+//   - t.remaisConfig and the proxy refresh both rely on this check
 // * removing (via set-config) the ais backend key leaves proxy caches stale:
 //   - t.remaisConfig installs an empty backend with appliedCfgVer == 0
 //   - proxies wait for the requested version, exhaust retries, and keep the removed clusters
@@ -94,13 +94,12 @@ func (p *proxy) actRemAis(w http.ResponseWriter, r *http.Request, action string,
 		hdr:   r.Header,
 		wait:  true,
 	}
-	if _, err := p.owner.config.modify(ctx); err != nil {
+	if _, err := p.modifyConfig(ctx); err != nil {
 		p.writeErr(w, r, err)
 	}
 }
 
-// the flow: attach/detach remais => modify cluster config => _remaisConf as the pre phase
-// of the transaction
+// on attach/detach, add or remove the remote alias in the AIS backend config
 func (p *proxy) _remaisConf(ctx *configModifier, config *globalConfig) (bool, error) {
 	var (
 		aisConf cmn.BackendConfAIS

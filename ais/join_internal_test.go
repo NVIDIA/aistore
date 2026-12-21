@@ -735,7 +735,7 @@ func TestMustRebalanceJoin(t *testing.T) {
 	}
 }
 
-func TestPlacementVersionGate(t *testing.T) {
+func TestPlacementVersionCheck(t *testing.T) {
 	m := placementTestSmap()
 	p := plTestProxy()
 	p.si = m.Primary
@@ -825,43 +825,190 @@ func TestSoftVersionVote(t *testing.T) {
 	m := placementTestSmap()
 	next := newSnode("p9999999", apc.Proxy)
 	m.addProxy(next)
-	candidate := m.clone()
-	m.SoftVersion = cmn.Ver5_3
-	m.Version++
+	cfg := cmn.GCO.Clone()
+	cfg.ConfigDir = t.TempDir()
 	h := &htrun{}
 	h.si = m.Tmap[plT1]
-	h.owner.smap = newSmapOwner(cmn.GCO.Get(), true)
-	h.owner.smap.put(m)
+	h.owner.smap = newSmapOwner(cfg, false)
 	h.keepalive = &talive{keepalive: keepalive{hb: newHB(time.Second)}}
 
-	// same network identity permits an older revision only at the same level
-	for _, test := range []struct{ level, want string }{
-		{"", voteHigherLevel}, {cmn.Ver5_3, VoteYes},
-	} {
-		candidate.SoftVersion = test.level
-		msg := VoteMessage{Record: VoteRecord{Smap: candidate, Candidate: next.ID(), Primary: m.Primary.ID()}}
-		r := httptest.NewRequest(http.MethodGet, apc.URLPathVoteProxy.S, bytes.NewReader(cos.MustMarshal(msg)))
-		w := httptest.NewRecorder()
-		h.httpgetvote(w, r, m)
-		if w.Code != http.StatusOK || w.Body.String() != test.want {
-			t.Fatalf("level %q: got %d %q, expected %q", test.level, w.Code, w.Body.String(), test.want)
+	// either side may have missed publication, independently of the Smap revision
+	for _, delta := range []int64{-1, 0, 1} {
+		for _, localHigher := range []bool{true, false} {
+			local, candidate := m.clone(), m.clone()
+			candidate.Version += delta
+			want := ""
+			if localHigher {
+				local.SoftVersion, want = cmn.Ver5_3, cmn.Ver5_3
+			} else {
+				candidate.SoftVersion = cmn.Ver5_3
+			}
+			h.owner.smap.put(local)
+			msg := VoteMessage{Record: VoteRecord{Smap: candidate, Candidate: next.ID(), Primary: m.Primary.ID()}}
+			r := httptest.NewRequest(http.MethodGet, apc.URLPathVoteProxy.S, bytes.NewReader(cos.MustMarshal(msg)))
+			w := httptest.NewRecorder()
+			h.httpgetvote(w, r, local)
+			if w.Code != http.StatusOK || w.Body.String() != VoteYes || w.Header().Get(apc.HdrClusterSoftVersion) != want {
+				t.Fatalf("delta %d, local higher %t: got %d %q %v", delta, localHigher, w.Code, w.Body.String(), w.Header())
+			}
+			got := h.owner.smap.get()
+			if got.Version != max(local.Version, candidate.Version) || (localHigher && got.SoftVersion != cmn.Ver5_3) {
+				t.Fatalf("lost membership or published level: %s", got.StringEx())
+			}
 		}
 	}
+	stale := m.clone()
+	stale.GetProxy(next.ID()).ControlNet.Hostname = "changed"
+	if err := h.syncVoteSmap(stale, next.ID()); err == nil {
+		t.Fatal("accepted a different candidate at an older revision")
+	}
 
-	// a single higher level overrides a majority, an ordinary no does not
+	// a minority can supply the published level without overruling the majority
 	p := plTestProxy()
 	p.si = next
 	votes := sliceResults{
 		{si: m.Tmap[plT1], bytes: []byte(VoteYes)},
 		{si: m.Tmap[plT2], bytes: []byte(VoteYes)},
-		{si: newSnode("t9999999", apc.Target), bytes: []byte(voteHigherLevel)},
+		{si: newSnode("t9999999", apc.Target), bytes: []byte(VoteNo), header: make(http.Header)},
 	}
-	if won, _ := p.tallyVotes(votes); won {
-		t.Fatal("elected a candidate missing the published level")
+	vr := &VoteRecord{Smap: m}
+	for _, level := range []string{"bad", "999.0", cmn.Ver5_3} {
+		votes[2].header.Set(apc.HdrClusterSoftVersion, level)
+		if won, _ := vr.tallyVotes(votes); !won || (vr.Smap.SoftVersion != "") != (level == cmn.Ver5_3) {
+			t.Fatalf("unexpected vote result for %q: %t, %q", level, won, vr.Smap.SoftVersion)
+		}
 	}
-	votes[2].bytes = []byte(VoteNo)
-	if won, _ := p.tallyVotes(votes); !won {
-		t.Fatal("ordinary no overrode a majority")
+	winner := m.clone()
+	ctx := &smapModifier{voteUUID: vr.Smap.UUID, voteVer: vr.Smap.SoftVersion}
+	if err := p._becomePre(ctx, winner); err != nil || winner.SoftVersion != cmn.Ver5_3 || m.SoftVersion != "" {
+		t.Fatalf("failed to recover the level on promotion: %v", err)
+	}
+}
+
+func TestVoteResult(t *testing.T) {
+	m := placementTestSmap()
+	p := plTestProxy()
+	p.si = newSnode("p9999999", apc.Proxy)
+	m.addProxy(p.si)
+	vr := &VoteRecord{Candidate: p.SID(), Primary: m.Primary.ID(), Smap: m.clone()}
+
+	plain := p.voteResultReq(vr)
+	if len(plain.Header) != 0 || bytes.Contains(plain.Body, []byte(`"smap"`)) {
+		t.Fatalf("unexpected unpublished result: %s, %v", plain.Body, plain.Header)
+	}
+	vr.Smap.SoftVersion = cmn.Ver5_3
+	req := p.voteResultReq(vr)
+	if bytes.Contains(req.Body, []byte(`"smap"`)) || req.Header.Get(apc.HdrClusterUUID) != m.UUID ||
+		req.Header.Get(apc.HdrClusterSoftVersion) != cmn.Ver5_3 {
+		t.Fatalf("unexpected published result: %s, %v", req.Body, req.Header)
+	}
+	if !bytes.Contains(cos.MustMarshal(VoteMessage{Record: *vr}), []byte(`"smap"`)) {
+		t.Fatal("phase 1 lost the Smap")
+	}
+
+	// old and new senders must both confirm the election, even without a usable version
+	legacy := plain
+	legacy.Body = cos.MustMarshal(VoteResultMessage{Result: VoteResult(*vr)})
+	foreign, invalid := req, req
+	foreign.Header, invalid.Header = req.Header.Clone(), req.Header.Clone()
+	foreign.Header.Set(apc.HdrClusterUUID, cos.GenUUID())
+	invalid.Header.Set(apc.HdrClusterSoftVersion, "invalid")
+	for _, tc := range []struct {
+		req  cmn.HreqArgs
+		want string
+	}{
+		{plain, ""}, {req, cmn.Ver5_3}, {legacy, cmn.Ver5_3}, {foreign, ""}, {invalid, ""},
+	} {
+		cfg := cmn.GCO.Clone()
+		cfg.ConfigDir = t.TempDir()
+		h := &htrun{}
+		h.si = m.Tmap[plT1]
+		h.owner.smap = newSmapOwner(cfg, false)
+		h.owner.smap.put(m.clone())
+		r, err := tc.req.Req()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.httpsetprimary(w, r)
+		got := h.owner.smap.get()
+		if w.Code != http.StatusOK || got.Primary.ID() != vr.Candidate || got.GetProxy(vr.Primary) != nil || got.SoftVersion != tc.want {
+			t.Fatalf("result %s, %v: got %d, %s, version %q", tc.req.Body, tc.req.Header, w.Code, got, got.SoftVersion)
+		}
+	}
+}
+
+func TestSoftVersionVotePreference(t *testing.T) {
+	m := placementTestSmap()
+	a, b := newSnode("p1111111", apc.Proxy), newSnode("p2222222", apc.Proxy)
+	a.IDDigest, b.IDDigest = 2, 1
+	m.addProxy(a)
+	m.addProxy(b)
+	cfg := cmn.GCO.Clone()
+	cfg.ConfigDir = t.TempDir()
+	h := &htrun{}
+	h.si = m.Tmap[plT1]
+	h.owner.smap = newSmapOwner(cfg, false)
+	h.owner.smap.put(m)
+	hb := newHB(time.Minute)
+	h.keepalive = &talive{keepalive: keepalive{hb: hb}}
+
+	// same revision: local HRW selects a, the published versions prefer b
+	peer := m.clone()
+	peer.SoftVersion, peer.Primary.SoftVersion = cmn.Ver5_3, "5.4"
+	peer.GetProxy(a.ID()).SoftVersion, peer.GetProxy(b.ID()).SoftVersion = "5.3", "5.4"
+	pid := m.Primary.ID()
+	if got, err := m.HrwProxy(pid); err != nil || got != a {
+		t.Fatalf("expected %s, got %v, %v", a, got, err)
+	}
+	if err := h.syncVoteSmap(peer, b.ID()); err != nil {
+		t.Fatal(err)
+	}
+	got := h.owner.smap.get()
+	if got.Version != m.Version+1 || got.SoftVersion != cmn.Ver5_3 || m.SoftVersion != "" || b.SoftVersion != "" {
+		t.Fatal("failed to recover the published versions on a new revision")
+	}
+	if yes, err := h.voteOnProxy(b.ID(), pid); err != nil || !yes {
+		t.Fatalf("missed preferred proxy: %v", err)
+	}
+	if yes, err := h.voteOnProxy(a.ID(), pid); err != nil || yes {
+		t.Fatalf("voted for both proxies: %v", err)
+	}
+	hb.HeardFrom(pid, 0)
+	if yes, err := h.voteOnProxy(b.ID(), pid); err != nil || yes {
+		t.Fatalf("voted despite a live primary: %v", err)
+	}
+
+	// the same ID and endpoints can belong to a restarted proxy
+	restarted := m.clone()
+	restarted.GetProxy(b.ID()).VerifyingKey = make([]byte, cos.NodeSigningPublicKeySize)
+	h.owner.smap.put(restarted)
+	if err := h.syncVoteSmap(peer, b.ID()); err != nil || h.owner.smap.get().GetProxy(b.ID()).SoftVersion != "" {
+		t.Fatalf("reused a previous incarnation's version: %v", err)
+	}
+}
+
+func TestSoftVersionElectionRecovery(t *testing.T) {
+	local := placementTestSmap()
+	peer := local.clone()
+	peer.SoftVersion = cmn.Ver5_3
+	for _, delta := range []int64{-1, 0, 1} {
+		peer.Version = local.Version + delta
+		got := recoverVoteSmap(local, peer, local)
+		if got.Version != local.Version+1 || got.SoftVersion != cmn.Ver5_3 || local.SoftVersion != "" || peer.Version != local.Version+delta {
+			t.Fatalf("delta %d: %s", delta, got.StringEx())
+		}
+	}
+	peer.UUID = cos.GenUUID()
+	if recoverVoteSmap(local, peer, local) != local {
+		t.Fatal("recovered another cluster's Smap")
+	}
+	peer.UUID = local.UUID
+	local.delTarget(plT2)
+	local.Version++
+	got := recoverVoteSmap(local, nil, peer)
+	if got.GetTarget(plT2) != nil || got.Version != local.Version+1 || got.SoftVersion != cmn.Ver5_3 {
+		t.Fatal("lost local membership or the level learned from votes")
 	}
 }
 
@@ -899,9 +1046,9 @@ func TestSoftVersionStartupAdmission(t *testing.T) {
 
 	// discovery can also raise the requirement via cluster config
 	p.owner.bmd.put(old)
-	p.owner.config.diskOnDemand.Store(true)
+	p.owner.config.diskRLOnDemand.Store(true)
 	if got, _ := p.startupWeights(m); got.GetNode(plT1) != nil || got.GetNode(plT2) == nil {
-		t.Fatal("missed recovered on-demand config before final metasync")
+		t.Fatal("missed recovered on-demand RL config before final metasync")
 	}
 }
 
@@ -1103,7 +1250,7 @@ func TestPublishSoftVersions(t *testing.T) {
 	// restart, then elect the other proxy with no observations
 	loaded, err := _loadSmap(owner.fpath)
 	if err != nil || loaded.SoftVersion != cmn.Ver5_3 || p.startupSelf(loaded).SoftVersion != cmn.VersionAIStore {
-		t.Fatalf("lost persisted join floor: %v", err)
+		t.Fatalf("lost persisted Smap.SoftVersion: %v", err)
 	}
 	if loaded.Primary.SoftVersion != cmn.VersionAIStore || loaded.GetTarget(plT2).SoftVersion != "5.3.rc1" {
 		t.Fatal("expected ordinary Smap serialization")
@@ -1134,7 +1281,7 @@ func TestPublishSoftVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if next.SoftVersion != cmn.Ver5_3 || next.Primary.SoftVersion != cmn.VersionAIStore {
-		t.Fatal("lost the join floor on election")
+		t.Fatal("lost Smap.SoftVersion on election")
 	}
 	if err := c.checkJoinVer(next, p.owner.bmd.get()); err == nil {
 		t.Fatal("new primary admitted 5.2 before first keepalive")
@@ -1211,7 +1358,7 @@ func TestSoftVersionCleanup(t *testing.T) {
 	}
 }
 
-func TestSoftVersionStartupFloor(t *testing.T) {
+func TestSoftVersionStartupRecovery(t *testing.T) {
 	p, m := plTestProxy(), placementTestSmap()
 	p.si = m.Primary
 	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
@@ -1405,6 +1552,7 @@ func TestSoftVersionProxySelection(t *testing.T) {
 			t.Fatalf("got %v, want %v, err %v", got, want, err)
 		}
 	}
+	b.Flags = 0 // leave an IC vacancy during publication
 	check(a)
 	plSetVersions(p, map[string]string{
 		a.ID(): cmn.VersionAIStore, b.ID(): cmn.VersionAIStore, c.ID(): cmn.VersionAIStore, d.ID(): cmn.VersionAIStore,
@@ -1413,6 +1561,10 @@ func TestSoftVersionProxySelection(t *testing.T) {
 	if err := p._publishVersions(&smapModifier{}, m); err != nil {
 		t.Fatal(err)
 	}
+	if b.IsIC() || c.IsIC() || d.IsIC() {
+		t.Fatal("version publication restaffed the IC")
+	}
+	b.Flags = meta.SnodeIC
 	check(a)
 
 	// rolling upgrade: prefer proxies at or above the primary's version (major.minor)
@@ -1603,7 +1755,7 @@ func TestRecheckJoinBMD(t *testing.T) {
 		clone.add(meta.NewBck("rl", apc.AIS, cmn.NsGlobal), props)
 		p.owner.bmd.put(clone)
 		if err := c.recheckJoin(m); (err != nil) != on {
-			t.Fatalf("on-demand=%t: %v", on, err)
+			t.Fatalf("on-demand RL=%t: %v", on, err)
 		}
 	}
 }
@@ -1657,8 +1809,89 @@ func TestPublishedJoinReq(t *testing.T) {
 	}
 }
 
+func TestBpropsPlacementReset(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false)
+	m.Tmap[plT1].SetPlacementWeight(1)
+	m.Tmap[plT2].SetPlacementWeight(3)
+	p.owner.smap.put(m)
+	bmd := placementTestBMD(true)
+	bck := meta.NewBck("bpl", apc.AIS, cmn.NsGlobal)
+	bck.Props, _ = bmd.Get(bck)
+	plain := &cmn.Bprops{}
+	if !lockSmapForBprops(bck.Props, plain) || lockSmapForBprops(plain, plain) {
+		t.Fatal("expected the Smap lock only when removing the override")
+	}
+
+	// a 5.2 member can join a weighted cluster but cannot participate in the placement change
+	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: "5.2"})
+	ctx := &bmdModifier{msg: &apc.ActMsg{Action: apc.ActResetBprops}, bcks: []*meta.Bck{bck}, setProps: plain}
+	if err := p.bmodSetProps(ctx, bmd.clone()); err == nil || !strings.Contains(err.Error(), plT2) {
+		t.Fatalf("expected version mismatch on reset, got %v", err)
+	}
+	// with equal weights, removing the override does not move objects
+	equal := m.clone()
+	equal.Tmap[plT2].SetPlacementWeight(1)
+	if replace, err := p.checkBckPlacement(bck, plain, equal, apc.ActResetBprops); err != nil || replace {
+		t.Fatalf("unexpected rebalance or version check: %t, %v", replace, err)
+	}
+
+	// a concurrent update introduced the override after preflight
+	bck.Props = plain
+	if err := p.bmodSetProps(ctx, bmd.clone()); err == nil || !strings.Contains(err.Error(), "placement changed") {
+		t.Fatalf("expected a stale placement error, got %v", err)
+	}
+}
+
+// verify the Smap is locked when the destination's BMD is persisted
+type dstBMDOwner struct {
+	bmdOwner
+	p      *proxy
+	locked bool
+}
+
+func (bo *dstBMDOwner) putPersist(bmd *bucketMD, payload msPayload) error {
+	bo.locked = !bo.p.owner.smap.mu.TryLock()
+	if !bo.locked {
+		bo.p.owner.smap.mu.Unlock()
+	}
+	return bo.bmdOwner.putPersist(bmd, payload)
+}
+
+func TestCopyDstBpropsLock(t *testing.T) {
+	p, m := plTestProxy(), placementTestSmap()
+	p.si = m.Primary
+	cfg := cmn.GCO.Clone()
+	cfg.ConfigDir = t.TempDir()
+	p.owner.smap = newSmapOwner(cfg, false)
+	p.owner.smap.put(m)
+	bo := &dstBMDOwner{bmdOwner: newBMDOwnerPrx(cfg, &p.pagecache), p: p}
+	p.owner.bmd = bo
+	p.metasyncer = &metasyncer{p: p, workCh: make(chan revsReq, 1)}
+
+	// the source acquired a backend since the caller initialized it
+	src := meta.NewBck("src", apc.AIS, cmn.NsGlobal, &cmn.Bprops{})
+	dst := meta.NewBck("dst", apc.AIS, cmn.NsGlobal)
+	bmd := newBucketMD()
+	props := &cmn.Bprops{BackendBck: cmn.Bck{Name: "backend", Provider: apc.AWS}}
+	bmd.add(meta.NewBck("src", apc.AIS, cmn.NsGlobal), props)
+	p.owner.bmd.put(bmd)
+	msg := &apc.ActMsg{Action: apc.ActCopyBck}
+	c := &txnCln{p: p}
+	c.init(msg, src, "", false)
+	exists, err := c.createDstBck(src, dst, msg, false)
+	if err != nil || exists || src.IsAIS() || !dst.IsAIS() {
+		t.Fatalf("expected a new destination with inherited defaults: %v, %v", exists, err)
+	}
+	bo.get()._sgl.Free()
+	if !bo.locked {
+		t.Fatal("Smap unlocked while creating destination")
+	}
+}
+
 // enabling backend on-demand rate limiting requires every member to support it
-func TestBackendOnDemandVer(t *testing.T) {
+func TestRLBackendOnDemandVer(t *testing.T) {
 	m := placementTestSmap()
 	p := plTestProxy()
 	p.si = m.Primary
@@ -1667,42 +1900,56 @@ func TestBackendOnDemandVer(t *testing.T) {
 
 	var (
 		off, on  = &cmn.Bprops{}, &cmn.Bprops{}
-		config   = &globalConfig{}
 		toUpdate = &cmn.ConfigToSet{RateLimit: &cmn.RateLimitConfToSet{Backend: &cmn.AdaptiveToSet{OnDemand: apc.Ptr(true)}}}
+		ctx      = &configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}}
 	)
 	on.RateLimit.Backend.OnDemand = true
+	if !lockSmapForBprops(nil, on) || !lockSmapForBprops(off, on) || lockSmapForBprops(on, off) {
+		t.Fatal("unexpected Smap lock decision for on-demand RL")
+	}
 
 	plSetVersions(p, map[string]string{plT1: cmn.VersionAIStore, plT2: "5.2"})
-	if err := p.checkBpropsVer(off, on, m, apc.ActSetBprops); err == nil {
-		t.Fatal("expected pre-5.3 member to block bucket on-demand")
+	if _, err := p.checkBpropsVer(off, on, m, apc.ActSetBprops); err == nil {
+		t.Fatal("expected pre-5.3 member to block bucket on-demand RL")
 	}
-	if err := p.checkBpropsVer(nil, on, m, apc.ActCreateBck); err == nil {
-		t.Fatal("expected pre-5.3 member to block bucket creation with on-demand")
+	if _, err := p.checkBpropsVer(nil, on, m, apc.ActCreateBck); err == nil {
+		t.Fatal("expected pre-5.3 member to block bucket creation with on-demand RL")
 	}
-	if err := p.checkBpropsVer(on, on, m, apc.ActSetBprops); err != nil {
+	if _, err := p.checkBpropsVer(on, on, m, apc.ActSetBprops); err != nil {
 		t.Fatalf("already enabled: %v", err)
 	}
-	if _, err := _setConfPre(&configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}, gate: p}, config); err == nil {
-		t.Fatal("expected pre-5.3 member to block cluster on-demand")
+	if _, err := p._setConfPre(ctx, &globalConfig{}); err == nil {
+		t.Fatal("expected pre-5.3 member to block cluster on-demand RL")
 	}
 
 	// the placement check alone skips this maintenance member
 	m.Tmap[plT2].Flags = meta.SnodeMaint
 	on.Placement = &cmn.PlacementConf{Weighting: cmn.WeightingUniform}
-	if err := p.checkBpropsVer(nil, on, m, apc.ActCreateBck); err == nil {
-		t.Fatal("maintenance member accepted with both placement and on-demand")
+	if _, err := p.checkBpropsVer(nil, on, m, apc.ActCreateBck); err == nil {
+		t.Fatal("maintenance member accepted with both placement and on-demand RL")
 	}
-	if _, err := _setConfPre(&configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}, gate: p}, config); err == nil {
-		t.Fatal("maintenance member accepted with on-demand config")
+	if _, err := p._setConfPre(ctx, &globalConfig{}); err == nil {
+		t.Fatal("maintenance member accepted with on-demand RL config")
 	}
 	on.Placement = nil
 
 	plSetVersions(p, map[string]string{plT1: "5.3", plT2: "5.3.rc2"})
-	if err := p.checkBpropsVer(off, on, m, apc.ActSetBprops); err != nil {
+	if _, err := p.checkBpropsVer(off, on, m, apc.ActSetBprops); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := _setConfPre(&configModifier{toUpdate: toUpdate, msg: &apc.ActMsg{Action: apc.ActSetConfig}, gate: p}, config); err != nil {
+	config := &globalConfig{}
+	if _, err := p._setConfPre(ctx, config); err != nil {
 		t.Fatal(err)
+	}
+
+	// repeating or disabling the setting requires no reports after reelection
+	plSetVersions(p, nil)
+	if _, err := p._setConfPre(ctx, config); err != nil {
+		t.Fatalf("already enabled: %v", err)
+	}
+	toUpdate.RateLimit.Backend.OnDemand = apc.Ptr(false)
+	if _, err := p._setConfPre(ctx, config); err != nil || config.RateLimit.Backend.OnDemand {
+		t.Fatalf("failed to disable on-demand RL: %v", err)
 	}
 }
 
@@ -1733,7 +1980,7 @@ func TestOnDemandPersistedJoin(t *testing.T) {
 	}
 	p.owner.config = newConfigOwner(cfg)
 	if err := c.checkJoinVer(m, bmd); err == nil {
-		t.Fatal("restarted proxy admitted a 5.2 peer to persisted on-demand config")
+		t.Fatal("restarted proxy admitted a 5.2 peer to persisted on-demand RL config")
 	}
 	rl.Backend.OnDemand = false
 	if err := p.owner.config.persist(saved, nil); err != nil {

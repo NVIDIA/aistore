@@ -604,12 +604,14 @@ func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
 
 // +gen:payload apc.ActSetConfig={"action": "set-config", "value": {"timeout": {"send_file_time": "10m"}}}
 func (p *proxy) setCluCfgPersistent(w http.ResponseWriter, r *http.Request, toUpdate *cmn.ConfigToSet, msg *apc.ActMsg) {
+	on := rlBackendOnDemandUpdate(toUpdate)
 	ctx := &configModifier{
-		pre:      _setConfPre,
+		pre:      p._setConfPre,
 		final:    p._syncConfFinal,
 		msg:      msg,
 		toUpdate: toUpdate,
 		wait:     true,
+		lockSmap: on != nil && *on,
 	}
 	config := cmn.GCO.Get()
 
@@ -693,15 +695,8 @@ func (p *proxy) setCluCfgPersistent(w http.ResponseWriter, r *http.Request, toUp
 		}
 	}
 
-	// 7. stored-data config: every member must support it
-	if rl := toUpdate.RateLimit; rl != nil && rl.Backend != nil {
-		if on := rl.Backend.OnDemand; on != nil && *on {
-			ctx.gate = p
-		}
-	}
-
 	// do
-	if _, err := p.owner.config.modify(ctx); err != nil {
+	if _, err := p.modifyConfig(ctx); err != nil {
 		p.writeErr(w, r, err)
 	}
 }
@@ -838,9 +833,9 @@ func (p *proxy) setCluCfgTransient(w http.ResponseWriter, r *http.Request, toUpd
 // Transient (in-memory, not persisted) updates do not go through setCluCfgPersistent
 // and therefore bypass its pre-flight validations. Hence, the limitations that entail:
 // - everything in cmn.ConfigRestartRequired (transient updates to restart-required knobs are meaningless)
-// - `auth` (gated enable-time validation)
+// - `auth` (requires validation when enabled)
 // - `keepalivetracker` (cross-section rule vs timeout.max_keepalive)
-// - `rate_limit.backend.on_demand` (version-gated cluster setting)
+// - `rate_limit.backend.on_demand` (requires a persistent update)
 func _checkTransient(toUpdate *cmn.ConfigToSet) error {
 	const action = "transiently update"
 	switch {
@@ -860,7 +855,7 @@ func _checkTransient(toUpdate *cmn.ConfigToSet) error {
 		return cmn.NewErrUnsupp(action, "timeout.cplane_operation")
 	case toUpdate.Features != nil:
 		return cmn.NewErrUnsupp(action, "config.features")
-	case toUpdate.RateLimit != nil && toUpdate.RateLimit.Backend != nil && toUpdate.RateLimit.Backend.OnDemand != nil:
+	case rlBackendOnDemandUpdate(toUpdate) != nil:
 		return cmn.NewErrUnsupp(action, "config.rate_limit.backend.on_demand")
 	case toUpdate.FSP != nil:
 		return cmn.NewErrUnsupp(action, "fspaths")
@@ -1035,20 +1030,22 @@ func (p *proxy) _placementWeightsPre(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
-func _setConfPre(ctx *configModifier, clone *globalConfig) (updated bool, err error) {
-	if ctx.gate != nil && (clone.RateLimit == nil || !clone.RateLimit.Backend.OnDemand) {
-		smap := ctx.gate.owner.smap.get()
-		if err := ctx.gate.checkMembersVer(smap, ctx.msg.Action, cmn.Ver5_3, 0); err != nil {
-			return false, cmn.NewErrHTTP(nil, err, http.StatusConflict)
+// persistent set-config checks all members when enabling on-demand rate limiting
+// compare with the saved config since a daemon override may hide the setting
+func (p *proxy) _setConfPre(ctx *configModifier, clone *globalConfig) (bool, error) {
+	wasRLOnDemand := rlBackendOnDemand(clone.RateLimit)
+	if err := cmn.CopyProps(ctx.toUpdate, clone, apc.Cluster); err != nil {
+		return false, err
+	}
+	if !wasRLOnDemand && rlBackendOnDemand(clone.RateLimit) {
+		if err := p.checkRLOnDemandVer(p.owner.smap.get(), ctx.msg.Action); err != nil {
+			return false, err
 		}
 	}
-	if err = cmn.CopyProps(ctx.toUpdate, clone, apc.Cluster); err != nil {
-		return
-	}
-	updated = true
-	return
+	return true, nil
 }
 
+// after set-config or remote AIS attach/detach, metasync and refresh remote AIS info as needed
 func (p *proxy) _syncConfFinal(ctx *configModifier, clone *globalConfig) {
 	msg := p.newAmsg(ctx.msg, nil)
 	wg := p.metasyncer.sync(revsPair{clone, msg})

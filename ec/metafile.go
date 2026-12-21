@@ -268,9 +268,9 @@ func displayGen(gen int64) int64 {
 	return gen - epoch
 }
 
-func (c *generationClock) next(floor, now int64) int64 {
+func (c *generationClock) next(prevGen, now int64) int64 {
 	c.mu.Lock()
-	c.last = max(now, floor+1, c.last+1)
+	c.last = max(now, prevGen+1, c.last+1)
 	gen := c.last
 	c.mu.Unlock()
 	return gen
@@ -279,16 +279,16 @@ func (c *generationClock) next(floor, now int64) int64 {
 // decode failure (vs I/O error)
 func IsErrDamagedMetafile(err error) bool { return errors.Is(err, errDamagedMetafile) }
 
-// called under the source rlock; I/O errors cannot silently reset the floor
+// under the source rlock, propagate I/O errors to avoid reusing a generation
 func nextGeneration(ctMeta *core.CT) (int64, error) {
-	var floor int64
+	var prevGen int64
 	old, err := CT{ctMeta}.LoadMetafile()
 	switch {
 	case err == nil:
-		floor = old.Generation
+		prevGen = old.Generation
 	case cos.IsNotExist(err), errors.Is(err, errDamagedMetafile):
 	default:
 		return 0, err
 	}
-	return g.gen.next(floor, time.Now().UnixNano()), nil
+	return g.gen.next(prevGen, time.Now().UnixNano()), nil
 }

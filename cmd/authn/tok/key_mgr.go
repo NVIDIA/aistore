@@ -73,7 +73,7 @@ type (
 	cacheConfig struct {
 		discoveryRetries     int
 		discoveryBaseDelay   time.Duration
-		minBackgroundRefresh time.Duration // floor for background auto-refresh polling
+		minBackgroundRefresh time.Duration // minimum interval between background refreshes
 		minRotationRefresh   time.Duration // throttle for explicit refresh on kid miss
 	}
 

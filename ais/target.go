@@ -71,7 +71,7 @@ type (
 		reb      *reb.Reb
 		res      *res.Res
 		fsprg    fsprungroup
-		hdb      hdbGate // head-batch receiver admission
+		hdb      hdbLoad // head-batch receiver load
 		txns     txns
 		ups      ups
 		htrun    // common w/ proxy

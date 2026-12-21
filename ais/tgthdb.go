@@ -39,24 +39,24 @@ type hdbBck struct {
 }
 
 // at Critical load the receiver answers 429 and loads no objects
-type hdbGate struct {
+type hdbLoad struct {
 	mu   sync.Mutex
 	next atomic.Int64 // mono time of the next sample
 	crit atomic.Bool  // the last sample
 }
 
 // one request samples the load while others use the last answer
-func (g *hdbGate) busy() bool {
+func (l *hdbLoad) busy() bool {
 	now := mono.NanoTime()
-	if now < g.next.Load() || !g.mu.TryLock() {
-		return g.crit.Load()
+	if now < l.next.Load() || !l.mu.TryLock() {
+		return l.crit.Load()
 	}
 	var adv load.Advice
 	adv.Init(load.FlMem|load.FlCla, nil) // metadata-only
 	crit := adv.Load == load.Critical
-	g.crit.Store(crit)
-	g.next.Store(now + int64(hdbLoadIval))
-	g.mu.Unlock()
+	l.crit.Store(crit)
+	l.next.Store(now + int64(hdbLoadIval))
+	l.mu.Unlock()
 	return crit
 }
 

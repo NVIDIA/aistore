@@ -430,14 +430,19 @@ Proxies: 5       Targets: 5      Smap Version: 14
 
 Run `ais cluster soft-version` to see each member's reported software version, including nodes in maintenance.
 Before publication, the primary shows its own observations. An `unknown` entry means the primary still needs a version report.
-After publication, the command reads the versions in the cluster map. Use `--json` for the node list and the published `level` (omitted until publication).
+After publication, the command reads the versions in the cluster map. Use `--json` for the node list and the computed software version of the cluster (`level`, omitted until publication).
 
 The primary waits for the cluster startup timeout before the first automatic attempt.
 If a member is missing a version or runs an older release, the primary doubles the retry interval up to one hour.
+Each time, the primary logs the number of nodes it is waiting for.
+
+> During an upgrade from v5.2, run this command via an upgraded gateway: v5.2 gateways reject the request.
 
 An administrator can run `ais cluster soft-version --force` to publish immediately.
 Every member must report version 5.3 or later. The command accepts no version overrides.
 **Once published, nodes older than 5.3 cannot join the cluster.**
+
+See also: [Cluster software version](/docs/lifecycle_node.md#cluster-software-version).
 
 ## Show cluster stats
 

@@ -1735,7 +1735,7 @@ func (cs *CapStatus) _next(config *cmn.Config) time.Duration {
 	)
 	if util > config.Space.HighWM {
 		// short disk-sampling interval per percentage point remaining to OOS
-		// (floor: demand refresh runs inline, on the caller's path)
+		// wait at least PollSleepShort between refreshes since the caller runs them inline
 		headroom := max(config.Space.OOS-util, 1)
 		return cos.ClampDuration(time.Duration(headroom)*config.Disk.IostatTimeShort.D(), cos.PollSleepShort, tmin)
 	}

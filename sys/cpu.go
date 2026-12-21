@@ -173,7 +173,7 @@ func CPU(periodic bool) (load int64, isExtreme bool) {
 func NumCPU() int { return gcpu.num }
 
 // Parallelism budget for local CPU- or disk-bound work
-// (joggers, EC, lcopy, etc.). Floor of 4 guards single-core hosts.
+// (joggers, EC, lcopy, etc.). Allow at least four workers even on a single CPU.
 // NOT for intra-cluster RPC fanout - use cos.NewClusterWaitGroup.
 func MaxParallelism() int { return max(NumCPU(), 4) }
 

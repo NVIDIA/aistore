@@ -128,7 +128,7 @@ func (p *proxy) rmNode(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) 
 			switch msg.Action {
 			case apc.ActDecommissionNode, apc.ActDecommissionCluster, apc.ActShutdownNode,
 				apc.ActShutdownCluster, apc.ActRmNodeUnsafe:
-				// defensive: admission is held, but self-join is not gated
+				// a concurrent self-join can still start a rebalance
 				if err := p.notifs.errRebRunning(msg.Action + " " + sname); err != nil {
 					p.writeErr(w, r, err)
 					return
@@ -173,7 +173,7 @@ func (p *proxy) rmNode(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) 
 
 	nlog.Infof("%s: %s(%v) opts=%v", p, msg.Action, snames, opts)
 	if hasTarget {
-		// defensive: admission is held, but self-join is not gated
+		// a concurrent self-join can still start a rebalance
 		if err := p.notifs.errRebRunning(msg.Action + " " + strings.Join(snames, ", ")); err != nil {
 			p.writeErr(w, r, err)
 			return
@@ -324,6 +324,7 @@ func (p *proxy) mcastMaint(msg *apc.ActMsg, nodes meta.Nodes, snames []string, r
 	return nil, err
 }
 
+// before maintenance, shutdown or decommission, exclude the selected nodes from placement and IC
 func (p *proxy) _markMaint(ctx *smapModifier, clone *smapX) error {
 	if !clone.isPrimary(p.si) {
 		return newErrNotPrimary(p.si, clone, fmt.Sprintf("cannot put %s in maintenance", strings.Join(ctx.sids, ", ")))
@@ -381,6 +382,7 @@ func (p *proxy) mcastMaintPostReb(msg *apc.ActMsg, nodes meta.Nodes, tnames []st
 	return err
 }
 
+// after maintenance or shutdown rebalance, mark selected targets still in the Smap as post-rebalance
 func (p *proxy) _markMaintPostReb(ctx *smapModifier, clone *smapX) error {
 	debug.Assert(ctx.flags == meta.SnodeMaint|meta.SnodeMaintPostReb, ctx.flags)
 	if !clone.isPrimary(p.si) {
@@ -396,9 +398,8 @@ func (p *proxy) _markMaintPostReb(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
-// (see rmdModifier.completeMaint)
-// under lock: skip targets that meanwhile left the Smap, or moved on
-// (stop-maintenance, decommission, already post-rebalance)
+// after a successful global rebalance, complete maintenance only for the same target incarnations
+// still in maintenance (see rmdModifier.completeMaint)
 func (p *proxy) _completeMaintPostReb(ctx *smapModifier, clone *smapX, m *rmdModifier) error {
 	if !clone.isPrimary(p.si) {
 		return errSmapNoChange
@@ -428,6 +429,7 @@ func (p *proxy) _completeMaintPostReb(ctx *smapModifier, clone *smapX, m *rmdMod
 	return nil
 }
 
+// when taking targets out of service requires rebalance, defer the final action until it completes
 func (p *proxy) _rebPostRm(ctx *smapModifier, clone *smapX) {
 	if ctx.skipReb {
 		return
@@ -565,6 +567,7 @@ func mustRebalance(ctx *smapModifier, cur *smapX) bool {
 	return !cur.SamePlacementWeights(&prev.Smap)
 }
 
+// after membership or weight changes, metasync the Smap, config and any new RMD together
 func (p *proxy) _syncFinal(ctx *smapModifier, clone *smapX) {
 	var (
 		actMsgExt = p.newAmsg(ctx.msg, nil)
@@ -727,6 +730,7 @@ func (p *proxy) mcastUnreg(msg *apc.ActMsg, nodes meta.Nodes, snames []string) (
 	return ctx.status, err
 }
 
+// on self-removal, decommission or unsafe removal, skip nodes already removed by keepalive
 func (p *proxy) _unregNodesPre(ctx *smapModifier, clone *smapX) error {
 	const verb = "remove"
 	if !clone.isPrimary(p.si) {
@@ -865,7 +869,7 @@ func (p *proxy) stopMaintenance(w http.ResponseWriter, r *http.Request, msg *apc
 	}
 
 	if targetCount > 0 {
-		// defensive: admission is held, but self-join is not gated
+		// a concurrent self-join can still start a rebalance
 		if err := p.notifs.errRebRunning(msg.Action + " " + strings.Join(snames, ", ")); err != nil {
 			p.writeErr(w, r, err)
 			return
@@ -981,6 +985,7 @@ func (p *proxy) mcastStopMaint(msg *apc.ActMsg, sids, snames []string, tsi *meta
 	return "", nil
 }
 
+// when ending maintenance, reactivate the selected nodes and fill any IC vacancies
 func (p *proxy) _stopMaintPre(ctx *smapModifier, clone *smapX) error {
 	const efmt = "cannot take %s out of maintenance:"
 	if !clone.isPrimary(p.si) {
@@ -1012,6 +1017,7 @@ func (p *proxy) _stopMaintPre(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
+// rebalance when returning targets increase the active count to at least two
 func (p *proxy) _stopMaintRMD(ctx *smapModifier, clone *smapX) {
 	if ctx.skipReb || !cmn.GCO.Get().Rebalance.Enabled || nlog.Stopping() {
 		return

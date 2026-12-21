@@ -332,7 +332,7 @@ func TestRemaisColdGetRanges(t *testing.T) {
 			var full, heads, ranges, active, peak atomic.Int64
 			var overwrite sync.Once
 			var allowRange atomic.Bool
-			gate := make(chan struct{})
+			secondRange := make(chan struct{})
 			// match the remote scheme (see TestRemaisBlobDownloadVersionPin)
 			newBridge := httptest.NewServer
 			if cos.IsHTTPS(remoteBP.URL) {
@@ -361,12 +361,12 @@ func TestRemaisColdGetRanges(t *testing.T) {
 					}
 				}
 				if ranges.Add(1) == 2 {
-					close(gate)
+					close(secondRange)
 				}
 				if tc.fault == "" {
 					// hold the first range request until a second reader reaches the bridge
 					select {
-					case <-gate:
+					case <-secondRange:
 					case <-req.Context().Done():
 						return
 					case <-time.After(15 * time.Second):

@@ -1004,8 +1004,7 @@ func (nf *nlFilter) match(nl nl.Listener) bool {
 	return false
 }
 
-// the floor below is cos.ProbingFrequency's own floor (cos.PollSleepShort) -
-// a shorter timeout would yield exactly one attempt followed by a full PollSleepShort sleep
+// cos.ProbingFrequency returns at least cos.PollSleepShort, so a shorter timeout permits only one attempt
 func withRetry(timeout time.Duration, cond func() bool) (ok bool) {
 	debug.Assert(timeout >= cos.PollSleepShort, "withRetry: timeout too short: ", timeout)
 	sleep := cos.ProbingFrequency(timeout)

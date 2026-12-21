@@ -290,7 +290,7 @@ func noteFirstKaliveVer(versions *sync.Map, si *meta.Snode, ver string) bool {
 	return true
 }
 
-// record a fast keepalive report; drop it when below the join floor
+// discard invalid fast keepalive reports and versions below cmn.MinVerNodeJoin
 func (p *proxy) noteKaliveVer(versions *sync.Map, si *meta.Snode, ver string) bool {
 	parsed, ok := cos.ParseVersion(ver)
 	if !ok || !cos.VersionAtLeast(ver, cmn.MinVerNodeJoin) {
@@ -965,6 +965,9 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 		}
 		if !msync && c.smap.SoftVersion != "" && osi.SoftVersion != c.nversStr {
 			msync = true
+			if cmn.Rom.V(4, cos.ModAIS) {
+				nlog.Infof("%s: updating %s software version %q => %q", p, osi.StringEx(), osi.SoftVersion, c.nversStr)
+			}
 		}
 		if !msync {
 			c.noteVersion()
@@ -1239,6 +1242,7 @@ func (c *clupost) mcastJoined() (string, error) {
 	return "", nil
 }
 
+// recheck admission under the Smap lock before adding or replacing the node
 func (c *clupost) _joinedPre(ctx *smapModifier, clone *smapX) error {
 	p := c.p
 	if !clone.isPrimary(p.si) {
@@ -1254,7 +1258,7 @@ func (c *clupost) _joinedPre(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
-// allocate the join-triggered RMD under the Smap lock
+// after saving the Smap, record the node version and prepare any join-triggered RMD under the same lock
 func (c *clupost) _joinedPost(ctx *smapModifier, clone *smapX) {
 	c.noteVersion()
 	p := c.p
@@ -1285,6 +1289,7 @@ func (c *clupost) _joinedPost(ctx *smapModifier, clone *smapX) {
 	_rebPost(ctx, clone)
 }
 
+// after a join or rejoin, send cluster metadata to the new member and update its peers
 func (c *clupost) _joinedFinal(ctx *smapModifier, clone *smapX) {
 	p := c.p
 	_logPutNode(ctx.nsi, ctx.osi, clone, true /*silent*/)

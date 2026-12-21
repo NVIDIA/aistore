@@ -505,7 +505,7 @@ func DrainAndFreeReader(r io.Reader) {
 // (lower layers, e.g. HTTP chunked decoding and TLS records, may assemble a read
 // from many socket reads under one deadline)
 func newRxtout(body io.Reader, ctrl rdeadliner, tout time.Duration) rxtout {
-	// no GET-specific 1MiB floor (rounding up would require a higher rate)
+	// rounding up to the GET minimum of 1MiB would require a higher rate
 	size := int64((tout - tout/3).Seconds() * cmn.XferMinRate)
 	return rxtout{body: body, ctrl: ctrl, tout: tout, size: int(cos.ClampI64(size, 1, cmn.XferMaxRenew))}
 }

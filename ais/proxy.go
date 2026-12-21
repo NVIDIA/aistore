@@ -3045,7 +3045,7 @@ func (p *proxy) handlePendingRenamedLB(r *http.Request, renamedBucket string) (i
 		bcks:  []*meta.Bck{bck},
 		wait:  true,
 	}
-	_, err = p.owner.bmd.modify(ctx)
+	_, err = p.modifyBMD(ctx)
 	return 0, err
 }
 
@@ -3064,6 +3064,7 @@ func renamedLB(s string) (*meta.Bck, error) {
 	return bck, nil
 }
 
+// on the first rename notification, remove the old bucket name from the BMD
 func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck            = ctx.bcks[0]
@@ -3328,14 +3329,14 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *proxy) ensureConfigURLs() (config *globalConfig, err error) {
-	config, err = p.owner.config.modify(&configModifier{pre: p._configURLs})
+	config, err = p.modifyConfig(&configModifier{pre: p._configURLs})
 	if err != nil {
 		err = cmn.NewErrFailedTo(p, "update config (primary, original, discovery) URLs", config, err)
 	}
 	return config, err
 }
 
-// using cmn.NetIntraControl network for all three: PrimaryURL, OriginalURL, and DiscoveryURL
+// after a primary or IC change, update primary, original and discovery URLs (intra-control)
 func (p *proxy) _configURLs(_ *configModifier, clone *globalConfig) (updated bool, _ error) {
 	smap := p.owner.smap.get()
 	debug.AssertFunc(func() bool { return smap.isPrimary(p.si) })

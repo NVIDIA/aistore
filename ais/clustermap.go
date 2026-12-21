@@ -91,13 +91,14 @@ type (
 		nsi         *meta.Snode  // new node to be added
 		osi         *meta.Snode  // node with the same ID that nsi replaced (see putNode)
 		nversStr    string       // joining node's software version
+		voteUUID    string       // cluster UUID for voteVer
+		voteVer     string       // highest published software version reported during the election
 		nid         string       // node ID of the candidate primary
 		sid         string       // ID of the node to modify
 		sids        []string     // IDs of nodes to modify as one operation
 		flags       cos.BitFlags // enum cmn.Snode* to set or clear
 		nver        int64        // new Smap version (cloned and modified `smap` - see above)
 		status      int          // resulting http.Status*
-		icChanged   bool         // restaffed on software version publication
 		interrupted bool         // target reports interrupted rebalance
 		restarted   bool         // target reports cold restart (powercycle)
 		skipReb     bool         // skip rebalance when target added/removed

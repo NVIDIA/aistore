@@ -197,17 +197,15 @@ func (c *txnCln) bcastAbort(what fmt.Stringer, err error) {
 func (c *txnCln) createDstBck(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, waitmsync bool) (existsTo bool, _ error) {
 	p := c.p
 	ctx := &bmdModifier{
-		pre:   p.bmodCpProps,
-		final: p.bmodSync,
-		msg:   msg,
-		txnID: c.uuid,
-		bcks:  []*meta.Bck{bckFrom, bckTo},
-		wait:  waitmsync,
+		pre:      p.bmodCpProps,
+		final:    p.bmodSync,
+		msg:      msg,
+		txnID:    c.uuid,
+		bcks:     []*meta.Bck{bckFrom, bckTo},
+		wait:     waitmsync,
+		lockSmap: true, // bmodCpProps may inherit defaults after reloading the source
 	}
-	if !bckFrom.IsAIS() && !bckFrom.IsRemoteAIS() {
-		ctx.smap = p.owner.smap // destination inherits current defaults
-	}
-	bmd, err := p.owner.bmd.modify(ctx)
+	bmd, err := p.modifyBMD(ctx)
 	if err != nil {
 		c.bcastAbort(bckFrom, err)
 		return false, err
@@ -327,11 +325,9 @@ func (p *proxy) _createBucketWithProps(msg *apc.ActMsg, bck *meta.Bck, bprops *c
 		txnID:    c.uuid,
 		bcks:     []*meta.Bck{bck},
 		setProps: bprops,
+		lockSmap: lockSmapForBprops(nil, bprops),
 	}
-	if bprops.Placement != nil || bprops.RateLimit.Backend.OnDemand {
-		ctx.smap = p.owner.smap
-	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		c.bcastAbort(bck, err)
 		return err
 	}
@@ -344,9 +340,10 @@ func (p *proxy) _createBucketWithProps(msg *apc.ActMsg, bck *meta.Bck, bprops *c
 	return err
 }
 
+// on create, check placement and on-demand RL against current members, including inherited props
 func (p *proxy) bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
 	bck := ctx.bcks[0]
-	if err := p.checkBpropsVer(nil, ctx.setProps, p.owner.smap.get(), ctx.msg.Action); err != nil {
+	if _, err := p.checkBpropsVer(nil, ctx.setProps, p.owner.smap.get(), ctx.msg.Action); err != nil {
 		return err
 	}
 	added := clone.add(bck, ctx.setProps)
@@ -356,6 +353,7 @@ func (p *proxy) bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
 	return
 }
 
+// remove the bucket on destroy or when rolling back a failed create
 func bmodRm(ctx *bmdModifier, clone *bucketMD) error {
 	bck := ctx.bcks[0]
 	if _, present := clone.Get(bck); !present {
@@ -405,7 +403,7 @@ func (p *proxy) makeNCopies(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 		propsToUpdate: updateProps,
 		bcks:          []*meta.Bck{bck},
 	}
-	bmd, errM := p.owner.bmd.modify(ctx)
+	bmd, errM := p.modifyBMD(ctx)
 	if errM != nil {
 		c.bcastAbort(bck, errM)
 		return "", errM
@@ -429,6 +427,7 @@ func (p *proxy) makeNCopies(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 	return xid, nil
 }
 
+// save the previous mirror settings in case make-n-copies fails to commit
 func bmodMirror(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck             = ctx.bcks[0]
@@ -494,14 +493,15 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 		defer p.endMembership()
 	}
 	smap := p.owner.smap.get()
-	if err := p.checkBckPlacement(bck, nprops, smap); err != nil {
+	replace, err := p.checkBckPlacement(bck, nprops, smap, msg.Action)
+	if err != nil {
 		return "", err
 	}
 	var (
 		gfnCtx    *smapModifier
 		published bool
 	)
-	if _rePlacement(bprops, nprops, smap) {
+	if replace {
 		gfnCtx = &smapModifier{smap: smap}
 		if err := p.notifyEarlyGFN(gfnCtx, smap, "", nil); err != nil {
 			return "", err
@@ -533,11 +533,9 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 		txnID:    c.uuid,
 		setProps: nprops,
 		bcks:     []*meta.Bck{bck},
+		lockSmap: lockSmapForBprops(bprops, nprops),
 	}
-	if nprops.Placement != nil || nprops.RateLimit.Backend.OnDemand {
-		ctx.smap = p.owner.smap
-	}
-	bmd, err := p.owner.bmd.modify(ctx)
+	bmd, err := p.modifyBMD(ctx)
 	if err != nil {
 		c.bcastAbort(bck, err)
 		return "", err
@@ -580,7 +578,8 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 	return xid, rerr
 }
 
-// compare w/ bmodUpdateProps
+// on set/reset bucket props, determine which layout xaction to start
+// recheck placement and on-demand RL before saving the BMD as nodes may have joined since begin
 func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	var (
 		targetCnt       int
@@ -589,21 +588,28 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	)
 	debug.Assert(present)
 
+	// membership serialization and early GFN were decided before begin
+	if _uniformPlacement(bck.Props) != _uniformPlacement(bprops) {
+		err := fmt.Errorf("%s: placement changed during %s, retry", bck, ctx.msg.Action)
+		return cmn.NewErrHTTP(nil, err, http.StatusConflict)
+	}
 	bck.Props = bprops
 	ctx.needReMirror = _reMirror(bprops, ctx.setProps)
 	smap := p.owner.smap.get()
 	targetCnt, ctx.needReEC = _reEC(bprops, ctx.setProps, bck, smap)
 	ctx.needReChunks = ctx.setProps.Chunks.NeedsRechunk(&bprops.Chunks)
-	replace := _rePlacement(bprops, ctx.setProps, smap)
+	replace, err := p.checkBckPlacement(bck, ctx.setProps, smap, ctx.msg.Action)
+	if err != nil {
+		return err
+	}
 
 	switch {
 	case ctx.needReMirror && (ctx.needReEC || ctx.needReChunks || replace),
 		ctx.needReEC && (ctx.needReChunks || replace), ctx.needReChunks && replace:
 		return fmt.Errorf("%s: a single properties update cannot start multiple layout xactions", bck.Cname(""))
 	}
-	if err := p.checkBckPlacement(bck, ctx.setProps, smap); err != nil {
-		return err
-	}
+	// TODO: reset may inherit cluster EC defaults that require more targets than we have
+	// - validate the resulting props in setBprops prior to begin
 	debug.AssertFunc(func() bool { return !ctx.needReEC || ctx.setProps.Validate(targetCnt) == nil })
 	clone.set(bck, ctx.setProps)
 
@@ -658,7 +664,7 @@ func (p *proxy) renameBucket(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (xid str
 		wait:         waitmsync,
 		singleTarget: c.smap.CountActiveTs() == 1,
 	}
-	bmd, err = p.owner.bmd.modify(bmdCtx)
+	bmd, err = p.modifyBMD(bmdCtx)
 	if err != nil {
 		c.bcastAbort(bckFrom, err)
 		return "", err
@@ -685,6 +691,7 @@ func (p *proxy) renameBucket(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (xid str
 	return xid, nil
 }
 
+// on rename, keep the source marked until the renaming xaction calls back (see bmodPostMv)
 func bmodMv(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bckFrom, bckTo  = ctx.bcks[0], ctx.bcks[1]
@@ -863,7 +870,7 @@ func (p *proxy) ecEncode(bck *meta.Bck, msg *apc.ActMsg) (string, error) {
 		txnID:         c.uuid,
 		propsToUpdate: &cmn.BpropsToSet{EC: confToSet},
 	}
-	bmd, errM := p.owner.bmd.modify(ctx)
+	bmd, errM := p.modifyBMD(ctx)
 	if errM != nil {
 		c.bcastAbort(bck, errM)
 		return "", errM
@@ -909,7 +916,7 @@ func (p *proxy) validateECConf(bck *meta.Bck, confToSet *cmn.ECConfToSet, currCo
 	return newConf.ValidateAsProps(numTs)
 }
 
-// compare w/ bmodSetProps
+// update EC settings for ec-encode or restore mirror settings after a failed make-n-copies
 func bmodUpdateProps(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck             = ctx.bcks[0]
@@ -1018,7 +1025,7 @@ func (p *proxy) destroyBucket(msg *apc.ActMsg, bck *meta.Bck) error {
 		wait:  waitmsync,
 		bcks:  []*meta.Bck{bck},
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		c.bcastAbort(bck, err)
 		return err
 	}
@@ -1145,7 +1152,8 @@ func prmBegin(c *txnCln, bck *meta.Bck, singleT bool) (num int64, allAgree bool,
 // misc
 ///
 
-// two helpers to create ais:// destination on the fly, copy source bucket  props
+// copy/transform to a new bucket inherits AIS source props already in the BMD
+// other sources use current defaults, which may require a newer version
 func (p *proxy) bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bckFrom, bckTo  = ctx.bcks[0], ctx.bcks[1]
@@ -1167,7 +1175,7 @@ func (p *proxy) bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	} else {
 		bargs := bckPropsArgs{bck: bckTo}
 		bckTo.Props = bargs.inheritMerge()
-		if err := p.checkBpropsVer(nil, bckTo.Props, ctx.smap.get(), ctx.msg.Action); err != nil {
+		if _, err := p.checkBpropsVer(nil, bckTo.Props, p.owner.smap.get(), ctx.msg.Action); err != nil {
 			return err
 		}
 	}
@@ -1176,6 +1184,7 @@ func (p *proxy) bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	return nil
 }
 
+// after a bucket change, metasync the BMD and any RMD prepared for a placement change
 func (p *proxy) bmodSync(ctx *bmdModifier, clone *bucketMD) {
 	debug.Assert(clone._sgl != nil)
 	msg := p.newAmsg(ctx.msg, clone, ctx.txnID)
@@ -1200,7 +1209,7 @@ func (p *proxy) undoCreateBucket(msg *apc.ActMsg, bck *meta.Bck) {
 		msg:   msg,
 		bcks:  []*meta.Bck{bck},
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		debug.AssertNoErr(err)
 	}
 }
@@ -1214,7 +1223,7 @@ func (p *proxy) undoUpdateCopies(msg *apc.ActMsg, bck *meta.Bck, propsToUpdate *
 		propsToUpdate: propsToUpdate,
 		bcks:          []*meta.Bck{bck},
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		debug.AssertNoErr(err)
 	}
 }
@@ -1301,31 +1310,23 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 
 	// creating: updates are checked by checkBckPlacement
 	if len(creating) > 0 {
-		if err := p.checkBpropsVer(nil, nprops, smap, apc.ActCreateBck); err != nil {
+		if _, err := p.checkBpropsVer(nil, nprops, smap, apc.ActCreateBck); err != nil {
 			return nil, err
 		}
 	}
 	return nprops, nil
 }
 
-// validate a bucket policy change before publishing BMD (repeat under the BMD lock)
-func (p *proxy) checkBckPlacement(bck *meta.Bck, nprops *cmn.Bprops, smap *smapX) error {
-	replace := _rePlacement(bck.Props, nprops, smap)
-	if replace && bck.Props.Placement != nil {
-		if err := p.checkMembersVer(smap, apc.ActSetBprops, "" /*same*/, meta.SnodeMaintDecomm); err != nil {
-			return cmn.NewErrHTTP(nil, err, http.StatusConflict)
-		}
-	}
-	if err := p.checkBpropsVer(bck.Props, nprops, smap, apc.ActSetBprops); err != nil {
-		return err
-	}
-	if !replace {
-		return nil
+// check member versions and any required rebalance before begin and again in bmodSetProps
+func (p *proxy) checkBckPlacement(bck *meta.Bck, nprops *cmn.Bprops, smap *smapX, action string) (replace bool, err error) {
+	replace, err = p.checkBpropsVer(bck.Props, nprops, smap, action)
+	if err != nil || !replace {
+		return false, err
 	}
 	if err := p.canRebalance(smap, false /*cleanup*/); err != nil {
-		return err
+		return false, err
 	}
-	return checkECPlacement(bck, nprops, smap)
+	return true, checkECPlacement(bck, nprops, smap)
 }
 
 func _versioning(v bool) string {

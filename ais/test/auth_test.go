@@ -415,7 +415,7 @@ func TestAuthRechunk(t *testing.T) {
 	}
 }
 
-// promote is gated by AcePromote alone; source must be under the hard-coded promote root
+// promote requires only AcePromote and a source under the hard-coded promote root
 func TestAuthPromoteRequiresPromotePerm(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
 

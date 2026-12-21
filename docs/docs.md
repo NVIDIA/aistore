@@ -85,7 +85,7 @@ Use this page as a quick orientation and navigation map:
 - [Ansible playbooks](https://github.com/NVIDIA/ais-k8s/blob/main/playbooks/README.md)
 - [Helm charts](https://github.com/NVIDIA/ais-k8s/tree/main/helm)
 - [Deployment monitoring](https://github.com/NVIDIA/ais-k8s/blob/main/monitoring/README.md)
-- [Node lifecycle: identity, rejoining, maintenance, shutdown, and decommission](/docs/lifecycle_node.md)
+- [Cluster membership and node lifecycle: identity, joining and rejoining, maintenance, shutdown, decommission, rolling upgrades](/docs/lifecycle_node.md)
 - [Global rebalance](/docs/rebalance.md)
 - [Placement weights](/docs/placement.md)
 - [Resilver](/docs/resilver.md)

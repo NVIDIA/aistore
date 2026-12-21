@@ -1629,13 +1629,13 @@ func TestHdbBody(t *testing.T) {
 // a body that waits for the test before it reads and tells when net/http closes it
 type hdbSpyBody struct {
 	io.ReadCloser
-	gate   chan struct{}
+	readCh chan struct{}
 	closed chan struct{}
 	once   sync.Once
 }
 
 func (s *hdbSpyBody) Read(p []byte) (int, error) {
-	<-s.gate
+	<-s.readCh
 	return s.ReadCloser.Read(p)
 }
 
@@ -1655,8 +1655,8 @@ func TestHdbBodyEarlyReply(t *testing.T) {
 	defer srv.Close()
 
 	body, bodyR := hdbPack(memsys.PageMM(), hdbTestReq(apc.HdbSizeDflt))
-	spy := &hdbSpyBody{ReadCloser: bodyR, gate: make(chan struct{}), closed: make(chan struct{})}
-	release := sync.OnceFunc(func() { close(spy.gate) })
+	spy := &hdbSpyBody{ReadCloser: bodyR, readCh: make(chan struct{}), closed: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(spy.readCh) })
 	defer release()
 	args := cmn.HreqArgs{Method: http.MethodPost, Base: srv.URL, Path: apc.URLPathObjects.S, Body: body, BodyR: spy}
 	req, err := args.Req()

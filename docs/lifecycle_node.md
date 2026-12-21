@@ -1,6 +1,38 @@
-# AIStore Node Lifecycle
+# AIStore Cluster Membership and Node Lifecycle
 
-This guide covers how AIStore nodes join and rejoin a cluster, and how operators put nodes into maintenance, shut them down, or decommission them. The diagram shows the states and transitions for nodes that are already members.
+This document explains how nodes become members of an AIStore cluster, what happens to them while they are members, and how they leave: node identity, joining and rejoining, maintenance, shutdown, and decommission, as well as rolling upgrades from one release to the next.
+
+## Table of Contents
+
+- [Node Lifecycle](#node-lifecycle)
+- [Joining a Cluster: Discovery URL](#joining-a-cluster-discovery-url)
+- [Node identity and rejoining](#node-identity-and-rejoining)
+  - [Node ID sources](#node-id-sources)
+  - [Pod-derived IDs](#pod-derived-ids)
+  - [Operator-managed ID source](#operator-managed-id-source)
+  - [What happens after a pod restart](#what-happens-after-a-pod-restart)
+  - [Troubleshooting node IDs](#troubleshooting-node-ids)
+- [Cluster](#cluster)
+- [Privileges](#privileges)
+- [Rebalance](#rebalance)
+  - [Proper Location](#proper-location)
+  - [Quick Example](#quick-example)
+- [Putting a Node in Maintenance](#putting-a-node-in-maintenance)
+  - [Batch Operations](#batch-operations)
+  - [Incomplete Transitions](#incomplete-transitions)
+  - [Skipping Rebalance](#skipping-rebalance)
+- [One Membership Change at a Time](#one-membership-change-at-a-time)
+- [Versions and Rolling Upgrades](#versions-and-rolling-upgrades)
+  - [Cluster software version](#cluster-software-version)
+- [Clearing Maintenance State](#clearing-maintenance-state)
+- [Removing a Node from a Cluster](#removing-a-node-from-a-cluster)
+- [Checking Removal Status](#checking-removal-status)
+- [Summary](#summary)
+- [References](#references)
+
+## Node Lifecycle
+
+The diagram shows the states and transitions for nodes that are already members of the cluster.
 
 ![Node lifecycle: states and transitions](images/lifecycle-graceful-term.png)
 
@@ -22,32 +54,6 @@ The third and final special state is **decommission**. On the normal rebalance p
 * removing AIS metadata and configuration files. Local user data is removed when `--rm-user-data` is specified.
 
 Needless to say, there's no simple way back out of `decommission` - the proverbial point of no return. A decommissioned node does not come back by restarting it: depending on how far the cleanup progressed, it must be re-added with an explicit `join` or redeployed from scratch.
-
-## Table of Contents
-
-- [Joining a Cluster: Discovery URL](#joining-a-cluster-discovery-url)
-- [Node identity and rejoining](#node-identity-and-rejoining)
-  - [Node ID sources](#node-id-sources)
-  - [Pod-derived IDs](#pod-derived-ids)
-  - [Operator-managed ID source](#operator-managed-id-source)
-  - [What happens after a pod restart](#what-happens-after-a-pod-restart)
-  - [Troubleshooting node IDs](#troubleshooting-node-ids)
-- [Cluster](#cluster)
-- [Privileges](#privileges)
-- [Rebalance](#rebalance)
-  - [Proper Location](#proper-location)
-  - [Quick Example](#quick-example)
-- [Putting a Node in Maintenance](#putting-a-node-in-maintenance)
-  - [Batch Operations](#batch-operations)
-  - [Incomplete Transitions](#incomplete-transitions)
-  - [Skipping Rebalance](#skipping-rebalance)
-- [One Membership Change at a Time](#one-membership-change-at-a-time)
-- [Versions and Rolling Upgrades](#versions-and-rolling-upgrades)
-- [Clearing Maintenance State](#clearing-maintenance-state)
-- [Removing a Node from a Cluster](#removing-a-node-from-a-cluster)
-- [Checking Removal Status](#checking-removal-status)
-- [Summary](#summary)
-- [References](#references)
 
 ## Joining a Cluster: Discovery URL
 
@@ -520,6 +526,28 @@ mixed-version cluster is unsupported.
   see also [configuration compatibility](/docs/configuration.md#upgrades-and-metadata-backup).
 * Complete the upgrade of all proxies and targets before relying on new behavior throughout the
   cluster.
+
+In Kubernetes deployments, the [AIS operator](https://github.com/NVIDIA/ais-k8s/tree/main/operator)
+upgrades proxies one at a time and hands over the primary role before restarting the current primary.
+A rolling upgrade does not normally involve primary elections.
+
+### Cluster software version
+
+Starting with v5.3, the cluster map (Smap) can include the software version of each node and the
+computed software version of the cluster. Nodes older than the latter cannot join.
+
+* Nodes report their versions to the primary when joining and via keepalive. The primary publishes all
+  versions in a single Smap update once every member runs v5.3 or later.
+* Nodes in maintenance are members as well. An older (or powered-off) node in maintenance delays
+  publication until it is upgraded or removed from the cluster.
+* Until then, the versions are not in the Smap, and older nodes can still join - unless the cluster
+  already uses a feature that requires a newer release. For instance, backend
+  [on-demand rate limiting](/docs/rate_limit.md) requires v5.3.
+* Once published, the cluster software version remains in effect across restarts and changes of primary.
+  It is never lowered: downgrade is not supported.
+
+To show node versions, or to publish them without waiting, use
+[`ais cluster soft-version`](/docs/cli/cluster.md#node-software-versions).
 
 ## Clearing Maintenance State
 

@@ -1068,7 +1068,7 @@ type (
 
 		// Postponed-cleanup interval: when a listing that used remote paging
 		// finishes, `UnregRecv` is deferred by this duration to absorb in-flight
-		// pages from peer targets. Also the floor for `resetIdle`.
+		// pages from peer targets. Also the minimum for `resetIdle`.
 		// If 0, the system default (below) is used.
 		QuiesceTime cos.Duration `json:"quiescent"`
 	}
@@ -3500,9 +3500,9 @@ func (c *TimeoutConf) JoinTimeout() time.Duration {
 // parallel cold GET: sequential cold GETs for this long after a remote 429/503
 // - current heuristic: twice cold_get_conflict, clamped between 5s and max_host_busy
 func (c *TimeoutConf) ColdRangeBackoff() time.Duration {
-	const floor = 5 * time.Second
+	const minBackoff = 5 * time.Second
 	cgc := cos.NonZero(c.ColdGetConflict.D(), ColdGetConflictDflt)
-	return cos.ClampDuration(2*cgc, floor, max(c.MaxHostBusy.D(), floor))
+	return cos.ClampDuration(2*cgc, minBackoff, max(c.MaxHostBusy.D(), minBackoff))
 }
 
 const minSendFileTest = 5 * time.Second // timeout.send_file_time in a testing env

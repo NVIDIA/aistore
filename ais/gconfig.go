@@ -30,9 +30,9 @@ type (
 		cmn.ClusterConfig
 	}
 	configOwner struct {
-		globalFpath  string
-		immSize      int64
-		diskOnDemand atomic.Bool // persisted global config, before daemon overrides
+		globalFpath    string
+		immSize        int64
+		diskRLOnDemand atomic.Bool // persisted global config, before daemon overrides
 		sync.Mutex
 	}
 
@@ -40,13 +40,13 @@ type (
 		pre   func(ctx *configModifier, clone *globalConfig) (updated bool, err error)
 		final func(ctx *configModifier, clone *globalConfig)
 
-		gate      *proxy // serialize first activation with Smap publication
 		oldConfig *cmn.Config
 		toUpdate  *cmn.ConfigToSet
 		msg       *apc.ActMsg
 		query     url.Values
 		hdr       http.Header
 		wait      bool
+		lockSmap  bool // serialize the version check and config update with joins
 	}
 )
 
@@ -112,11 +112,23 @@ func (config *globalConfig) _loadPlain(fpath string) error {
 // configOwner //
 /////////////////
 
+func rlBackendOnDemand(rl *cmn.RateLimitConf) bool {
+	return rl != nil && rl.Backend.OnDemand
+}
+
+// nil if omitted, false to disable on-demand rate limiting
+func rlBackendOnDemandUpdate(update *cmn.ConfigToSet) *bool {
+	if rl := update.RateLimit; rl != nil && rl.Backend != nil {
+		return rl.Backend.OnDemand
+	}
+	return nil
+}
+
 func newConfigOwner(config *cmn.Config) (co *configOwner) {
 	co = &configOwner{}
 	co.globalFpath = filepath.Join(config.ConfigDir, fname.GlobalConfig)
 	saved, err := co.get()
-	co.diskOnDemand.Store(err != nil || (saved != nil && saved.RateLimit != nil && saved.RateLimit.Backend.OnDemand))
+	co.diskRLOnDemand.Store(err != nil || (saved != nil && rlBackendOnDemand(saved.RateLimit)))
 	return
 }
 
@@ -179,15 +191,16 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 }
 
 // lock order: Smap -> config; release before metasync
-func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err error) {
-	if ctx.gate != nil {
-		ctx.gate.owner.smap.mu.Lock()
+func (p *proxy) modifyConfig(ctx *configModifier) (config *globalConfig, err error) {
+	co := p.owner.config
+	if ctx.lockSmap {
+		p.owner.smap.mu.Lock()
 	}
 	co.Lock()
 	config, err = co._runPre(ctx)
 	co.Unlock()
-	if ctx.gate != nil {
-		ctx.gate.owner.smap.mu.Unlock()
+	if ctx.lockSmap {
+		p.owner.smap.mu.Unlock()
 	}
 	if err != nil || config == nil {
 		return config, err
@@ -201,7 +214,7 @@ func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err er
 func (co *configOwner) persist(clone *globalConfig, payload msPayload) (err error) {
 	defer func() {
 		if err == nil {
-			co.diskOnDemand.Store(clone.RateLimit != nil && clone.RateLimit.Backend.OnDemand)
+			co.diskRLOnDemand.Store(rlBackendOnDemand(clone.RateLimit))
 		}
 	}()
 	if co.persistBytes(payload, co.globalFpath) {

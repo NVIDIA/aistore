@@ -1327,7 +1327,7 @@ func (wi *basewi) cleanup(xdone bool) bool {
 //
 
 // wait for inRx to drain and remain zero for noRxWindow
-// brief mode is an exception: best-effort, no stability gate
+// brief mode skips the noRxWindow wait
 func (wi *basewi) quiesce(brief bool) bool {
 	if brief {
 		return wi._quiesce(true)

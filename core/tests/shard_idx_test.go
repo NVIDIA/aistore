@@ -1216,9 +1216,9 @@ var _ = Describe("SaveShardIndex / LoadShardIndex", func() {
 			Expect(archlom.HasShardIdx()).To(BeFalse())
 		})
 
-		It("ignores the shard-size bound below the allocation floor", func() {
+		It("skips the shard-size check for small indexes", func() {
 			// A 20-entry index against a 64-byte shard is impossible for a real TAR, but the
-			// allocation it implies is trivial, so the bound must not fire - see shardIdxLenOk.
+			// allocation it implies is trivial, so the bound must not fire - see _checkSidxSize.
 			// SrcSize matches the shard, so IsStale cannot fire either: any error here is the guard.
 			const shardSize = 64
 
@@ -1244,7 +1244,7 @@ var _ = Describe("SaveShardIndex / LoadShardIndex", func() {
 			Expect(archlom.HasShardIdx()).To(BeTrue())
 		})
 
-		It("classifies an index larger than its shard as stale, past the floor", func() {
+		It("classifies a large index that exceeds the shard size as stale", func() {
 			const (
 				shardSize = int64(cos.MiB)
 				nEntries  = 2048
@@ -1268,7 +1268,7 @@ var _ = Describe("SaveShardIndex / LoadShardIndex", func() {
 
 			packed, err := os.Stat(siIdxPath(GinkgoT(), archlom))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(packed.Size()).To(BeNumerically(">", shardSize), "fixture must exceed the floor")
+			Expect(packed.Size()).To(BeNumerically(">", shardSize), "test index must exceed the shard size")
 
 			loaded, err := siLoad(archlom)
 			Expect(loaded).To(BeNil())

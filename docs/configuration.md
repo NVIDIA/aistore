@@ -566,7 +566,7 @@ Property names come from JSON tags joined with a dot - `client.client_timeout`. 
 Principal paths:
 
 - **Startup:** `cmn.LoadConfig` loads local and persisted-or-initial cluster configuration, hydrates omittable sections, applies `.ais.override_config`, validates.
-- **Persistent cluster update:** `setCluCfgPersistent` runs primary-only pre-flight checks; `configOwner.modify` merges into a private copy, validates, versions, prunes, persists, metasyncs.
+- **Persistent cluster update:** `setCluCfgPersistent` runs primary-only pre-flight checks; `p.modifyConfig` applies changes to a private copy, validates it, updates the version, persists the config and runs metasync.
 - **Metasync receive:** decode, hydrate, then reapply node overrides via `GCO.Update`.
 - **Node update:** `setConfig` clones the effective config, merges a `ConfigToSet`, validates, updates the override set.
 - **Transient cluster update:** `setCluCfgTransient` - `_checkTransient` first, then a daemon-scope update broadcast to active nodes.

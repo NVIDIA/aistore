@@ -25,9 +25,8 @@ import (
 )
 
 const (
-	VoteYes         = "YES"
-	VoteNo          = "NO"
-	voteHigherLevel = "NO: higher cluster software level"
+	VoteYes = "YES"
+	VoteNo  = "NO"
 )
 
 const maxRetryElectReq = 3
@@ -36,7 +35,7 @@ type (
 	VoteRecord struct {
 		Candidate string    `json:"candidate"`
 		Primary   string    `json:"primary"`
-		Smap      *smapX    `json:"smap"`
+		Smap      *smapX    `json:"smap,omitempty"`
 		StartTime time.Time `json:"start_time"`
 		Initiator string    `json:"initiator"`
 	}
@@ -135,10 +134,6 @@ func (p *proxy) httpelect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	smap := p.owner.smap.get()
-	if newSmap.UUID != smap.UUID {
-		p.writeErrf(w, r, "%s: %s UUID mismatch in the Vote Request (%q vs %q)", p, clusterMap, newSmap.UUID, smap.UUID)
-		return
-	}
 
 	sender := r.Header.Get(apc.HdrSenderName)
 
@@ -154,18 +149,9 @@ func (p *proxy) httpelect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := p.owner.smap.synchronize(p.si, newSmap, nil /*ms payload*/, p.htrun.smapUpdatedCB); err != nil {
-		if isErrDowngrade(err) {
-			psi := newSmap.GetProxy(msg.Request.Candidate)
-			psi2 := p.owner.smap.get().GetProxy(msg.Request.Candidate)
-			if psi2.EqNetID(psi) {
-				err = nil
-			}
-		}
-		if err != nil {
-			p.writeErr(w, r, cmn.NewErrFailedTo(p, "synchronize", newSmap.StringEx(), err))
-			return
-		}
+	if err := p.syncVoteSmap(newSmap, msg.Request.Candidate); err != nil {
+		p.writeErr(w, r, cmn.NewErrFailedTo(p, "synchronize", newSmap.StringEx(), err))
+		return
 	}
 
 	smap = p.owner.smap.get()
@@ -191,9 +177,8 @@ func (p *proxy) httpelect(w http.ResponseWriter, r *http.Request) {
 		Primary:   msg.Request.Primary,
 		StartTime: time.Now(),
 		Initiator: p.SID(),
+		Smap:      newSmap,
 	}
-	// include resulting Smap in the response
-	vr.Smap = p.owner.smap.get()
 
 	// run xaction
 	// minimal and, unlike all the rest (target) xactions, not visible via API (TODO)
@@ -209,7 +194,7 @@ func (p *proxy) startElection(vr *VoteRecord, cloned bool) {
 		return
 	}
 	if !cloned {
-		vr.Smap = smap
+		vr.Smap = keepSoftVersion(smap, vr.Smap)
 	}
 	rns := xreg.RenewElection()
 	if rns.Err != nil {
@@ -289,22 +274,16 @@ func (p *proxy) elect(vr *VoteRecord, xele *xs.Election) {
 			return
 		}
 
-		// best-effort
 		svm, _, slowp := p.bcastMaxVer(smap, nil, nil)
-		if svm.Smap != nil && !slowp {
-			if svm.Smap.UUID == smap.UUID && svm.Smap.version() > smap.version() && svm.Smap.validate() == nil {
-				nlog.Warningln(pnameC, "upgrading local", smap.StringEx(), "to cluster max-ver", svm.Smap.StringEx())
-
-				if svm.Smap.Primary.ID() != smap.Primary.ID() {
-					nlog.Warningln(pnameC, "new primary", svm.Smap.Primary.StringEx(), "is already elected ...")
-				}
-				errV := p.owner.smap.synchronize(p.si, svm.Smap, nil /*ms payload*/, p.smapUpdatedCB)
-				if errV != nil {
-					cos.ExitLog(errV)
-				}
+		if slowp {
+			svm.Smap = nil
+		}
+		if next := recoverVoteSmap(smap, svm.Smap, vr.Smap); next != smap {
+			nlog.Warningln(pnameC, "recovering", next.StringEx(), "after election")
+			if err := p.owner.smap.synchronize(p.si, next, nil, p.smapUpdatedCB); err != nil {
+				nlog.Warningln(pnameC, err)
 			}
 		}
-
 		return
 	}
 
@@ -320,17 +299,17 @@ func (p *proxy) elect(vr *VoteRecord, xele *xs.Election) {
 
 	// 4. become!
 	nlog.Infoln(pnameC, "becoming primary")
-	p.becomeNewPrimary(vr.Primary /*proxyIDToRemove*/)
+	p.becomeNewPrimary(vr)
 }
 
 // phase 1: prepare (via simple majority voting)
 func (p *proxy) electPhase1(vr *VoteRecord) (winner bool, errors cos.StrSet) {
 	results := p.requestVotes(vr)
 	defer freeBcastRes(results)
-	return p.tallyVotes(results)
+	return vr.tallyVotes(results)
 }
 
-func (p *proxy) tallyVotes(results sliceResults) (winner bool, errors cos.StrSet) {
+func (vr *VoteRecord) tallyVotes(results sliceResults) (winner bool, errors cos.StrSet) {
 	var y, n int
 	for _, res := range results {
 		sid := res.si.ID()
@@ -344,10 +323,12 @@ func (p *proxy) tallyVotes(results sliceResults) (winner bool, errors cos.StrSet
 			continue
 		}
 		vote := cos.UnsafeS(res.bytes)
-		if vote == voteHigherLevel {
-			// even one such reply requires max-version recovery before retrying
-			nlog.Warningln(p.String(), "cannot become primary:", sid, "has a higher cluster software level")
-			return false, errors
+		// either vote may report a publication missed by the candidate
+		if level := res.header.Get(apc.HdrClusterSoftVersion); level != "" && supportedSoftVersion(level) &&
+			!cos.VersionAtLeast(vr.Smap.SoftVersion, level) {
+			nlog.Warningln("vote from", res.si.StringEx(), "recovers cluster software version", level, "missed by", vr.Smap.StringEx())
+			vr.Smap = vr.Smap.clone()
+			vr.Smap.SoftVersion = level
 		}
 		if cmn.Rom.V(4, cos.ModAIS) {
 			nlog.Infof("Node %s responded with %s", sid, vote)
@@ -360,7 +341,7 @@ func (p *proxy) tallyVotes(results sliceResults) (winner bool, errors cos.StrSet
 	}
 
 	winner = y > n || (y+n == 0) // No Votes: Default Winner
-	nlog.Infof("Vote Results:\n Y: %d, N: %d\n Victory: %t\n", y, n, winner)
+	nlog.Infof("Vote Results:\n Y: %d, N: %d (no reply: %d)\n Victory: %t\n", y, n, len(errors), winner)
 	return winner, errors
 }
 
@@ -383,22 +364,29 @@ func (p *proxy) requestVotes(vr *VoteRecord) sliceResults {
 	return results
 }
 
+// phase 2 needs only the result. older senders also include the Smap.
+func (p *proxy) voteResultReq(vr *VoteRecord) cmn.HreqArgs {
+	msg := VoteResultMessage{Result: VoteResult{
+		Candidate: vr.Candidate,
+		Primary:   vr.Primary,
+		StartTime: time.Now(),
+		Initiator: p.SID(),
+	}}
+	req := cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathVoteVoteres.S, Body: cos.MustMarshal(&msg)}
+	if vr.Smap.SoftVersion != "" {
+		req.Header = http.Header{
+			apc.HdrClusterSoftVersion: []string{vr.Smap.SoftVersion},
+			apc.HdrClusterUUID:        []string{vr.Smap.UUID},
+		}
+	}
+	return req
+}
+
 // phase 2: confirm and commit
 func (p *proxy) electPhase2(vr *VoteRecord) cos.StrSet {
-	var (
-		errors = cos.StrSet{}
-		msg    = &VoteResultMessage{
-			VoteResult{
-				Candidate: vr.Candidate,
-				Primary:   vr.Primary,
-				Smap:      vr.Smap,
-				StartTime: time.Now(),
-				Initiator: p.SID(),
-			},
-		}
-	)
+	errors := cos.StrSet{}
 	args := allocBcArgs()
-	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathVoteVoteres.S, Body: cos.MustMarshal(msg)}
+	args.req = p.voteResultReq(vr)
 	args.to = core.AllNodes
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
@@ -515,6 +503,59 @@ func (h *htrun) onPrimaryDown(self *proxy, senderID string) {
 	}
 }
 
+// before nomination or voting, adopt newer membership without lowering
+// the cluster software version. a stale request must identify the same proxy.
+func (h *htrun) syncVoteSmap(peer *smapX, candidate string) error {
+	local := h.owner.smap.get()
+	if peer.UUID != local.UUID {
+		return fmt.Errorf("%s: %s UUID mismatch in election (%q vs %q)", h, clusterMap, peer.UUID, local.UUID)
+	}
+	if peer.Version > local.Version {
+		return h.owner.smap.synchronize(h.si, keepSoftVersion(peer, local), nil, h.smapUpdatedCB)
+	}
+	if !local.GetProxy(candidate).EqNetID(peer.GetProxy(candidate)) {
+		return newErrDowngrade(h.si, local.String(), peer.String())
+	}
+	if peer.Version == local.Version && peer.higherSoftVersion(local) && peer.Primary.SoftVersion != "" {
+		// missed publication at the same revision: use the published proxy
+		// versions for HRW only where the proxy has not restarted
+		clone := local.clone()
+		clone.SoftVersion = peer.SoftVersion
+		for id, psi := range clone.Pmap {
+			if other := peer.GetProxy(id); psi.SoftVersion == "" && psi.EqNetID(other) && psi.SameIncarnation(other) {
+				psi.SoftVersion = other.SoftVersion
+			}
+		}
+		clone.Version++
+		nlog.Warningln(h.String(), "recovering missed cluster software version", clone.SoftVersion, local.StringEx(), "=>", clone.StringEx())
+		if err := h.owner.smap.synchronize(h.si, clone, nil, h.smapUpdatedCB); err != nil {
+			nlog.Warningln(h.si, err)
+		}
+	}
+	return nil
+}
+
+// after a failed election, keep the latest membership and any publication
+// learned from the votes or subsequent discovery
+func recoverVoteSmap(local, peer, vote *smapX) *smapX {
+	next := local
+	if peer != nil && peer.UUID == local.UUID && peer.validate() == nil {
+		next = maxStartupSmap(local, peer)
+	}
+	next = keepSoftVersion(next, vote)
+	if next != local && next.Version == local.Version {
+		next.Version++ // cloned local Smap with a higher software version
+	}
+	return next
+}
+
+// on confirmation and promotion, retain the highest level for this cluster
+func (m *smapX) recoverVoteVersion(uuid, level string) {
+	if level != "" && uuid == m.UUID && supportedSoftVersion(level) && !cos.VersionAtLeast(m.SoftVersion, level) {
+		m.SoftVersion = level
+	}
+}
+
 // GET /v1/vote/proxy
 func (h *htrun) httpgetvote(w http.ResponseWriter, r *http.Request, smap *smapX) {
 	if _, err := h.parseURL(w, r, apc.URLPathVoteProxy.L, 0, false); err != nil {
@@ -560,29 +601,19 @@ func (h *htrun) httpgetvote(w http.ResponseWriter, r *http.Request, smap *smapX)
 		return
 	}
 
-	err := h.owner.smap.synchronize(h.si, newSmap, nil /*ms payload*/, h.smapUpdatedCB)
-	if h.owner.smap.get().higherSoftVersion(newSmap) {
-		w.Header().Set(cos.HdrContentLength, strconv.Itoa(len(voteHigherLevel)))
-		_, err = w.Write(cos.UnsafeB(voteHigherLevel))
-		debug.AssertNoErr(err)
+	if err := newSmap.validate(); err != nil {
+		h.writeErr(w, r, err)
 		return
 	}
-	if err != nil {
-		// double-checking errDowngrade
-		if isErrDowngrade(err) {
-			newSmap2 := h.owner.smap.get()
-			psi2 := newSmap2.GetProxy(candidate)
-			if psi2.EqNetID(psi) {
-				err = nil // not an error - can vote Yes
-			}
-		}
-		if err != nil {
-			nlog.Errorf("%s: failed to synch %s, err %v - voting No", h, newSmap, err)
-			w.Header().Set(cos.HdrContentLength, strconv.Itoa(len(VoteNo)))
-			_, err := w.Write(cos.UnsafeB(VoteNo))
-			debug.AssertNoErr(err)
-			return
-		}
+	if smap.higherSoftVersion(newSmap) {
+		w.Header().Set(apc.HdrClusterSoftVersion, smap.SoftVersion)
+	}
+	if err := h.syncVoteSmap(newSmap, candidate); err != nil {
+		nlog.Errorf("%s: failed to sync %s, err %v - voting No", h, newSmap, err)
+		w.Header().Set(cos.HdrContentLength, strconv.Itoa(len(VoteNo)))
+		_, err = w.Write(cos.UnsafeB(VoteNo))
+		debug.AssertNoErr(err)
+		return
 	}
 
 	vote, err := h.voteOnProxy(psi.ID(), currPrimaryID)
@@ -613,9 +644,14 @@ func (h *htrun) httpsetprimary(w http.ResponseWriter, r *http.Request) {
 	nlog.Infof("%s: received vote result: new primary %s (old %s)", h.si, vr.Candidate, vr.Primary)
 
 	ctx := &smapModifier{
-		pre: h._votedPrimary,
-		nid: vr.Candidate,
-		sid: vr.Primary,
+		pre:      h._votedPrimary,
+		nid:      vr.Candidate,
+		sid:      vr.Primary,
+		voteUUID: r.Header.Get(apc.HdrClusterUUID),
+		voteVer:  r.Header.Get(apc.HdrClusterSoftVersion),
+	}
+	if ctx.voteVer == "" && vr.Smap != nil { // older sender
+		ctx.voteUUID, ctx.voteVer = vr.Smap.UUID, vr.Smap.SoftVersion
 	}
 	err := h.owner.smap.modify(ctx)
 	if err != nil {
@@ -623,6 +659,7 @@ func (h *htrun) httpsetprimary(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// on election confirmation, install the winner and remove the failed primary
 func (h *htrun) _votedPrimary(ctx *smapModifier, clone *smapX) error {
 	newPrimary, oldPrimary := ctx.nid, ctx.sid
 	psi := clone.GetProxy(newPrimary)
@@ -630,8 +667,11 @@ func (h *htrun) _votedPrimary(ctx *smapModifier, clone *smapX) error {
 		return &errNodeNotFound{si: h.si, smap: clone, msg: "cannot accept new primary election:", id: newPrimary}
 	}
 	clone.Primary = psi
+	clone.recoverVoteVersion(ctx.voteUUID, ctx.voteVer)
 	if oldPrimary != "" && clone.GetProxy(oldPrimary) != nil {
 		clone.delProxy(oldPrimary)
+	} else if clone.higherSoftVersion(ctx.smap) {
+		clone.Version++
 	}
 	nlog.Infof("%s: voted-primary result: %s", h.si, clone)
 	return nil

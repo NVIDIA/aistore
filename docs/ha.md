@@ -87,7 +87,11 @@ The primary gateway election process is as follows:
 - After confirming that the current primary is down, the candidate broadcasts vote requests to all other nodes.
 - Each recipient confirms whether the current primary is down and whether the candidate has the HRW (Highest Random Weight) according to its local Smap.
 - The recipient responds Yes when both conditions hold and No otherwise.
-- Once the candidate receives a majority of affirmative responses, it performs the commit phase of the two-phase election by distributing an updated Smap to all nodes.
+- Once the candidate receives a majority of affirmative responses, it commits the election by sending the result to all nodes, becomes the new primary, and distributes the updated Smap.
+
+If the Smap includes node versions, gateways that run the same or newer release than the failed primary are preferred, with HRW deciding between them. This is only a preference: an older gateway can still be elected when there is no other choice.
+
+The candidate may have missed the latest [cluster software version](/docs/lifecycle_node.md#cluster-software-version). In that case, it learns the version from the votes. The version never affects the outcome of the vote.
 
 ### Non-electable gateways
 

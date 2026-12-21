@@ -30,7 +30,7 @@ import (
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
 
-// EC shared streams: lazy open, primary-gated close
+// EC shared streams: open on demand, primary requests idle close
 // =================================================
 //
 // One (singleton) Manager per target owns a single pair of transport-stream bundles (transport/bundle):
@@ -39,7 +39,7 @@ import (
 // The bundles are shared by every EC bucket and all three EC xaction kinds (Get, Put, Respond).
 // They are long-lived target <=> target connections, kept open only while EC is in use on this node.
 //
-// Opening is permissive and uncoordinated (fail-open). Two external triggers, no gating:
+// Either event opens the streams independently:
 // - primary push: ActOpenEC, sent when EC gets enabled on a bucket;
 // - local pull:   incActive(), on every EC xaction's start, plus the global-rebalance pin
 //   (see reb/globrun for OpenStreams(true)).
@@ -50,7 +50,7 @@ import (
 // A write to an EC-enabled bucket MUST find streams open - that requirement is met
 // right here, on the data path, which is why the proxy does not pre-open per-PUT.
 //
-// Teardown is gated by two pieces of state; both must agree before streams go down:
+// Closing requires both zero active users and a full idle timeout.
 //
 // _refc - count of everything actively keeping streams up: in-flight EC xactions
 //         (incActive / notifyTerm) plus explicit pins (rebalance's OpenStreams(true)

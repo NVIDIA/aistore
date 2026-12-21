@@ -257,6 +257,9 @@ $ curl -i -X PUT -H 'Content-Type: application/json' -d '{"action": "shutdown-no
 # Set primary proxy
 $ curl -i -X PUT 'http://G-primary/v1/cluster/proxy/26869:8080'
 
+# Publish node software versions (all nodes must run v5.3 or later; older nodes can no longer join)
+$ curl -i -X PUT -H 'Content-Type: application/json' -d '{"action": "set-soft-version"}' 'http://G/v1/cluster'
+
 # Rebalance cluster
 $ curl -i -X PUT -H 'Content-Type: application/json' -d '{"action": "start", "value": {"kind": "rebalance"}}' 'http://G/v1/cluster'
 
@@ -356,6 +359,7 @@ Queries use `GET` with `?what=<...>`. The `/v1/daemon` examples below query the 
 | Cluster map | GET /v1/cluster | `curl -X GET http://G/v1/cluster?what=smap` |
 | Cluster map | GET /v1/daemon | `curl -X GET http://G/v1/daemon?what=smap` |
 | Gateway configuration | GET /v1/daemon | `curl -X GET http://G/v1/daemon?what=config` |
+| Node software versions (v5.3) | GET /v1/cluster | `curl -X GET http://G/v1/cluster?what=soft_version` |
 | Remote clusters | GET /v1/cluster | `curl -X GET http://G/v1/cluster?what=remote` |
 | Gateway information | GET /v1/daemon | `curl -X GET http://G/v1/daemon?what=snode` |
 | Selected-node status | Node-aware CLI | `ais show cluster 'NODE_ID'` (replace `NODE_ID` with a node ID) |

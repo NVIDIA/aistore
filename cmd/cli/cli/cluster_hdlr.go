@@ -670,6 +670,7 @@ func softVersionHandler(c *cli.Context) error {
 }
 
 // failure path only: explain a pre-5.3 primary
+// TODO: same for a pre-5.3 gateway at AIS_ENDPOINT (it rejects the query without forwarding to primary)
 func softVersionErr(c *cli.Context, err error) error {
 	smap, errV := getClusterMap(c)
 	if errV != nil {

@@ -25,11 +25,12 @@ import (
 // Rules:
 // - members of a mixed-version cluster must always be able to exchange cluster-level metadata;
 // - an added `omitempty` field stays zero until every member decodes it; downgrade is not supported;
-// - stored-data fields (placement, backend on-demand, on-disk format): set only when every member supports them;
-//   once set, refuse to join older nodes (see joinReq);
-// - Smap.SoftVersion: persisted join floor, independent of the current primary's build;
+// - set stored-data fields (placement, on-demand RL, on-disk format) only when every member supports them.
+//   once set, refuse to join older nodes (see joinReq).
+// - Smap.SoftVersion: persisted minimum version for joining nodes, independent of the primary's build;
 // - Snode.SoftVersion: last known version for display and proxy selection;
-// - release thresholds and join floor: cmn/ver_const.go.
+// - elections: prefer proxies at or above the primary's version. a higher published level never vetoes a vote;
+// - release thresholds and MinVerNodeJoin: cmn/ver_const.go.
 //
 // Node-version tracking (primary-side): only direct reports from the current term.
 // - observed: absence means unknown, including after primary reelection;
@@ -41,20 +42,26 @@ import (
 // - callers must enforce the version boundary first.
 //
 // TODO:
-// - publication retry after unconfirmed distribution: resend config URLs and IC ownership (publishSoftVersions)
-// - before 5.3 ships: a voter with an older or equal Smap and a higher floor can veto every retry
-//   * after voteHigherLevel (see elect), keep the latest membership and the highest same-UUID floor
-//   * if raising the floor on the current Smap, clone it and bump the revision before synchronizing
 // - once cmn.MinVerNodeJoin >= 5.3:
 //   * stamp Snode.SoftVersion upon join
 //   * remove pre-5.3 paths: unversioned fast keepalive, pgcBcast version filter
-//     (see TestMinVerAboveJoinFloor)
+//     (see TestMinVerNodeJoin)
 // - joinReq: add cmn.Bprops.OnDiskFormat once the first format bit is defined
 // - raise Smap.SoftVersion beyond cmn.Ver5_3: when and by whom
 // - force-join: check every source node against the destination's join requirements before commit (ais/psetforce)
 // - housekeeping: reset the publication backoff upon an admitted version change
+// - one Smap update per member after electing a primary that missed the publication
+//   * what: votes recover Smap.SoftVersion but not the members' versions; the next keepalive from
+//     each member then updates and metasyncs the Smap (see joinKalive)
+//   * how: record the reports without updating the Smap, set all versions at once when housekeeping
+//   * whether: correct and rare; only matters with hundreds of nodes (see logSoftVersion)
+// - missed Smap.SoftVersion when the only nodes that have it do not reply to the vote request
+//   * what: joinReq may admit pre-5.3 nodes until the new primary publishes (about timeout.startup_time)
+//   * how: following an election with unanswered votes, reject pre-5.3 joins until all members report
+//   * whether: probably not; requires a partial publication, primary failure, no reply from the nodes
+//     that have it, and a pre-5.3 node joining - all within about a minute
 
-// join floor: refuse peers older than cmn.MinVerNodeJoin in both directions
+// both the primary and the joining node require at least cmn.MinVerNodeJoin
 // (pre-5.0 nodes do not send apc.HdrNodeVersion - hence, empty is rejected)
 const (
 	uptip = "(tip: upgrade the cluster to " + cmn.MinVerNodeJoin + " or later first)"
@@ -257,8 +264,12 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 	}
 
 	// check all members (including maintenance) before cloning the Smap
-	pr := p.primary()
-	var ready, pruned = true, false
+	var (
+		pr     = p.primary()
+		nwait  int    // number of members with unknown or older versions
+		first  string // the first one, to log
+		pruned bool
+	)
 	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
 		for sid, si := range nodes {
 			if sid == p.SID() {
@@ -266,12 +277,16 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 			}
 			ver, stale := pr._nodeVer(si, true /*prune*/)
 			if !cos.VersionAtLeast(ver, cmn.Ver5_3) {
-				ready = false // keep pruning
+				if nwait == 0 {
+					first = _verTag(si, ver)
+				}
+				nwait++ // keep pruning
 			}
 			pruned = pruned || stale
 		}
 	}
-	if !ready {
+	if nwait > 0 {
+		nlog.Infoln(p.String(), "waiting to publish node software versions:", nwait, "unknown or older, including", first)
 		if pruned {
 			// the next keepalive refreshes the report: recheck soon, without growing the backoff
 			ka := cmn.GCO.Get().Keepalive
@@ -295,14 +310,10 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 
 func (p *proxy) publishSoftVersions() error {
 	// a retry must confirm distribution even if the local Smap already has the level
-	var prev *smapX
 	smap := p.owner.smap.get()
 	if smap.SoftVersion == "" {
-		ctx := &smapModifier{pre: p._publishVersions, final: func(ctx *smapModifier, clone *smapX) {
+		ctx := &smapModifier{pre: p._publishVersions, final: func(_ *smapModifier, clone *smapX) {
 			smap = clone
-			if ctx.icChanged {
-				prev = ctx.smap
-			}
 		}}
 		if err := p.owner.smap.modify(ctx); err != nil {
 			return err
@@ -315,18 +326,7 @@ func (p *proxy) publishSoftVersions() error {
 	// outside the Smap lock; a drained request never updates the count
 	failed := atomic.NewInt32(-1)
 	msg := p.newAmsgStr("publish node software versions", nil)
-	pairs := []revsPair{{smap, msg}}
-	if prev != nil {
-		if config, err := p.ensureConfigURLs(); err != nil {
-			nlog.Errorln(err)
-		} else if config != nil {
-			pairs = append(pairs, revsPair{config, msg})
-		}
-	}
-	p.metasyncer.syncWithCount(failed, pairs...).Wait()
-	if prev != nil {
-		p.syncNewICOwners(prev, smap)
-	}
+	p.metasyncer.syncWithCount(failed, revsPair{smap, msg}).Wait()
 	if failed.Load() != 0 || nlog.Stopping() || p.owner.smap.get() != smap {
 		err := fmt.Errorf("%s: software level %s saved locally, distribution unconfirmed for %s - retry", p, smap.SoftVersion, smap)
 		return cmn.NewErrHTTP(nil, err, http.StatusServiceUnavailable)
@@ -335,7 +335,7 @@ func (p *proxy) publishSoftVersions() error {
 	return nil
 }
 
-// recheck under the Smap lock (join, changed version, or primary change)
+// before first publication, recheck the primary and all member versions under the Smap lock
 func (p *proxy) _publishVersions(ctx *smapModifier, clone *smapX) error {
 	if !clone.isPrimary(p.si) || clone.SoftVersion != "" || p.settingNewPrimary.Load() {
 		return errSmapNoChange
@@ -344,9 +344,6 @@ func (p *proxy) _publishVersions(ctx *smapModifier, clone *smapX) error {
 		return errSmapNoChange
 	}
 	clone.SoftVersion = cmn.Ver5_3
-	if len(clone.Pmap) > meta.DfltCountIC {
-		ctx.icChanged = clone.staffIC()
-	}
 	clone.Version++
 	// the same completed rebalance still covers this Smap (fast rejoin)
 	ctx.post = func(ctx *smapModifier, clone *smapX) {
@@ -356,15 +353,37 @@ func (p *proxy) _publishVersions(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
+// upon promotion, log cluster software version and the number of members with missing versions
+// (each one takes a separate Smap update - see TODO)
+func (p *proxy) logSoftVersion(smap *smapX) {
+	if smap.SoftVersion == "" {
+		nlog.Infoln(p.String(), "new primary: cluster software version not published")
+		return
+	}
+	var missing int
+	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for _, si := range nodes {
+			if si.SoftVersion == "" {
+				missing++
+			}
+		}
+	}
+	nlog.Infoln(p.String(), "new primary: cluster software version", smap.SoftVersion, "missing node versions:", missing)
+}
+
+func supportedSoftVersion(level string) bool {
+	return cos.VersionAtLeast(level, cmn.Ver5_3) && cos.VersionAtLeast(cmn.VersionAIStore, level)
+}
+
 func (m *smapX) checkSoftVersion() error {
 	level := m.SoftVersion
-	if level != "" && (!cos.VersionAtLeast(level, cmn.Ver5_3) || !cos.VersionAtLeast(cmn.VersionAIStore, level)) {
+	if level != "" && !supportedSoftVersion(level) {
 		return fmt.Errorf("%s: unsupported cluster software level %q (running %s)", m, level, cmn.VersionAIStore)
 	}
 	return nil
 }
 
-// compare compatibility levels independently of the Smap revision
+// compare cluster software versions independently of the Smap revision
 func (m *smapX) higherSoftVersion(other *smapX) bool {
 	return m.SoftVersion != "" && m.SoftVersion != other.SoftVersion && !cos.VersionAtLeast(other.SoftVersion, m.SoftVersion)
 }
@@ -506,18 +525,30 @@ func (p *proxy) _checkMembersVer(smap *smapX, action, minVer string, skip cos.Bi
 	return nil
 }
 
-// new stored-data bucket props: every member must support them (see joinReq)
-// - creating: old == nil
-func (p *proxy) checkBpropsVer(old, nprops *cmn.Bprops, smap *smapX, action string) error {
-	if nprops.Placement != nil && (old == nil || old.Placement == nil) {
+// hold the Smap lock through BMD persistence, including when removing a placement override
+func lockSmapForBprops(old, nprops *cmn.Bprops) bool {
+	return nprops.Placement != nil || (old != nil && old.Placement != nil) || nprops.RateLimit.Backend.OnDemand
+}
+
+// check new bucket props (old == nil) or an update and report whether to rebalance
+// - adding a placement override or moving objects requires the same build on active nodes
+func (p *proxy) checkBpropsVer(old, nprops *cmn.Bprops, smap *smapX, action string) (replace bool, err error) {
+	replace = old != nil && _rePlacement(old, nprops, smap)
+	if replace || (nprops.Placement != nil && (old == nil || old.Placement == nil)) {
 		if err := p.checkMembersVer(smap, action, "" /*same*/, meta.SnodeMaintDecomm); err != nil {
-			return cmn.NewErrHTTP(nil, err, http.StatusConflict)
+			return false, cmn.NewErrHTTP(nil, err, http.StatusConflict)
 		}
 	}
 	if nprops.RateLimit.Backend.OnDemand && (old == nil || !old.RateLimit.Backend.OnDemand) {
-		if err := p.checkMembersVer(smap, action, cmn.Ver5_3, 0); err != nil {
-			return cmn.NewErrHTTP(nil, err, http.StatusConflict)
-		}
+		err = p.checkRLOnDemandVer(smap, action)
+	}
+	return replace, err
+}
+
+// enabling on-demand rate limiting in bucket props or cluster config requires v5.3 on all members
+func (p *proxy) checkRLOnDemandVer(smap *smapX, action string) error {
+	if err := p.checkMembersVer(smap, action, cmn.Ver5_3, 0); err != nil {
+		return cmn.NewErrHTTP(nil, err, http.StatusConflict)
 	}
 	return nil
 }
@@ -530,14 +561,14 @@ func _verTag(si *meta.Snode, ver string) string {
 }
 
 // return the minimum version required to join the cluster in its current state,
-// and what requires it (empty: the join floor)
+// and what requires it (empty for cmn.MinVerNodeJoin)
 // - newest requirement first; a requirement newer than the published level goes above it
 // - fast keepalive, self-join, admin-join, and slow keepalive (see clupost.checkJoinVer)
 func (p *proxy) joinReq(smap *smapX, bmd *bucketMD) (minVer, what string) {
 	if smap.SoftVersion != "" {
 		return smap.SoftVersion, "published software level"
 	}
-	if rl := cmn.GCO.Get().RateLimit; p.owner.config.diskOnDemand.Load() || (rl != nil && rl.Backend.OnDemand) {
+	if p.owner.config.diskRLOnDemand.Load() || rlBackendOnDemand(cmn.GCO.Get().RateLimit) {
 		return cmn.Ver5_3, "backend on-demand rate limiting"
 	}
 	if bmd.minVer == cmn.Ver5_3 {

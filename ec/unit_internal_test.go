@@ -829,7 +829,7 @@ func TestECFinalizeMeta(t *testing.T) {
 	tassert.Errorf(t, cos.IsNotExist(err), "metafile survived bucket destruction: %v", err)
 }
 
-// failed encodes retain the generation floor after removing the metafile
+// a failed encode must not reuse a generation after removing the metafile
 func TestECGenerationInvalidate(t *testing.T) {
 	bck := initECFiles(t)
 	lom := core.AllocLOM("generation-invalidate")

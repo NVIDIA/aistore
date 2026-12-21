@@ -383,7 +383,7 @@ func (lom *LOM) newIdxLOM() (*LOM, error) {
 // - Critical: clear all
 const (
 	sidxAtimeGran = 10 * time.Second  // hit path: update atime at most this often
-	sidxIdleMin   = 2 * sidxAtimeGran // threshold floor (never evict continuously hit entries)
+	sidxIdleMin   = 2 * sidxAtimeGran // keep frequently accessed entries
 	sidxMaxBatch  = 0xff              // re-grade memory at least every 256 cold misses
 	sidxRegrade   = 64 * cos.MiB      // re-grade after this much cache growth
 )
@@ -408,7 +408,7 @@ type (
 		batch    atomic.Int64
 		nmiss    atomic.Int64
 		nbytes   atomic.Int64  // loaded since the last memory sample
-		idleHigh time.Duration // owned by the evicting gate; 0 when not under High
+		idleHigh time.Duration // updated by evict only, zero below High
 		evicting atomic.Bool
 		stats    struct {
 			miss    atomic.Int64 // not found in cache
@@ -583,7 +583,7 @@ func (c *sidx) evict(grade load.Load) {
 		}
 		c.evicting.Store(false)
 
-		// pick up a higher pressure grade sampled concurrently while this pass owned the gate
+		// check for higher memory pressure sampled during this eviction pass
 		next := load.Load(c.grade.Load())
 		if next <= grade || next < load.High || !c.evicting.CAS(false, true) {
 			return
@@ -592,7 +592,7 @@ func (c *sidx) evict(grade load.Load) {
 	}
 }
 
-// idle threshold for the grade (see "Timing" above); caller owns the evicting gate
+// only evict computes the idle threshold for the current grade (see "Timing" above)
 func (c *sidx) idleFor(grade load.Load) time.Duration {
 	ival := load.Ival(g.pmm, grade)
 	if grade < load.High {

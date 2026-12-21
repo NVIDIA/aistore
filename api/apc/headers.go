@@ -84,6 +84,10 @@ const (
 
 	// Software version (`aisnode --version`)
 	HdrNodeVersion = HdrPrefixAIS + "Node-Version"
+
+	// published version in vote replies and results; results also identify the cluster
+	HdrClusterUUID        = HdrPrefixAIS + "Cluster-Uuid"
+	HdrClusterSoftVersion = HdrPrefixAIS + "Cluster-Soft-Version"
 )
 
 // the value for cos.HdrUserAgent header (internal usage)

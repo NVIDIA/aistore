@@ -39,7 +39,7 @@ const MinVerNodeJoin = "5.0" // mandatory bridge release and HdrNodeVersion
 // one threshold per release, shared by nodes and CLI
 // - compare major.minor via cos.VersionAtLeast (ignores RC/build suffixes)
 // - use VersionAIStore for exact matches
-// - list releases with mixed-version checks in TestMinVerAboveJoinFloor
+// - list releases with mixed-version checks in TestMinVerNodeJoin
 const (
 	Ver5_1 = "5.1" // node verifying keys and intra-cluster authentication
 	Ver5_2 = "5.2" // typed keepalive rejection, placement, per-target bucket summary

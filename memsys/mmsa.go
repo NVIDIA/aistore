@@ -163,7 +163,7 @@ type (
 //////////
 
 // low watermark: the PressureLow boundary
-// (compare with MinFree - the PressureExtreme floor)
+// (compare with MinFree for PressureExtreme)
 func (r *MMSA) LowWM() uint64 { return r.lowWM }
 
 func (r *MMSA) String() string {

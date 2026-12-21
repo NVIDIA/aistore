@@ -71,7 +71,7 @@ type (
 		aborted atomic.Bool
 	}
 	// the first callback blocks until release (holds the sender)
-	hdbGate struct {
+	hdbBlockingCB struct {
 		entered chan struct{}
 		open    chan struct{}
 		first   sync.Once
@@ -142,11 +142,13 @@ func (s *hdbStopper) abort() {
 
 func (d hdbDone) cb(ent *HdbEnt) { d[hdbKey(ent)] = *ent }
 
-func newHdbGate() *hdbGate { return &hdbGate{entered: make(chan struct{}), open: make(chan struct{})} }
+func newHdbBlockingCB() *hdbBlockingCB {
+	return &hdbBlockingCB{entered: make(chan struct{}), open: make(chan struct{})}
+}
 
-func (g *hdbGate) release() { g.once.Do(func() { close(g.open) }) }
+func (g *hdbBlockingCB) release() { g.once.Do(func() { close(g.open) }) }
 
-func (g *hdbGate) cb(*HdbEnt) {
+func (g *hdbBlockingCB) cb(*HdbEnt) {
 	g.first.Do(func() {
 		close(g.entered)
 		<-g.open
@@ -414,7 +416,7 @@ func TestHdbBatcherWait(t *testing.T) {
 		"abort":   {Batches: 1, Dropped: 1 + 2 + 1 + 1, Waited: 1, Partial: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			g, ab := newHdbGate(), newHdbStopper()
+			g, ab := newHdbBlockingCB(), newHdbStopper()
 			hb, _ := hdbInit(t, &hdbTarget{}, &HdbArgs{Size: 2, Abort: ab, Cb: g.cb}) // one mountpath, one sender
 			t.Cleanup(g.release)
 			hdbAdd(t, hb, hdbPeer("t2"), "a", "o0", hdbOa)
