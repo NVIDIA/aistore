@@ -863,7 +863,7 @@ func TestSoftVersionVote(t *testing.T) {
 		t.Fatal("accepted a different candidate at an older revision")
 	}
 
-	// a minority can supply the published level without overruling the majority
+	// a minority can report Smap.SoftVersion without overruling the majority
 	p := plTestProxy()
 	p.si = next
 	votes := sliceResults{
@@ -1378,7 +1378,7 @@ func TestSoftVersionStartupRecovery(t *testing.T) {
 			t.Fatalf("accepted unsupported level %q", level)
 		}
 	}
-	// adopting another primary's Smap keeps the known level (change-of-mind)
+	// keep the higher Smap.SoftVersion when adopting another primary's Smap
 	if adopted := keepSoftVersion(m, older); adopted.SoftVersion != older.SoftVersion || adopted.Version != m.Version ||
 		m.SoftVersion != "" || keepSoftVersion(m, nil) != m {
 		t.Fatal("adoption lost the known level or modified the original")

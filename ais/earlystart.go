@@ -241,7 +241,7 @@ func maxStartupSmap(a, b *smapX) *smapX {
 	return keepSoftVersion(a, b)
 }
 
-// adopt membership and revision, keep the higher same-UUID level
+// adopt membership and revision, keeping the higher Smap.SoftVersion for the same cluster UUID
 // (the self-join that follows reports it - see restoreSoftVersion)
 func keepSoftVersion(adopted, known *smapX) *smapX {
 	if known != nil && adopted.UUID == known.UUID && known.higherSoftVersion(adopted) {
@@ -269,7 +269,7 @@ func (p *proxy) adoptStartupSmap(smap *smapX) *smapX {
 	return smap
 }
 
-// preserve the highest published level even if its Smap revision is older
+// keep the higher Smap.SoftVersion even if it comes from an older Smap revision
 func (p *proxy) mergeSoftVersions(clone, other *smapX) {
 	if other.higherSoftVersion(clone) {
 		clone.SoftVersion = other.SoftVersion
@@ -578,7 +578,7 @@ func (p *proxy) clearRegpool() {
 func (p *proxy) startupWeights(smap *smapX) (*smapX, []string) {
 	primary := p.primary()
 	primary.startingUp = false
-	// joins during discovery can still raise the level after regpoolMaxVer
+	// joins during discovery may report a higher Smap.SoftVersion after regpoolMaxVer
 	primary.reg.mpl.RLock()
 	for _, reg := range primary.reg.pool {
 		if saved := reg.Smap; saved != nil && saved.UUID == smap.UUID && saved.higherSoftVersion(smap) {
@@ -1134,7 +1134,7 @@ func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *
 			after.Smap.Primary.IsProxy() && !after.Smap.Primary.InMaintOrDecomm() &&
 			after.Smap.UUID == confirmed.UUID && after.Smap.Primary.ID() == confirmed.Primary.ID() &&
 			after.Smap.Version <= confirmed.Version {
-			// a registration during confirmation may have raised the level
+			// a node may have reported a higher Smap.SoftVersion during confirmation
 			confirmed = keepSoftVersion(confirmed, after.Smap)
 			confirmed.Pmap[p.SID()] = p.startupSelf(confirmed)
 			return confirmed

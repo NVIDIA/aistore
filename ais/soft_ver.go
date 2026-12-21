@@ -29,7 +29,7 @@ import (
 //   once set, refuse to join older nodes (see joinReq).
 // - Smap.SoftVersion: persisted minimum version for joining nodes, independent of the primary's build;
 // - Snode.SoftVersion: last known version for display and proxy selection;
-// - elections: prefer proxies at or above the primary's version. a higher published level never vetoes a vote;
+// - elections: prefer proxies at or above the primary's version. Smap.SoftVersion never overrides a majority vote.
 // - release thresholds and MinVerNodeJoin: cmn/ver_const.go.
 //
 // Node-version tracking (primary-side): only direct reports from the current term.
@@ -309,7 +309,7 @@ func (h *softVersionHK) housekeep(now int64) time.Duration {
 }
 
 func (p *proxy) publishSoftVersions() error {
-	// a retry must confirm distribution even if the local Smap already has the level
+	// retry metasync even if Smap.SoftVersion was already saved locally
 	smap := p.owner.smap.get()
 	if smap.SoftVersion == "" {
 		ctx := &smapModifier{pre: p._publishVersions, final: func(_ *smapModifier, clone *smapX) {
@@ -412,7 +412,7 @@ func (pr *primary) setSoftVersion(clone *smapX, pid string) bool {
 	return true
 }
 
-// a returning member may be the first to report a level missed during failover.
+// a returning member may be the first to report a cluster software version missed during failover.
 // keep our membership and direct reports, never the peer's saved node versions.
 func (c *clupost) restoreSoftVersion() error {
 	p, saved := c.p, c.regReq.Smap
@@ -491,7 +491,7 @@ func (p *proxy) _checkMembersVer(smap *smapX, action, minVer string, skip cos.Bi
 		differ  []string
 		unknown []string
 		primary = p.primary()
-		// the cluster level can guarantee a minimum, never an exact build
+		// Smap.SoftVersion guarantees only a minimum version
 		covered = minVer != "" && cos.VersionAtLeast(smap.SoftVersion, minVer)
 	)
 	for _, nodes := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
@@ -562,7 +562,7 @@ func _verTag(si *meta.Snode, ver string) string {
 
 // return the minimum version required to join the cluster in its current state,
 // and what requires it (empty for cmn.MinVerNodeJoin)
-// - newest requirement first; a requirement newer than the published level goes above it
+// - check requirements newer than Smap.SoftVersion first
 // - fast keepalive, self-join, admin-join, and slow keepalive (see clupost.checkJoinVer)
 func (p *proxy) joinReq(smap *smapX, bmd *bucketMD) (minVer, what string) {
 	if smap.SoftVersion != "" {

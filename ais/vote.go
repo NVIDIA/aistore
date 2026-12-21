@@ -549,7 +549,7 @@ func recoverVoteSmap(local, peer, vote *smapX) *smapX {
 	return next
 }
 
-// on confirmation and promotion, retain the highest level for this cluster
+// on confirmation and promotion, keep the highest Smap.SoftVersion for this cluster
 func (m *smapX) recoverVoteVersion(uuid, level string) {
 	if level != "" && uuid == m.UUID && supportedSoftVersion(level) && !cos.VersionAtLeast(m.SoftVersion, level) {
 		m.SoftVersion = level
