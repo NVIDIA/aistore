@@ -605,8 +605,8 @@ func filterBucketACLs(acls []*authn.BckACL) []*authn.BckACL {
 // whoamiBckName returns a user-facing bucket URI (e.g. ais://project-1).
 // AuthN bucket ACLs carry the target cluster UUID in namespace; omit it for display.
 func whoamiBckName(bck cmn.Bck) string {
-	disp := cmn.Bck{Name: bck.Name, Provider: bck.Provider}
-	return disp.Cname("")
+	bck.Ns.UUID = ""
+	return bck.Cname("")
 }
 
 type whoamiBckKey struct {

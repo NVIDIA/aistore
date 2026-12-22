@@ -337,9 +337,9 @@ func (c *AISClaims) aclForBucket(clusterID string, bck *cmn.Bck) (perms apc.Acce
 			continue
 		}
 		// For AuthN all buckets are external: they have UUIDs of the respective AIS clusters.
-		// To correctly compare with the caller's `bck` we construct tokenBck from the token.
-		tokenBck := cmn.Bck{Name: tbBck.Name, Provider: tbBck.Provider}
-		if tokenBck.Equal(bck) {
+		// To correctly compare with the caller's `bck`, clear the UUID and keep the namespace name.
+		tbBck.Ns.UUID = ""
+		if tbBck.Equal(bck) {
 			return b.Access, true
 		}
 	}

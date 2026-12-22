@@ -126,6 +126,8 @@ func TestWhoamiBckName(t *testing.T) {
 
 	bck := cmn.Bck{Name: "project-1", Provider: apc.AIS, Ns: cmn.Ns{UUID: "TQtCnRSOE"}}
 	tassert.Fatal(t, whoamiBckName(bck) == "ais://project-1", "whoami bucket name")
+	bck.Ns.Name = "tenant-a"
+	tassert.Fatal(t, whoamiBckName(bck) == "ais://#tenant-a/project-1", "whoami namespaced bucket name")
 }
 
 func TestWhoamiAccessStale(t *testing.T) {

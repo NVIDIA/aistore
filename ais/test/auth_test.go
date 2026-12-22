@@ -413,6 +413,34 @@ func TestAuth(t *testing.T) {
 	})
 }
 
+// a bucket ACL applies only to the bucket in its namespace
+func TestAuthNamespacedBucketACL(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
+
+	var (
+		aisBP  = tools.BaseAPIParams()
+		authBP = authNBP()
+		name   = "auth-ns-" + trand.String(10)
+		nsBck  = cmn.Bck{Name: name, Provider: apc.AIS, Ns: cmn.Ns{Name: "ns-" + trand.String(6)}}
+		gBck   = cmn.Bck{Name: name, Provider: apc.AIS}
+	)
+	smap, err := api.GetClusterMap(aisBP)
+	tassert.CheckFatal(t, err)
+	registerCluster(t, authBP, authn.CluACL{ID: smap.UUID, URLs: []string{aisBP.URL}})
+
+	tools.CreateBucket(t, aisBP.URL, nsBck, nil, true /*cleanup*/)
+	tools.CreateBucket(t, aisBP.URL, gBck, nil, true /*cleanup*/)
+
+	aclBck := nsBck
+	aclBck.Ns.UUID = smap.UUID
+	userBP := loginWithACLs(t, authBP, aisBP, smap.UUID, []*authn.BckACL{{Bck: aclBck, Access: apc.AccessRW}}, 0)
+
+	_, err = api.ListObjects(userBP, nsBck, nil, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	_, err = api.ListObjects(userBP, gBck, nil, api.ListArgs{})
+	expectStatus(t, err, http.StatusForbidden)
+}
+
 // loginWithACLs creates a role/user with the given ACLs and returns AIS BaseParams for that user.
 func loginWithACLs(t *testing.T, authBP, aisBP api.BaseParams, cluID string, bckACLs []*authn.BckACL, cluAccess apc.AccessAttrs) api.BaseParams {
 	t.Helper()

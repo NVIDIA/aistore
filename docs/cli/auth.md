@@ -190,7 +190,7 @@ Creates a role and grants the list of permissions to the role.
 | Flag | Description | Argument |
 | --- | --- | --- |
 | `--cluster` | Grants permissions to access and operate on a cluster (scope: cluster) | Cluster ID or alias |
-| `--bucket` | Grants permissions to access and operate on a specific bucket (scope: bucket) | Bucket URI (provider and bucket name), e.g. `ais://imagenet` |
+| `--bucket` | Grants permissions to access and operate on a specific bucket (scope: bucket) | Bucket URI (provider, optional `#namespace`, and bucket name), e.g. `ais://imagenet` or `ais://#ns/imagenet` |
 | `--desc` | Optional role description (alias: `--description`) | Arbitrary text |
 
 If only `--cluster` is defined, the permissions are used as default ones to access *every* bucket in the cluster.
