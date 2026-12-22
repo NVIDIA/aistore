@@ -93,13 +93,13 @@ A month later somebody restores power to the other one. It boots the old release
 
 ## A number that never goes down
 
-Nodes report their software versions when they join and with every keepalive. Once all the reports are in, the obvious thing to do is to find the lowest version and store it in the cluster map. My first thought was, why store something we can always recompute?
+Nodes report their software versions when they join and with every keepalive. Once all the reports are in, the obvious thing to do is to find the lowest version and store it in the cluster map. Well, not exactly...
 
-Consider that last node. Before we admit it, the lowest version is the new one. Admit it, and the lowest version is the old one. Both calculations are correct.
+Consider the node that lost power. Before we admit it, the lowest version is the new one. Admit it, and the lowest version is the old one. Both calculations are correct. But by then we may already be using an on-disk format that the returning node can't read.
 
-What I wanted to remember was that, at some point in the past, _every member could read the new format_. Recomputing would conveniently erase that piece of history.
+The fact that every member of the cluster can read the new format is a milestone worth recording. Once recorded, it becomes a requirement for anyone joining the cluster.
 
-Back in our cluster, the primary checks again and finds all six members running 5.3. It records 5.3 in the map as the _cluster software version_. We save the map on disk. The number survives restarts and changes of primary, and it never goes down. From then on, it doesn't describe who is in the cluster. It decides who can be.
+Back in our six-member cluster, the primary checks again and finds all six members running 5.3. It records 5.3 in the map as the _cluster software version_. The number survives restarts and changes of primary, and it never goes down. From then on, it doesn't describe who is in the cluster. It decides who can be.
 
 And that's how the primary knows to turn away a node that shows up a month later. Upgrade it, and it can rejoin.
 
