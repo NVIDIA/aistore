@@ -45,6 +45,7 @@ import (
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/tracing"
+	"github.com/NVIDIA/aistore/transport"
 	"github.com/NVIDIA/aistore/xact/xreg"
 
 	jsoniter "github.com/json-iterator/go"
@@ -119,6 +120,10 @@ func (h *htrun) errStopping() error {
 func (h *htrun) smapUpdatedCB(newSmap, oldSmap *smapX) {
 	if oldSmap == nil {
 		return
+	}
+	// a (re)joined target may have a new IP
+	if !oldSmap.CompareTargets(&newSmap.Smap) {
+		transport.FlushDNSCache()
 	}
 	prev, self := oldSmap.GetNode(h.SID()), newSmap.GetNode(h.SID())
 	if self == nil {

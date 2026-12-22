@@ -39,6 +39,7 @@ var _ fasthttp.BodyWriterTo = reqBody{}
 func whichClient() string { return "fasthttp" }
 
 // overriding fasthttp default `const DefaultDialTimeout = 3 * time.Second`
+// TODO: handle dial failure due to stale DNS address (redial?)
 func dialTimeout(addr string) (net.Conn, error) {
 	if g.preferIPv6 {
 		// dual-stack: try v6 first, fall back to v4
@@ -46,6 +47,8 @@ func dialTimeout(addr string) (net.Conn, error) {
 	}
 	return fasthttp.DialTimeout(addr, cmn.DfltDialupTimeout)
 }
+
+func FlushDNSCache() { fasthttp.FlushDNSCache() }
 
 // intra-cluster networking: fasthttp client
 func NewIntraDataClient() Client {

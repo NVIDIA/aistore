@@ -35,6 +35,8 @@ type reqBody struct {
 
 func whichClient() string { return "net/http" }
 
+func FlushDNSCache() {} // net.Dialer does not cache
+
 // intra-cluster networking: net/http client
 func NewIntraDataClient() (client *http.Client) {
 	config := cmn.GCO.Get()
