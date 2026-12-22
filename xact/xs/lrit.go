@@ -586,11 +586,12 @@ func (p *lrpages) recvNext(page *cmn.LsoRes) error {
 // keep own names in the page, and send the others to their owners (DT)
 func (p *lrpages) route(page *cmn.LsoRes) error {
 	var (
-		sid = core.T.SID()
-		j   int
+		sid  = core.T.SID()
+		ubuf = p.bck.MakeUname("", true /*with extra cap*/)
+		j    int
 	)
 	for _, en := range page.Entries {
-		tsi, err := p.asmap.HrwObjName2T(p.bck, en.Name)
+		tsi, err := p.asmap.HrwObjUbuf2T(p.bck, ubuf, en.Name)
 		if err != nil {
 			return err
 		}

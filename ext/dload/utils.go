@@ -42,18 +42,18 @@ func countObjects(pt cos.ParsedTemplate, dir string, bck *meta.Bck) (cnt int, er
 	var (
 		smap = core.T.Sowner().Get()
 		sid  = core.T.SID()
+		ubuf = bck.MakeUname("", true /*with extra cap*/)
 		si   *meta.Snode
 	)
 	pt.InitIter()
 
-	// TODO: micro-opt: reuse bucket uname prefix for repeated HRW calls (see e.g. xs/nextpage)
 	for link, ok := pt.Next(); ok; link, ok = pt.Next() {
 		name := path.Join(dir, path.Base(link))
 		name, err = NormalizeObjName(name)
 		if err != nil {
 			return
 		}
-		si, err = smap.HrwObjName2T(bck, name)
+		si, err = smap.HrwObjUbuf2T(bck, ubuf, name)
 		if err != nil {
 			return
 		}
@@ -69,11 +69,12 @@ func buildDlObjs(bck *meta.Bck, objects cos.StrKVs) ([]dlObj, error) {
 	var (
 		smap = core.T.Sowner().Get()
 		sid  = core.T.SID()
+		ubuf = bck.MakeUname("", true /*with extra cap*/)
 	)
 
 	objs := make([]dlObj, 0, len(objects))
 	for name, link := range objects {
-		obj, err := makeDlObj(smap, sid, bck, name, link)
+		obj, err := makeDlObj(smap, sid, bck, ubuf, name, link)
 		if err != nil {
 			if err == errInvalidTarget {
 				continue
@@ -85,13 +86,13 @@ func buildDlObjs(bck *meta.Bck, objects cos.StrKVs) ([]dlObj, error) {
 	return objs, nil
 }
 
-func makeDlObj(smap *meta.Smap, sid string, bck *meta.Bck, objName, link string) (dlObj, error) {
+func makeDlObj(smap *meta.Smap, sid string, bck *meta.Bck, ubuf []byte, objName, link string) (dlObj, error) {
 	objName, err := NormalizeObjName(objName)
 	if err != nil {
 		return dlObj{}, err
 	}
 
-	si, err := smap.HrwObjName2T(bck, objName)
+	si, err := smap.HrwObjUbuf2T(bck, ubuf, objName)
 	if err != nil {
 		return dlObj{}, err
 	}

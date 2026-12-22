@@ -334,6 +334,7 @@ func (j *rangeDlJob) getNextObjs() error {
 	var (
 		smap = core.T.Sowner().Get()
 		sid  = core.T.SID()
+		ubuf = j.bck.MakeUname("", true /*with extra cap*/)
 	)
 	j.objs = j.objs[:0]
 	for len(j.objs) < downloadBatchSize {
@@ -343,7 +344,7 @@ func (j *rangeDlJob) getNextObjs() error {
 			break
 		}
 		name := path.Join(j.dir, path.Base(link))
-		obj, err := makeDlObj(smap, sid, j.bck, name, link)
+		obj, err := makeDlObj(smap, sid, j.bck, ubuf, name, link)
 		if err != nil {
 			if err == errInvalidTarget {
 				continue
@@ -401,6 +402,7 @@ func (j *backendDlJob) getNextObjs() error {
 		sid     = core.T.SID()
 		smap    = core.T.Sowner().Get()
 		backend = core.T.Backend(j.bck)
+		ubuf    = j.bck.MakeUname("", true /*with extra cap*/)
 	)
 	j.objs = j.objs[:0]
 	for len(j.objs) < downloadBatchSize {
@@ -419,7 +421,7 @@ func (j *backendDlJob) getNextObjs() error {
 			if !j.checkObj(entry.Name) {
 				continue
 			}
-			obj, err := makeDlObj(smap, sid, j.bck, entry.Name, "")
+			obj, err := makeDlObj(smap, sid, j.bck, ubuf, entry.Name, "")
 			if err != nil {
 				if err == errInvalidTarget {
 					continue

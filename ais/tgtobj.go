@@ -43,8 +43,6 @@ import (
 	"github.com/NVIDIA/aistore/transport/bundle"
 	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
-
-	onexxh "github.com/OneOfOne/xxhash"
 )
 
 //
@@ -2236,7 +2234,7 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 	}
 	smap := t.owner.smap.Get()
 	uname := bckTo.MakeUname(coi.ObjnameTo)
-	tsi, err := smap.HrwObjHash2T(bckTo, onexxh.Checksum64S(uname, cos.MLCG32))
+	tsi, err := smap.HrwObjUname2T(bckTo, uname)
 	if err != nil {
 		return xs.CoiRes{Err: err}
 	}

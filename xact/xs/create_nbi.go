@@ -28,7 +28,6 @@ import (
 	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
 
-	onexxh "github.com/OneOfOne/xxhash"
 	"github.com/tinylib/msgp/msgp"
 )
 
@@ -354,8 +353,7 @@ func (r *XactNBI) filterKeepMine(lst *cmn.LsoRes, ubuf []byte, smap *meta.Smap) 
 	sid := core.T.SID()
 
 	for _, en := range lst.Entries {
-		uname := append(ubuf, en.Name...) //nolint:gocritic // reusing ubuf - intentionally not assigning
-		si, err := smap.HrwObjHash2T(r.Bck(), onexxh.Checksum64S(uname, cos.MLCG32))
+		si, err := smap.HrwObjUbuf2T(r.Bck(), ubuf, en.Name)
 		if err != nil {
 			return err
 		}

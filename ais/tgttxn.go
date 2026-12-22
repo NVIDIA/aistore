@@ -31,7 +31,6 @@ import (
 	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
 
-	onexxh "github.com/OneOfOne/xxhash"
 	jsoniter "github.com/json-iterator/go"
 )
 
@@ -1169,8 +1168,7 @@ func (t *target) prmNumFiles(c *txnSrv, txnPrm *txnPromote, confirmedFshare bool
 		}
 		// file share == true: promote only the part of the txnPrm.fqns that "lands" locally
 		if confirmedFshare {
-			uname := append(ubuf, objName...) //nolint:gocritic // reusing ubuf - intentionally not assigning
-			si, err := smap.HrwObjHash2T(c.bck, onexxh.Checksum64S(uname, cos.MLCG32))
+			si, err := smap.HrwObjUbuf2T(c.bck, ubuf, objName)
 			if err != nil {
 				return err
 			}

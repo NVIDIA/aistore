@@ -476,8 +476,17 @@ func hrwMulQ63(a, b uint64) uint64 {
 // - name-based selectors require the bucket (it is part of the uname)
 
 func (smap *Smap) HrwObjName2T(bck *Bck, objName string) (*Snode, error) {
-	digest := onexxh.Checksum64S(bck.MakeUname(objName), cos.MLCG32)
-	return smap.HrwObjHash2T(bck, digest)
+	return smap.HrwObjUname2T(bck, bck.MakeUname(objName))
+}
+
+// use in loops to reuse the bucket uname buffer (not goroutine-safe)
+func (smap *Smap) HrwObjUbuf2T(bck *Bck, ubuf []byte, objName string) (*Snode, error) {
+	return smap.HrwObjUname2T(bck, append(ubuf, objName...))
+}
+
+// use the object's full uname (bck.MakeUname(objName))
+func (smap *Smap) HrwObjUname2T(bck *Bck, uname []byte) (*Snode, error) {
+	return smap.HrwObjHash2T(bck, onexxh.Checksum64S(uname, cos.MLCG32))
 }
 
 // use the object's placement digest (LOM.Digest or CT.Digest)
