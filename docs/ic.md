@@ -36,5 +36,5 @@ When an xaction such as `list-objects` is triggered by a user, AIStore internall
 3. The proxy then starts the xaction by broadcasting the request to all the targets which run the xaction.
 4. Once every target in the cluster acknowledges the request, the proxy responds back to the user with a unique UUID.
 5. The user then includes the provided xaction ID in the following requests, which may include checking the status of xaction, or fetching results, etc.
-6. A proxy on receiving a follow-up request with xaction ID, reverse-proxies to any/selected IC member.
+6. A proxy that is not an IC member reverse-proxies follow-up status requests (with or without xaction ID) to any/selected IC member.
 7. In the background, IC members track the xaction by periodically probing the targets running the xaction and listening to the notification sent by the targets.

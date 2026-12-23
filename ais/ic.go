@@ -31,7 +31,7 @@ import (
 // members. Henceforth, IC acts as information source as far as status (running,
 // aborted, finished), progress, and statistics.
 //
-// Non-IC AIS proxies, on the other hand, redirect all corresponding requests to
+// Non-IC AIS proxies, on the other hand, reverse-proxy all corresponding requests to
 // one (anyone) of the IC (proxy) members.
 
 const (
@@ -68,12 +68,17 @@ func (ic *ic) init(p *proxy) {
 	ic.p = p
 }
 
+// return true if self is an active IC member
+func (ic *ic) isMember(smap *smapX) bool {
+	return smap.IsIC(ic.p.si) && !smap.InMaintOrDecomm(ic.p.SID())
+}
+
 func (ic *ic) reverseToOwner(w http.ResponseWriter, r *http.Request, uuid string, msg any) (reversedOrFailed bool) {
 	retry := true
 begin:
 	var (
 		smap          = ic.p.owner.smap.get()
-		selfIC        = smap.IsIC(ic.p.si) && !smap.InMaintOrDecomm(ic.p.SID())
+		selfIC        = ic.isMember(smap)
 		owner, exists = ic.p.notifs.getOwner(uuid)
 		psi           *meta.Snode
 	)
@@ -139,26 +144,28 @@ outer:
 	return true
 }
 
-func (ic *ic) redirectToIC(w http.ResponseWriter, r *http.Request) bool {
+// relay to an IC member; return false if self is one (for relay paths, see ais/prxrev.go)
+// - always reverse-proxy: clients drop Authorization when redirected to a different host
+// - never relay twice, e.g., when the sender and this proxy have different Smaps
+func (ic *ic) reverseToIC(w http.ResponseWriter, r *http.Request, msg *xact.QueryMsg) (reversedOrFailed bool) {
 	smap := ic.p.owner.smap.get()
-	if smap.IsIC(ic.p.si) && !smap.InMaintOrDecomm(ic.p.SID()) {
+	if ic.isMember(smap) {
 		return false
 	}
-
-	var node *meta.Snode
-	for _, psi := range smap.Pmap {
-		if smap.IsIC(psi) && !psi.InMaintOrDecomm() {
-			node = psi
-			break
+	if !reqIsPub(r) {
+		if withRetry(cmn.Rom.CplaneOperation(), func() bool { return ic.isMember(ic.p.owner.smap.get()) }) {
+			return false
 		}
+		ic.p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s: not an IC member", ic.p.si)
+		return true
 	}
-	if node == nil {
-		err := fmt.Errorf("no active IC member in %s", smap.StringEx())
+	psi, err := smap.HrwIC(ic.p.SID())
+	if err != nil {
 		ic.p.writeErr(w, r, err, http.StatusServiceUnavailable)
 		return true
 	}
-	redurl := ic.p.redurl(r, node, smap.Version, cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	setBufferedBody(r, cos.MustMarshal(msg))
+	ic.p.reverseNodeRequest(w, r, smap, psi)
 	return true
 }
 
@@ -171,10 +178,13 @@ func (ic *ic) xstatusAll(w http.ResponseWriter, r *http.Request, query url.Value
 	if err := cmn.ReadJSON(w, r, msg); err != nil {
 		return
 	}
-	flt := nlFilter{ID: msg.ID, Kind: msg.Kind, Bck: (*meta.Bck)(&msg.Bck), OnlyRunning: msg.OnlyRunning}
-	if !msg.Bck.IsEmpty() {
-		flt.Bck = (*meta.Bck)(&msg.Bck)
+	if kind, _ := xact.GetKindName(msg.Kind); kind != "" {
+		msg.Kind = kind
 	}
+	if ic.reverseToIC(w, r, msg) {
+		return
+	}
+	flt := nlFilter{ID: msg.ID, Kind: msg.Kind, Bck: (*meta.Bck)(&msg.Bck), OnlyRunning: msg.OnlyRunning}
 
 	var (
 		vec nl.StatusVec
@@ -227,7 +237,7 @@ func (ic *ic) xstatusOne(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// for queries of the type {Kind: apc.ActRebalance}
-	if msg.ID == "" && ic.redirectToIC(w, r) {
+	if msg.ID == "" && ic.reverseToIC(w, r, msg) {
 		return
 	}
 	if msg.ID != "" && ic.reverseToOwner(w, r, msg.ID, msg) {

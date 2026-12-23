@@ -29,30 +29,29 @@ import (
 )
 
 // This source implements reverse proxying: this proxy relays requests that it
-// does not execute locally. There are three distinct relay paths:
+// does not execute locally. There are the following distinct relay:
 //
 //  1. reverseNodeRequest: authorized request => designated cluster node over
 //     intra-control. The relay is stamped/signed via setIntraHdrs: the proxy
 //     vouches for the forwarding hop after caller access has been checked.
-//     Public requests are limited to the node-level revPub* lists: everything
-//     else would arrive at the node as an intra-cluster request.
-//  2. forwardCP: client control-plane request => current primary over pub-net.
+//     Public /v1/reverse requests are limited to the node-level revPub* lists:
+//     everything else would arrive at the node as an intra-cluster request.
+//  2. See also ais/ic.go for: reverseToOwner and reverseToIC - select IC member
+//     and relay xaction status queries, respectively.
+//  3. forwardCP: client control-plane request => current primary over pub-net.
 //     The forwarded request remains indistinguishable from a direct client call.
-//     See TODO below.
-//  3. reverseRemAis: client request => remote AIS cluster. Public/remote relay,
+//  4. reverseRemAis: client request => remote AIS cluster. Public/remote relay,
 //     unstamped: different cluster, no shared node identity or signing keys.
-//  4. relayAction, relayObj: validated object control request => its target via
+//  5. relayAction, relayObj: validated object control request => its target via
 //     intra-control call (htrun.call). Unlike (1), not streamed: the proxy sends
 //     the size-limited body and returns the target's response. See relay helpers
 //     at the bottom of this source.
-//
+
 // TODO (forwardCP => intra-control):
-//  - In production, pub-net routing may often entail going out of the server rack
+//  - in production, pub-net routing may often entail going out of the server rack
 //    through an external switch, and then back again
-//  - Migration requires a distinct "forwarded public-control over intra"
-//    model: authorization at the forwarding proxy, stamped relay, maybe a separate
-//    primary-side intra-control handler (twin) that'd still honor the forwarded
-//    client token.
+//  - intra-control requests are also forwarded via pub-net, and then rejected by
+//    the primary (e.g., self-remove: 403) or require client token (401)
 
 type (
 	reverseProxy struct {

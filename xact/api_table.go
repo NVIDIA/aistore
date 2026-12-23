@@ -393,7 +393,7 @@ func getDtor(kindOrName string) (string, *Descriptor) {
 	}
 	for kind, dtor := range Table {
 		if dtor.DisplayName == kindOrName {
-			return kind, &dtor
+			return kind, new(dtor) // allocate only for the match
 		}
 	}
 	return "", nil

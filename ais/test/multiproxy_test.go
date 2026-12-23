@@ -25,6 +25,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/jsp"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/reb"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/docker"
@@ -1437,6 +1438,22 @@ func icProxyMaintenance(t *testing.T) {
 		status, err := api.GetOneXactionStatus(tools.BaseAPIParams(psi.URL(cmn.NetPublic)), args)
 		tassert.CheckFatal(t, err)
 		tassert.Errorf(t, status.UUID == xid && status.IsFinished(), "%s: unexpected status %v", psi, status)
+
+		// same, w/o xaction ID; must not redirect (client would drop its token)
+		client := *baseParams.Client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		noredirBP := tools.BaseAPIParams(psi.URL(cmn.NetPublic))
+		noredirBP.Client = &client
+		kindArgs := &xact.ArgsMsg{Kind: args.Kind}
+		status, err = api.GetOneXactionStatus(noredirBP, kindArgs)
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, status.UUID == xid, "%s: unexpected status %v", psi.StringEx(), status)
+
+		_, kindArgs.Kind = xact.GetKindName(args.Kind) // query by display name
+		vec, err := api.GetAllXactionStatus(noredirBP, kindArgs)
+		tassert.CheckFatal(t, err)
+		found := slices.ContainsFunc(vec, func(ns nl.Status) bool { return ns.UUID == xid && ns.Kind == args.Kind })
+		tassert.Errorf(t, found, "%s: %s[%s] is missing in %v", psi.StringEx(), args.Kind, xid, vec)
 	}
 }
 

@@ -76,9 +76,6 @@ func (p *proxy) httpdladm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if msg.ID != "" && p.ic.redirectToIC(w, r) {
-		return
-	}
 	resp, statusCode, err := p.dladm(r.Method, r.URL.Path, msg)
 	if err != nil {
 		p.writeErr(w, r, err, statusCode)
@@ -140,6 +137,9 @@ func (p *proxy) httpdlpost(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
+// execute at any proxy:
+// - IC member may have the job's listener - use it to report active status
+// - otherwise, query (or abort, remove) via targets
 func (p *proxy) dladm(method, path string, msg *dload.AdminBody) ([]byte, int, error) {
 	config := cmn.GCO.Get()
 	if msg.ID != "" && method == http.MethodGet && msg.OnlyActive {
