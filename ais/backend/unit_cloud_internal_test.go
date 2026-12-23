@@ -310,10 +310,6 @@ func TestAWSRetryAttempts(t *testing.T) {
 					ctx = cmn.WithNoRetry(ctx)
 					want = 1
 				}
-				// HEAD response has no body: bare 429 (no error code) is not retryable for the SDK
-				if op.name == "head" && st.status == http.StatusTooManyRequests {
-					want = 1
-				}
 				transport := &retryS3Transport{status: st.status, code: st.code}
 				svc := newRetryS3Client(transport)
 
