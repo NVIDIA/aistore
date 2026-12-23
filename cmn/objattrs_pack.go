@@ -43,7 +43,7 @@ func (oa *ObjAttrs) InsAttrs(off int, to []byte) int {
 func (oa *ObjAttrs) ExtAttrs(d *binpack.Decoder, prev *ObjAttrs) {
 	var prevCksumTyp, prevVersion string
 	if prev != nil {
-		if cksum := prev.Checksum(); cksum != nil {
+		if cksum := prev.Checksum(); !cos.NoneC(cksum) {
 			prevCksumTyp = cksum.Ty()
 		}
 		prevVersion = prev.Version()
@@ -58,6 +58,8 @@ func (oa *ObjAttrs) ExtAttrs(d *binpack.Decoder, prev *ObjAttrs) {
 		return
 	}
 
+	// TODO: no checksum: avoid allocating "none" for each received object
+	// (neither nil nor `cos.NoneCksum` - the latter is shared and mutable)
 	oa.SetCksum(cksumTyp, cksumVal)
 	oa.SetVersion(version)
 	for {
@@ -75,7 +77,7 @@ func (oa *ObjAttrs) ExtAttrs(d *binpack.Decoder, prev *ObjAttrs) {
 }
 
 func attrsCksum(oa *ObjAttrs) (ty, val string) {
-	if cksum := oa.Checksum(); cksum != nil {
+	if cksum := oa.Checksum(); !cos.NoneC(cksum) {
 		ty, val = cksum.Ty(), cksum.Val()
 	}
 	return ty, val

@@ -61,7 +61,6 @@ type (
 		terminate(error) error // returns errEndOfStream, errStopped, or actual error
 		doRequest() error
 		reopen() bool
-		inSend() bool
 		abortPending(error, bool)
 		errCmpl(error)
 		resetCompression()
@@ -272,7 +271,7 @@ func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 
 	// main loop
 	for {
-		if s.sessST.Load() == active {
+		if retry != nil || s.sessST.Load() == active {
 			// consume an early post; isNextReq also handles a delayed one
 			select {
 			case <-s.postCh:
@@ -289,9 +288,6 @@ func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 					retry = nil
 				}
 			} else {
-				// the current send failed - complete right away
-				s.streamer.errCmpl(err)
-
 				if !cos.IsErrNetTimeoutConn(err) {
 					if cmn.Rom.V(4, cos.ModTransport) {
 						nlog.Errorln(s.String(), "not retriable:", err)
@@ -310,7 +306,11 @@ func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 				}
 
 				retry.sleep(err)
-				err = nil
+				if !s.stopCh.Stopped() {
+					// scenario: collector marks the stream inactive
+					// while sendLoop sleeps between retries
+					continue
+				}
 			}
 		}
 		if termErr := s.isNextReq(); termErr != nil {
@@ -319,6 +319,9 @@ func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 		}
 	}
 
+	if err != errEndOfStream {
+		s.streamer.errCmpl(err)
+	}
 	err = s.streamer.terminate(err)
 
 	if err == errEndOfStream { // ok (via hdr.Opcode = opcFin => lastCh.Close)

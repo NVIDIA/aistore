@@ -512,7 +512,7 @@ func TestObjAttrs(t *testing.T) {
 		{
 			Size:  0,
 			Atime: 0,
-			Cksum: cos.NewCksum(cos.ChecksumNone, "120421"),
+			Cksum: cos.NewCksum(cos.ChecksumNone, ""),
 			Ver:   nil, // NOTE: "" becomes nil via ObjAttrs.SetVersion()
 		},
 	}
@@ -756,13 +756,13 @@ func streamWriteUntil(t *testing.T, ii int, wg *sync.WaitGroup, ts *httptest.Ser
 		obj := transport.AllocSend()
 		obj.Hdr, randReader = makeRandReader(random, usePDU)
 		obj.Reader = randReader
-		stream.Send(obj)
-		num++
 		if obj.IsUnsized() {
 			size += randReader.offEOF
 		} else {
 			size += obj.Hdr.ObjAttrs.Size
 		}
+		stream.Send(obj)
+		num++
 		if size-prevsize >= cos.GiB*4 {
 			tlog.Logf("%s: %d GiB\n", stream, size/cos.GiB)
 			prevsize = size
@@ -951,10 +951,6 @@ type randReaderCtx struct {
 func (rrc *randReaderCtx) sentCallback(hdr *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
 	if err != nil {
 		rrc.t.Errorf("sent-callback %d(%s) returned an error: %v", rrc.idx, hdr.Cname(), err)
-	}
-	rr := rrc.rr
-	if rr != nil {
-		rr.slab.Free(rr.buf)
 	}
 	rrc.mu.Lock()
 	rrc.posted[rrc.idx] = nil

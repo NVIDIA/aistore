@@ -345,11 +345,15 @@ func (dm *DM) Send(obj *transport.Obj, roc cos.ReadOpenCloser, tsi *meta.Snode, 
 }
 
 func (dm *DM) ACK(hdr *transport.ObjHdr, cb transport.SentCB, tsi *meta.Snode) error {
-	return dm.ack.streams.Send(&transport.Obj{Hdr: *hdr, SentCB: cb}, nil, tsi)
+	obj := transport.AllocSend()
+	obj.Hdr, obj.SentCB = *hdr, cb
+	return dm.ack.streams.Send(obj, nil, tsi)
 }
 
 func (dm *DM) Notif(hdr *transport.ObjHdr) error {
-	return dm.ack.streams.Send(&transport.Obj{Hdr: *hdr}, nil)
+	obj := transport.AllocSend()
+	obj.Hdr = *hdr
+	return dm.ack.streams.Send(obj, nil)
 }
 
 func (dm *DM) Bcast(obj *transport.Obj, roc cos.ReadOpenCloser) error {

@@ -95,6 +95,8 @@ type (
 		Opcode   int          // (see reserved range above)
 	}
 	// object to transmit
+	// NOTE caller's responsibility: must ensure Reader cannot block indefinitely
+	// (Stream.Stop does not interrupt an in-flight Read, and Stream.Close is called upon completion)
 	Obj struct {
 		Reader  io.ReadCloser // reader (to read the object, and close when done)
 		CmplArg any           // optional context passed to the SentCB callback

@@ -512,16 +512,158 @@ func (r *countReadCloser) Read(b []byte) (int, error) {
 
 func (*countReadCloser) Close() error { return nil }
 
+// time out before the first header byte, then fail the retry
+type retryStream struct {
+	*Stream
+	attempts int
+}
+
+func (s *retryStream) doRequest() error {
+	s.attempts++
+	if s.attempts == 1 {
+		if _, err := s.Read(nil); err != nil {
+			return err
+		}
+		s.idleTick() // collector deactivates the session before retry
+		return context.DeadlineExceeded
+	}
+	return io.ErrUnexpectedEOF
+}
+
+func (s *retryStream) terminate(err error) error {
+	close(s.workCh)
+	return err
+}
+
+func TestSendRetryCompletion(t *testing.T) {
+	obj := &Obj{}
+	s := &retryStream{Stream: &Stream{workCh: make(chan *Obj, 1), cmplCh: make(chan cmpl, 2)}}
+	s.streamer = s
+	s.maxhdr = make([]byte, cmn.DfltTransportHeader)
+	s.sessST.Store(active)
+	s.stopCh.Init()
+	s.finCh = make(chan struct{})
+	s.cmplDone = make(chan struct{})
+	close(s.cmplDone) // inspect completions directly
+	s.workCh <- obj
+
+	// retry must not wait for another send
+	timer := time.AfterFunc(3*time.Second, s.Stop)
+	defer timer.Stop()
+	s.sendLoop(&cmn.Config{}, false)
+	if s.sessST.Load() != inactive {
+		t.Fatal("retry reactivated the idle session")
+	}
+	if s.attempts != 2 || len(s.cmplCh) != 1 {
+		t.Fatalf("got %d attempts, %d completions", s.attempts, len(s.cmplCh))
+	}
+	if c := <-s.cmplCh; c.obj != obj || c.err != io.ErrUnexpectedEOF {
+		t.Fatalf("completion %p, want %p, err %v", c.obj, obj, c.err)
+	}
+}
+
+// slow reader; count reads after close
+type lateReader struct {
+	size   int
+	closed atomic.Bool
+	late   *atomic.Int64
+}
+
+func (r *lateReader) Read(b []byte) (int, error) {
+	time.Sleep(100 * time.Microsecond)
+	if r.closed.Load() {
+		r.late.Inc()
+	}
+	n := min(len(b), r.size, 4*cos.KiB)
+	r.size -= n
+	return n, nil
+}
+
+func (r *lateReader) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+// receiver replies before request EOF:
+// complete each object exactly once; never read it afterwards
+func TestSendEarlyReply(t *testing.T) {
+	t.Run("500", func(t *testing.T) { testSendEarlyReply(t, http.StatusInternalServerError) })
+	if whichClient() == "net/http" {
+		t.Run("200", func(t *testing.T) { testSendEarlyReply(t, http.StatusOK) })
+	}
+}
+
+func testSendEarlyReply(t *testing.T, status int) {
+	const num = 4
+	reply := fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n", status, http.StatusText(status))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.CopyN(io.Discard, conn, 16*cos.KiB)
+				_, _ = io.WriteString(conn, reply)
+				_, _ = io.Copy(io.Discard, conn) // keep receiving
+			}()
+		}
+	}()
+	for _, sizePDU := range []int32{0, 16 * cos.KiB} {
+		var (
+			late    atomic.Int64
+			cnt     [20][num]atomic.Int64
+			streams [len(cnt)]*Stream
+			extra   = &Extra{Config: cmn.GCO.Get(), SizePDU: sizePDU}
+		)
+		for i := range streams {
+			s := NewObjStream(NewIntraDataClient(), "http://"+ln.Addr().String(), cos.GenTie(), extra)
+			streams[i] = s
+			size := 64*cos.KiB + i*cos.KiB
+			for j := range num {
+				obj := AllocSend()
+				obj.Hdr = ObjHdr{ObjName: "early", ObjAttrs: cmn.ObjAttrs{Size: int64(size)}}
+				obj.Reader = &lateReader{size: size, late: &late}
+				obj.SentCB = func(*ObjHdr, io.ReadCloser, any, error) { cnt[i][j].Inc() }
+				_ = s.Send(obj) // (may already be terminated)
+			}
+		}
+		for i, s := range streams {
+			select {
+			case <-s.finCh:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for stream to terminate")
+			}
+			if status == http.StatusOK && !errors.Is(s.TermInfo(), io.ErrUnexpectedEOF) {
+				t.Fatalf("pdu=%d: stream %d: expected unexpected EOF, got %v", sizePDU, i, s.TermInfo())
+			}
+			for j := range num {
+				if c := cnt[i][j].Load(); c != 1 {
+					t.Fatalf("pdu=%d: object %d completed %d times", sizePDU, j, c)
+				}
+			}
+		}
+		if n := late.Load(); n != 0 {
+			t.Fatalf("pdu=%d: %d reads after close", sizePDU, n)
+		}
+	}
+}
+
 // the declared size is authoritative; never issue another read to probe EOF
 func TestSizedSendNoEOFProbe(t *testing.T) {
 	const size = int64(1024 - sizeProtoHdr)
 	for _, framed := range []bool{false, true} {
 		r := &countReadCloser{Reader: bytes.NewReader(make([]byte, size+1))}
+		obj := &Obj{Hdr: ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: size}}, Reader: r}
 		s := &Stream{
-			cmplCh: make(chan cmpl, 1),
-			sendoff: sendoff{ins: inData, obj: Obj{
-				Hdr: ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: size}}, Reader: r,
-			}},
+			cmplCh:  make(chan cmpl, 1),
+			sendoff: sendoff{ins: inData, obj: obj},
 		}
 		buf := make([]byte, size)
 		if framed {
@@ -535,8 +677,8 @@ func TestSizedSendNoEOFProbe(t *testing.T) {
 		if r.reads != 1 || r.Len() != 1 || s.sendoff.ins != inEOB {
 			t.Fatalf("pdu=%t: reads=%d, unread=%d, state=%d", framed, r.reads, r.Len(), s.sendoff.ins)
 		}
-		if c := <-s.cmplCh; c.err != nil {
-			t.Fatal(c.err)
+		if c := <-s.cmplCh; c.err != nil || c.obj != obj || s.sendoff.obj != nil {
+			t.Fatalf("pdu=%t: completion %p, want %p, pending %p, err %v", framed, c.obj, obj, s.sendoff.obj, c.err)
 		}
 	}
 }
@@ -560,7 +702,7 @@ func TestSendPDUObjectEOF(t *testing.T) {
 			s := &Stream{
 				cmplCh: make(chan cmpl, 1),
 				pdu:    newSendPDU(make([]byte, 1024)),
-				sendoff: sendoff{ins: inPDU, obj: Obj{
+				sendoff: sendoff{ins: inPDU, obj: &Obj{
 					Hdr:    ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: test.size}},
 					Reader: io.NopCloser(test.body),
 				}},
@@ -577,9 +719,13 @@ func TestSendPDUObjectEOF(t *testing.T) {
 				t.Fatalf("Read() = (%d, %v), want (0, %v)", n, err, test.want)
 			}
 			// sendLoop owns completion after the request fails
+			obj := s.sendoff.obj
 			s.errCmpl(err)
 			select {
 			case c := <-s.cmplCh:
+				if c.obj != obj || s.sendoff.obj != nil {
+					t.Fatalf("completion %p, want %p, pending %p", c.obj, obj, s.sendoff.obj)
+				}
 				if !errors.Is(c.err, test.want) {
 					t.Fatalf("completion error %v, want %v", c.err, test.want)
 				}

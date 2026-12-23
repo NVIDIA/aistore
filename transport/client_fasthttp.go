@@ -18,6 +18,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
+	"github.com/NVIDIA/aistore/memsys"
 
 	"github.com/valyala/fasthttp"
 )
@@ -25,6 +26,15 @@ import (
 type Client interface {
 	Do(req *fasthttp.Request, resp *fasthttp.Response) error
 }
+
+// request body: use larger buffer
+// (by default, fasthttp reads the body in 4KB chunks and flushes each one)
+type reqBody struct {
+	io.Reader
+}
+
+// interface guard
+var _ fasthttp.BodyWriterTo = reqBody{}
 
 func whichClient() string { return "fasthttp" }
 
@@ -88,7 +98,7 @@ func (s *base) doCmpr(body io.Reader) (err error) {
 func (s *base) _do(body io.Reader, req *fasthttp.Request, resp *fasthttp.Response) (err error) {
 	req.Header.SetMethod(http.MethodPut)
 	req.SetRequestURI(s.dstURL)
-	req.SetBodyStream(body, -1)
+	req.SetBodyStream(reqBody{body}, -1)
 
 	// header
 	req.Header.Set(apc.HdrSessID, strconv.FormatInt(s.sessID, 10))
@@ -121,4 +131,34 @@ func (s *base) _do(body io.Reader, req *fasthttp.Request, resp *fasthttp.Respons
 		s.yelp(err)
 	}
 	return nil
+}
+
+/////////////
+// reqBody //
+/////////////
+
+func (reqBody) SupportsBodyWriteTo() bool { return true }
+
+// write each read right away, without waiting to fill the buffer
+// (compare w/ fasthttp writeBodyChunked)
+func (b reqBody) WriteTo(w io.Writer) (total int64, _ error) {
+	buf, slab := g.mm.AllocSize(memsys.DefaultBufSize)
+	defer slab.Free(buf)
+	for {
+		n, err := b.Read(buf)
+		if n > 0 {
+			if _, errW := w.Write(buf[:n]); errW != nil {
+				return total, errW
+			}
+			total += int64(n)
+		}
+		switch {
+		case err == nil:
+		case err != io.EOF:
+			return total, err
+		case n == 0:
+			return total, nil
+		default: // (n > 0, EOF): keep reading until (0, EOF)
+		}
+	}
 }

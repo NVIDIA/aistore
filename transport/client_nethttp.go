@@ -9,18 +9,28 @@ package transport
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
 )
 
 type Client interface {
 	Do(req *http.Request) (*http.Response, error)
+}
+
+// net/http may still be reading when Do returns
+type reqBody struct {
+	r    io.Reader
+	mu   sync.Mutex
+	done atomic.Bool // EOF or Do returned, whichever comes first
 }
 
 func whichClient() string { return "net/http" }
@@ -46,26 +56,28 @@ func NewIntraDataClient() (client *http.Client) {
 	return
 }
 
-func (s *base) doPlain(body io.Reader) error {
+func (s *base) doPlain(r io.Reader) error {
+	body := &reqBody{r: r}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, s.dstURL, body)
 	if err != nil {
 		return err
 	}
-	return s._do(req)
+	return s._do(req, body)
 }
 
-func (s *base) doCmpr(body io.Reader) error {
+func (s *base) doCmpr(r io.Reader) error {
+	body := &reqBody{r: r}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, s.dstURL, body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set(apc.HdrCompress, apc.LZ4Compression)
-	err = s._do(req)
+	err = s._do(req, body)
 	s.streamer.resetCompression()
 	return err
 }
 
-func (s *base) _do(req *http.Request) error {
+func (s *base) _do(req *http.Request, body *reqBody) error {
 	// header
 	req.Header.Set(apc.HdrSessID, strconv.FormatInt(s.sessID, 10))
 	req.Header.Set(apc.HdrSenderID, core.T.SID())
@@ -76,21 +88,58 @@ func (s *base) _do(req *http.Request) error {
 
 	// do
 	resp, err := s.client.Do(req)
+	eof := body.finish(s, err)
 	if err != nil {
 		s.yelp(err)
 		return err
 	}
+	defer resp.Body.Close()
 	if err = cmn.CheckResp(resp, req.Method, req.URL.Path); err != nil {
-		resp.Body.Close()
 		s.yelp(err)
 		return err
 	}
 
-	// drain response & cleanup
+	if !eof {
+		// e.g., RxAnyStream may return 200 for an already closed endpoint
+		return fmt.Errorf("%s: HTTP %d before request EOF: %w", s, resp.StatusCode, io.ErrUnexpectedEOF)
+	}
+
+	// drain response
 	_, err = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
 	if err != nil {
 		s.yelp(err)
 	}
 	return nil
+}
+
+/////////////
+// reqBody //
+/////////////
+
+func (b *reqBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.done.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := b.r.Read(p)
+	if err == io.EOF {
+		b.done.Store(true)
+	}
+	return n, err
+}
+
+// record EOF before Stop can cause it; never recycle an object during Read
+func (b *reqBody) finish(s *base, err error) (eof bool) {
+	if b.done.Swap(true) {
+		return true
+	}
+	if err == nil || !cos.IsErrNetTimeoutConn(err) {
+		s.Stop() // wake a reader waiting on workCh; leave retryable timeouts to sendLoop
+	}
+	// an in-flight object read must return before completion or lz4 reset
+	b.mu.Lock()
+	b.r = nil
+	b.mu.Unlock()
+	return false
 }

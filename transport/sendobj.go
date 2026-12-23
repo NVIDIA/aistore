@@ -20,6 +20,14 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
+// TODO:
+// - short payloads: send header and payload of the same object in one write;
+//   do not hold a finished object while reading the next one
+// - connect timeout: retry; currently, terminates the stream even though nothing has been sent
+//   (`reopen` requires an object in flight; fasthttp.ErrDialTimeout is not a net.Error timeout)
+// - closed Rx endpoint replies 200 without reading (see errAlreadyClosedTrname):
+//   small objects complete with no error
+
 // object stream & private types
 type (
 	Stream struct {
@@ -40,13 +48,13 @@ type (
 		frameChecksum bool        // true: checksum lz4 frames
 	}
 	sendoff struct {
-		obj Obj
+		obj *Obj
 		off int64
 		ins int // in-send enum
 	}
 	cmpl struct {
 		err error
-		obj Obj
+		obj *Obj
 	}
 )
 
@@ -66,7 +74,7 @@ func (s *Stream) terminate(err error) (actErr error) {
 	actErr = *s.term.err.Load()
 
 	s.Stop()
-	s.cmplCh <- cmpl{actErr, Obj{Hdr: ObjHdr{Opcode: opcFin}}}
+	s.cmplCh <- cmpl{} // end of completions
 
 	// notify stream collector to remove stream and close its workCh
 	gc.remove(&s.base)
@@ -101,13 +109,11 @@ func (s *Stream) resetCompression() {
 }
 
 func (s *Stream) cmplLoop() {
-	for {
-		cmpl, ok := <-s.cmplCh
-		obj := &cmpl.obj
-		if !ok || obj.Hdr.isFin() {
+	for cmpl := range s.cmplCh {
+		if cmpl.obj == nil {
 			break
 		}
-		s.doCmpl(&cmpl.obj, cmpl.err)
+		s.doCmpl(cmpl.obj, cmpl.err)
 	}
 	close(s.cmplDone)
 }
@@ -119,8 +125,8 @@ func (s *Stream) abortPending(err error, completions bool) {
 	}
 	if completions {
 		for cmpl := range s.cmplCh {
-			if !cmpl.obj.Hdr.isFin() {
-				s.doCmpl(&cmpl.obj, cmpl.err)
+			if cmpl.obj != nil {
+				s.doCmpl(cmpl.obj, cmpl.err)
 			}
 		}
 	}
@@ -134,7 +140,7 @@ func (s *Stream) doCmpl(obj *Obj, err error) {
 		cbErr = err
 	)
 	if obj.cmpl != nil && err != nil {
-		obj.cmpl.err.CompareAndSwap(nil, &err)
+		obj.cmpl.err.CompareAndSwap(nil, new(err)) // allocate only on error
 	}
 
 	// Close before decrementing the shared refcount: since each destination closes
@@ -204,12 +210,9 @@ func (s *Stream) doRequest() error {
 // as io.Reader
 func (s *Stream) Read(b []byte) (n int, err error) {
 	s.time.inSend.Store(true) // for collector to delay cleanup
-	if !s.inSend() {          // true when transmitting s.sendoff.obj
-		goto repeat
-	}
 	switch s.sendoff.ins {
 	case inData:
-		obj := &s.sendoff.obj
+		obj := s.sendoff.obj
 		if !obj.IsHeaderOnly() {
 			return s.sendData(b)
 		}
@@ -227,7 +230,7 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 			}
 			if s.pdu.done {
 				// validate the final sized frame before sending any of it
-				obj := &s.sendoff.obj
+				obj := s.sendoff.obj
 				if s.pdu.last && !obj.IsUnsized() {
 					if off := s.sendoff.off + int64(s.pdu.plength()); off != obj.Size() {
 						return 0, s.errSize(obj, off)
@@ -259,8 +262,6 @@ repeat:
 			nlog.Warningln(err)
 			return 0, err
 		}
-		s.sendoff.obj = *obj
-		obj = &s.sendoff.obj
 		if obj.Hdr.isIdleTick() {
 			if len(s.workCh) > 0 {
 				goto repeat
@@ -269,7 +270,7 @@ repeat:
 		}
 		l := insObjHeader(s.maxhdr, &obj.Hdr, s.usePDU())
 		s.header = s.maxhdr[:l]
-		s.sendoff.ins = inHdr
+		s.sendoff = sendoff{obj: obj, ins: inHdr}
 		return s.sendHdr(b)
 	case <-s.stopCh.Listen():
 		if cmn.Rom.V(5, cos.ModTransport) {
@@ -287,7 +288,7 @@ func (s *Stream) sendHdr(b []byte) (n int, err error) {
 	}
 	debug.Assert(s.sendoff.off == int64(len(s.header)))
 
-	obj := &s.sendoff.obj
+	obj := s.sendoff.obj
 	if s.usePDU() && !obj.IsHeaderOnly() {
 		s.sendoff.ins = inPDU
 	} else {
@@ -310,7 +311,7 @@ func (s *Stream) sendHdr(b []byte) (n int, err error) {
 // - no debug.Assert: TestSendSizeMismatch exercises this path in debug builds
 func (s *Stream) sendData(b []byte) (int, error) {
 	var (
-		obj     = &s.sendoff.obj
+		obj     = s.sendoff.obj
 		objSize = obj.Size()
 		rem     = objSize - s.sendoff.off
 	)
@@ -352,9 +353,8 @@ func (s *Stream) sendPDU(b []byte) (n int) {
 // end-of-object:
 // - update stats, reset idle timeout, and post completion
 // - note that reader.Close() is done by `doCmpl`
-// TODO: ideally, there's a way to flush buffered data to the underlying connection :NOTE
 func (s *Stream) eoObj(err error) {
-	obj := &s.sendoff.obj
+	obj := s.sendoff.obj
 	objSize := obj.Size()
 	if obj.IsUnsized() {
 		objSize = s.sendoff.off
@@ -384,12 +384,15 @@ exit:
 		nlog.Errorln(err)
 	}
 
-	// next completion => SCQ
-	s.cmplCh <- cmpl{err, s.sendoff.obj}
-	s.sendoff = sendoff{ins: inEOB}
+	s.postCmpl(err)
 }
 
-func (s *Stream) inSend() bool { return s.sendoff.ins >= inHdr || s.sendoff.ins < inEOB }
+// transfer ownership of the original object to the completion queue
+func (s *Stream) postCmpl(err error) {
+	obj := s.sendoff.obj
+	s.sendoff = sendoff{ins: inEOB}
+	s.cmplCh <- cmpl{err, obj}
+}
 
 func (s *Stream) dryrun() {
 	var (
@@ -421,8 +424,8 @@ func (s *Stream) dryrun() {
 }
 
 func (s *Stream) errCmpl(err error) {
-	if s.inSend() {
-		s.cmplCh <- cmpl{err, s.sendoff.obj}
+	if obj := s.sendoff.obj; obj != nil && !obj.Hdr.isFin() {
+		s.postCmpl(err)
 	}
 }
 
@@ -470,7 +473,7 @@ func (s *Stream) idleTick() {
 func (lz4s *lz4Stream) Read(b []byte) (n int, err error) {
 	var (
 		sendoff = &lz4s.s.sendoff
-		last    = sendoff.obj.Hdr.isFin()
+		last    = sendoff.obj != nil && sendoff.obj.Hdr.isFin()
 		retry   = maxInReadRetries // insist on returning n > 0 (note that lz4 compresses /blocks/)
 	)
 	if lz4s.sgl.Len() > 0 {

@@ -67,7 +67,7 @@ func newSendPDU(buf []byte) (p *spdu) {
 
 func (pdu *spdu) readFrom(sendoff *sendoff) (err error) {
 	var (
-		obj = &sendoff.obj
+		obj = sendoff.obj
 		b   = pdu.buf[pdu.woff:]
 		n   int
 	)
