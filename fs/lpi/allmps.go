@@ -72,10 +72,7 @@ func (lpis *Lpis) Init(bck *cmn.Bck, prefix string, smap *meta.Smap) {
 
 // first and last are the remote page bounds before filtering by target
 func (lpis *Lpis) Do(page *cmn.LsoRes, first, last, tag string) {
-	var (
-		prevLast = lpis.prevRemoteLast
-		wg       = &sync.WaitGroup{}
-	)
+	prevLast := lpis.prevRemoteLast
 	debug.AssertFunc(func() bool { return lpis.Enabled() })
 	if first != "" {
 		if prevLast != "" && first <= prevLast {
@@ -92,12 +89,10 @@ func (lpis *Lpis) Do(page *cmn.LsoRes, first, last, tag string) {
 		last = AllPages // drain remaining local names
 	}
 	// 1. all mountpaths: next page
-	for _, milpi := range lpis.a {
-		wg.Add(1)
-		go func(bck *cmn.Bck, lastName, tag string) {
-			milpi.run(bck, lastName, tag)
-			wg.Done()
-		}(lpis.bck, last, tag)
+	var wg sync.WaitGroup
+	wg.Add(len(lpis.a))
+	for i := range lpis.a {
+		go lpis.a[i].run(&wg, lpis.bck, last, tag)
 	}
 	wg.Wait()
 
@@ -129,7 +124,9 @@ func (lpis *Lpis) Do(page *cmn.LsoRes, first, last, tag string) {
 // milpi //
 ///////////
 
-func (milpi *milpi) run(bck *cmn.Bck, lastName, tag string) {
+func (milpi *milpi) run(wg *sync.WaitGroup, bck *cmn.Bck, lastName, tag string) {
+	defer wg.Done()
+
 	eop := AllPages
 	if milpi.it.Pos() == "" {
 		// iterated to the end, exhausted local content

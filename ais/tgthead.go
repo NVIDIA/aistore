@@ -257,23 +257,25 @@ func _objHeadV2(lom *core.LOM, exists bool, attrs *cmn.ObjAttrs, requestedProps 
 	if exists {
 		attrs.ContentTypeToHeader(hdr) // see related TODO above
 	}
-	var (
-		sel   cmn.ObjAttrs
-		cksum *cos.Cksum
-	)
-	if withChecksum {
-		cksum = attrs.Checksum()
+	if withChecksum || withAtime || withVersion || withCustom {
+		var (
+			sel   cmn.ObjAttrs
+			cksum *cos.Cksum
+		)
+		if withChecksum {
+			cksum = attrs.Checksum()
+		}
+		if withAtime {
+			sel.Atime = attrs.Atime
+		}
+		if withVersion {
+			sel.Ver = attrs.Ver
+		}
+		if withCustom {
+			sel.CustomMD = attrs.CustomMD
+		}
+		cmn.ToHeader(&sel, hdr, cksum)
 	}
-	if withAtime {
-		sel.Atime = attrs.Atime
-	}
-	if withVersion {
-		sel.Ver = attrs.Ver
-	}
-	if withCustom {
-		sel.CustomMD = attrs.CustomMD
-	}
-	cmn.ToHeader(&sel, hdr, cksum)
 
 	// only local validators may fall back to filesystem metadata
 	var (

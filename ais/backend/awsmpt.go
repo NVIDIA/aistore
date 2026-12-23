@@ -179,11 +179,12 @@ func (*s3bp) CompleteMpt(ctx context.Context, lom *core.LOM, oreq *http.Request,
 
 	// Convert apc.MptCompletedParts to AWS types.CompletedPart
 	s3parts.Parts = make([]types.CompletedPart, len(parts))
-	for i, part := range parts {
-		pn := int32(part.PartNumber)
+	nums := make([]int32, len(parts))
+	for i := range parts {
+		nums[i] = int32(parts[i].PartNumber)
 		s3parts.Parts[i] = types.CompletedPart{
-			PartNumber: &pn,
-			ETag:       &part.ETag,
+			PartNumber: &nums[i],
+			ETag:       &parts[i].ETag,
 		}
 	}
 	input.MultipartUpload = &s3parts

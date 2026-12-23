@@ -161,14 +161,15 @@ func (bp *ocibp) CompleteMpt(ctx context.Context, lom *core.LOM, oreq *http.Requ
 	}
 
 	// Convert apc.MptCompletedParts to OCI types
-	for _, completedPart := range parts {
+	etags := make([]string, len(parts))
+	for i := range parts {
 		// OCI expects the provider ETag without S3 response quotes.
-		etag := cmn.UnquoteCEV(completedPart.ETag)
+		etags[i] = cmn.UnquoteCEV(parts[i].ETag)
 		commitMultipartUploadRequest.CommitMultipartUploadDetails.PartsToCommit = append(
 			commitMultipartUploadRequest.CommitMultipartUploadDetails.PartsToCommit,
 			ocios.CommitMultipartUploadPartDetails{
-				PartNum: &completedPart.PartNumber,
-				Etag:    &etag,
+				PartNum: &parts[i].PartNumber,
+				Etag:    &etags[i],
 			})
 	}
 

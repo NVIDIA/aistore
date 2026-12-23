@@ -233,7 +233,7 @@ func (oa *ObjAttrs) SetVersion(ver string) {
 	if ver == "" {
 		oa.Ver = nil
 	} else {
-		oa.Ver = &ver
+		oa.Ver = new(ver)
 	}
 }
 
@@ -401,8 +401,8 @@ func ToHeader(oah cos.OAH, hdr http.Header, cksum *cos.Cksum) {
 	if at := oah.AtimeUnix(); at != 0 {
 		hdr.Set(apc.HdrObjAtime, unixNano2S(at))
 	}
-	if v := oah.Version(true); v != "" {
-		hdr.Set(apc.HdrObjVersion, v)
+	if v := oah.VersionPtr(); v != nil && *v != "" {
+		hdr.Set(apc.HdrObjVersion, *v)
 	}
 	// custom metadata: one "key=value" header line per pair, no escaping
 	// (compare w/ list-objects: CustomMD2S)
@@ -463,7 +463,7 @@ func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
 		oa.Size = size
 	}
 	if v := hdr.Get(apc.HdrObjVersion); v != "" {
-		oa.Ver = &v
+		oa.Ver = new(v)
 	}
 
 	if err := oa.CustomMDFromHeader(hdr); err != nil {
