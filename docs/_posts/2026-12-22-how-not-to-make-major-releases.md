@@ -10,7 +10,7 @@ categories: rolling-upgrade compatibility distributed-systems evolution
 
 Our first commit is dated December 13, 2017. As of this writing, GitHub counts 46 releases. Along the way we've changed how metadata is encoded on disk, gone through four versions of the cluster configuration format, and replaced the way nodes authenticate each other.
 
-We had to. A system that stops evolving dies, usually not right away. But the people who deployed it a few years ago are still running it, and they expect the next release to work with everything the previous ones left behind.
+_In motu vita_. You stop, you die. With software, it usually takes a while. But the people who deployed it a few years ago are still running it, and they expect the next release to work with everything the previous ones left behind.
 
 Linux has lived with the same two requirements for much longer. Linus Torvalds put the second one [this way](https://lists.openwall.net/linux-kernel/2012/12/23/85): "WE DO NOT BREAK USERSPACE!" The other half of the deal is quoted less often. Inside the kernel [nothing is promised](https://www.kernel.org/doc/html/latest/process/stable-api-nonsense.html). Change any internal interface you like, as long as you also fix everything that calls it.
 
@@ -20,7 +20,7 @@ Now take a system that runs on many machines. It gets upgraded one machine at a 
 
 The time-honored solution is to call it a major release, bump the number, write a long upgrade guide, and let the administrators worry about the rest. I'd like to talk about how not to do that. Or at least how to choose when it's worth breaking compatibility.
 
-The system behind those 46 releases is [AIStore](https://github.com/NVIDIA/aistore) (AIS). It happens to be a storage system. The storage nodes keep objects on their own disks. One of the gateways, the _primary_, keeps track of who belongs to the cluster. That list is the _cluster map_. Replace "objects" with rows, messages, or jobs, and most of what follows still applies.
+The system behind those 46 releases is [AIStore](https://github.com/NVIDIA/aistore) (AIS). It happens to be a storage system. The storage nodes keep user data (as "objects") on their own disks. One of the gateways, the _primary_, keeps track of who belongs to the cluster. That list is the _cluster map_. Replace "objects" with rows, messages, or jobs, and most of what follows still applies.
 
 ## Fast learns, slow remembers
 
