@@ -1012,6 +1012,36 @@ func TestSoftVersionElectionRecovery(t *testing.T) {
 	}
 }
 
+func TestStartupCluUUID(t *testing.T) {
+	p, m := plTestProxy(), newSmap()
+	m.Primary = p.si
+	m.addProxy(p.si)
+	peer := newSnode("proxy02", apc.Proxy)
+	m.addProxy(peer)
+	p.prim.reg.pool = nodeRegPool{{SI: peer}}
+	before := cluMeta{Smap: m}
+	after := before
+	if !p.regpoolSmap(&before, &after, false) || after.Smap == m || after.Smap.UUID != "" {
+		t.Fatal("expected a private Smap awaiting cluster creation")
+	}
+	if err := after.Smap.initCluUUID(); err == nil || after.Smap.UUID != "" || after.Smap.CreationTime != "" {
+		t.Fatalf("created a cluster with proxies only: %s", after.Smap.StringEx())
+	}
+
+	after.Smap.addTarget(newSnode("target01", apc.Target))
+	tassert.CheckFatal(t, after.Smap.initCluUUID())
+	if !cos.IsValidUUID(after.Smap.UUID) || after.Smap.CreationTime == "" {
+		t.Fatalf("missing cluster identity: %s", after.Smap.StringEx())
+	}
+
+	// an existing cluster can restart before its targets return
+	m.UUID, m.CreationTime = after.Smap.UUID, after.Smap.CreationTime
+	after = before
+	if p.regpoolSmap(&before, &after, false) || after.Smap.UUID != m.UUID {
+		t.Fatal("expected to keep the existing cluster UUID")
+	}
+}
+
 func TestSoftVersionStartupAdmission(t *testing.T) {
 	p, m := plTestProxy(), placementTestSmap()
 	p.si = m.Primary
@@ -1039,8 +1069,8 @@ func TestSoftVersionStartupAdmission(t *testing.T) {
 	before, after := cluMeta{Smap: m, BMD: old}, cluMeta{}
 	p.owner.smap.mu.Lock()
 	defer p.owner.smap.mu.Unlock()
-	got := p.regpoolMaxVer(&before, &after, m, false)
-	if after.BMD != bmd || got.GetNode(plT1) != nil || got.GetNode(plT2) == nil || got.Version <= m.Version || m.GetNode(plT1) == nil {
+	got, newClu := p.regpoolMaxVer(&before, &after, m, false)
+	if newClu || after.BMD != bmd || got.GetNode(plT1) != nil || got.GetNode(plT2) == nil || got.Version <= m.Version || m.GetNode(plT1) == nil {
 		t.Fatal("first metasync must exclude the incompatible join without modifying the original Smap")
 	}
 
@@ -1461,8 +1491,11 @@ func TestSoftVersionStartupAdoption(t *testing.T) {
 	}
 	before, after := cluMeta{Smap: m, BMD: p.owner.bmd.get()}, cluMeta{}
 	p.owner.smap.mu.Lock()
-	got := p.regpoolMaxVer(&before, &after, m, false)
+	got, newClu := p.regpoolMaxVer(&before, &after, m, false)
 	p.owner.smap.mu.Unlock()
+	if newClu {
+		t.Fatal("expected to recover the existing cluster")
+	}
 	check(got)
 
 	// change-of-mind #1 and #2: no final startupWeights pass
@@ -1492,9 +1525,9 @@ func TestSoftVersionStartupAdoption(t *testing.T) {
 	p.prim.reg.pool = nodeRegPool{{SI: m.Tmap[plT1], Smap: recovered}, {SI: m.Tmap[plT2]}}
 	before, after = cluMeta{Smap: working, BMD: p.owner.bmd.get()}, cluMeta{}
 	p.owner.smap.mu.Lock()
-	got = p.regpoolMaxVer(&before, &after, m, true)
+	got, newClu = p.regpoolMaxVer(&before, &after, m, true)
 	p.owner.smap.mu.Unlock()
-	if got.Version != 250 || got.Primary.ID() != p.SID() ||
+	if newClu || got.Version != 250 || got.Primary.ID() != p.SID() ||
 		got.GetNode(plT1) == nil || got.GetNode(plT2) == nil || got.GetProxy(psi.ID()) == nil {
 		t.Fatalf("unexpected takeover Smap: %s", got.StringEx())
 	}

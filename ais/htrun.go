@@ -89,6 +89,7 @@ type htrun struct {
 	startup   struct {
 		cluster atomic.Int64 // mono.NanoTime() since cluster startup, zero prior to that
 		node    atomic.Int64 // ditto - for this node
+		joined  atomic.Bool  // self-joined via Smap.Primary (and not via another, possibly provisional, primary)
 	}
 }
 
@@ -2315,7 +2316,7 @@ func (h *htrun) extractRevokedTokenList(payload msPayload, sender string) (*toke
 //   - config.Proxy.PrimaryURL   ("primary_url")
 //   - config.Proxy.DiscoveryURL ("discovery_url")
 //   - config.Proxy.OriginalURL  ("original_url")
-//   - if these fails we try the candidates provided by the caller.
+//   - candidates provided by the caller, if any, are tried before all of the above
 //
 // ================================== Background =========================================
 
@@ -2580,7 +2581,10 @@ func (h *htrun) primaryCandidates(config *cmn.Config, primaryURL string, psi *me
 	)
 	debug.Assertf(pubValid && intraValid, "%q (%t), %q (%t)", selfPublicURL, pubValid, selfIntraURL, intraValid)
 
-	// env first
+	// discovered by the caller, if any; env second
+	for _, u := range contactURLs {
+		candidates = _addCan(u, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
 	if daemon.EP != "" {
 		candidates = _addCan(daemon.EP, selfPublicURL.Host, selfIntraURL.Host, candidates)
 	}
@@ -2592,9 +2596,6 @@ func (h *htrun) primaryCandidates(config *cmn.Config, primaryURL string, psi *me
 	candidates = _addCan(config.Proxy.PrimaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
 	candidates = _addCan(config.Proxy.DiscoveryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
 	candidates = _addCan(config.Proxy.OriginalURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	for _, u := range contactURLs {
-		candidates = _addCan(u, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
 	return candidates
 }
 
@@ -2612,7 +2613,9 @@ func (a *joinAttempt) try(candidateURL string) *callResult {
 	res := h.regTo(candidateURL, nil, apc.DefaultTimeout, a.htext, false /*keepalive*/)
 	h.verifyJoinResponse(res, a.config)
 	if res.err == nil {
-		if candidateURL == a.primaryURL || (a.psi != nil && candidateURL == a.psi.URL(cmn.NetPublic)) {
+		viaPrimary := candidateURL == a.primaryURL || (a.psi != nil && candidateURL == a.psi.URL(cmn.NetPublic))
+		h.startup.joined.Store(viaPrimary)
+		if viaPrimary {
 			nlog.Infoln(h.String()+": primary responded Ok via", candidateURL)
 		} else {
 			nlog.Infoln(h.String()+": join accepted via", candidateURL)
@@ -2840,84 +2843,6 @@ func (h *htrun) _primus(smap *smapX, config *cmn.Config) (string /*pid*/, string
 		return "", config.Proxy.PrimaryURL, nil
 	}
 	return smap.Primary.ID(), smap.Primary.URL(cmn.NetIntraControl), smap.Primary
-}
-
-// return NodeStateInfo.Smap with a new or changed primary; otherwise nil
-// - apr+readiness is an internal startup probe; readiness alone is the external watchdog probe
-func (h *htrun) pollClusterStarted(config *cmn.Config, psi *meta.Snode) *cos.NodeStateInfo {
-	var (
-		sleep, total, rediscover time.Duration
-		healthTimeout            = config.Timeout.CplaneOperation.D()
-		query                    = url.Values{apc.QparamAskPrimary: []string{"true"}, apc.QparamHealthReadiness: []string{"true"}}
-	)
-	for {
-		sleep = min(cmn.Rom.MaxKeepalive(), sleep+time.Second)
-		time.Sleep(sleep)
-		total += sleep
-		rediscover += sleep
-		if nlog.Stopping() {
-			return nil
-		}
-		smap := h.owner.smap.get()
-		if smap.validate() != nil {
-			continue
-		}
-		if h.si.IsTarget() && smap.IsWeighted() {
-			self := smap.GetTarget(h.SID())
-			if self == nil || self.PlacementWeight() <= 0 || !cos.CryptoEqual(self.VerifyingKey, h.si.VerifyingKey) {
-				continue
-			}
-		}
-		if h.si.IsProxy() && smap.isPrimary(h.si) { // TODO: unlikely - see httpRequestNewPrimary
-			nlog.Warningln(h.String(), "started as a non-primary and got _elected_ during startup")
-			return nil
-		}
-		if _, _, err := h.reqHealth(smap.Primary, healthTimeout, query /*ask primary*/, smap, false /*retry pub-addr*/); err == nil {
-			// log
-			s := fmt.Sprintf("%s via primary health: cluster startup Ok, %s", h.si, smap.StringEx())
-			if self := smap.GetNode(h.si.ID()); self == nil {
-				e := fmt.Errorf(fmtSelfNotPresent, h, smap.StringEx())
-				nlog.Warningln(s, "\nNOTE:", e)
-			} else if self.Flags.IsSet(meta.SnodeMaint) {
-				h.si.Flags = self.Flags
-				nlog.Warningln(s + "; NOTE: starting in maintenance mode")
-			} else if rmd := h.owner.rmd.get(); rmd != nil && rmd.version() > 0 {
-				if smap.UUID != rmd.CluID {
-					if rmd.CluID != "" {
-						err = h.owner.rmd.newClusterIntegrityErr(h.String(), smap.UUID, rmd.CluID, rmd.version())
-						cos.ExitLog(err) // FATAL
-					}
-
-					nlog.Warningf("local copy of RMD v%d does not have cluster ID (expecting %q)",
-						rmd.version(), smap.UUID)
-					nlog.Infoln(s)
-				} else {
-					nlog.Infoln(s+",", rmd.String())
-				}
-			} else {
-				nlog.Infoln(s)
-			}
-			return nil
-		}
-
-		if rediscover >= config.Timeout.Startup.D()/2 {
-			rediscover = 0
-			if nsti, cnt := h.bcastHealth(smap, true /*checkAll*/); nsti != nil && nsti.Smap.Version > smap.version() {
-				var pid string
-				if psi != nil {
-					pid = psi.ID()
-				}
-				// (primary changed)
-				if nsti.Smap.Primary.ID != pid && cnt >= maxVerConfirmations {
-					nlog.Warningf("%s: change of primary %s => %s - must rejoin", h.si, pid, nsti.Smap.Primary.ID)
-					return nsti
-				}
-			}
-		}
-		if total > config.Timeout.Startup.D() {
-			nlog.Errorln(h.String() + ": " + cmn.StartupMayTimeout)
-		}
-	}
 }
 
 func (h *htrun) rmSelf(smap *smapX, ignoreErr bool) error {
@@ -3272,7 +3197,7 @@ func (h *htrun) _status(smap *smapX) (daeStatus string) {
 }
 
 //
-// common housekeeping for rate limiters
+// common housekeeping for rate limiters ---------------------------------------
 //
 
 func (rl *ratelim) housekeep(now int64) time.Duration {
@@ -3283,4 +3208,157 @@ func (rl *ratelim) housekeep(now int64) time.Duration {
 		return true // keep going
 	})
 	return hk.PruneRateLimiters
+}
+
+//
+// node startup: wait for the cluster to start ----------------------------------
+//
+
+type (
+	// proxy or target
+	joiner interface {
+		joinCluster(action string, primaryURLs ...string) (status int, err error)
+	}
+	startupPoll struct {
+		h        *htrun
+		node     joiner
+		config   *cmn.Config
+		total    time.Duration // time spent polling
+		nextJoin time.Duration // when to retry self-join (compare with total)
+		nextDisc time.Duration // when to look for a new primary (ditto)
+	}
+)
+
+func newStartupPoll(h *htrun, node joiner, config *cmn.Config) *startupPoll {
+	startup := config.Timeout.Startup.D()
+	return &startupPoll{h: h, node: node, config: config, nextJoin: startup, nextDisc: startup / 2}
+}
+
+func (c *startupPoll) run() {
+	var (
+		h     = c.h
+		sleep time.Duration
+	)
+	for {
+		sleep = min(cmn.Rom.MaxKeepalive(), sleep+time.Second)
+		time.Sleep(sleep)
+		c.total += sleep
+		if nlog.Stopping() {
+			return
+		}
+		smap := h.owner.smap.get()
+		if smap.validate() != nil {
+			// provisional primary may have yielded without metasync (change-of-mind #1, #3)
+			if c.total >= c.nextJoin {
+				nlog.Warningf("%s: still waiting for a valid Smap after %v - retrying self-join", h, c.total)
+				c.rejoin()
+			}
+			continue
+		}
+		if h.si.IsProxy() && smap.isPrimary(h.si) { // TODO: unlikely - see httpRequestNewPrimary
+			nlog.Warningln(h.String(), "started as a non-primary and got _elected_ during startup")
+			return
+		}
+		if c.primaryOk(smap) {
+			if c.ready(smap) {
+				c.started(smap)
+				return
+			}
+			continue
+		}
+		if nsti := c.primaryChanged(smap); nsti != nil {
+			// self-join may return before metasync: recheck readiness on the next poll
+			c.rejoin(nsti.Smap.Primary.CtrlURL, nsti.Smap.Primary.PubURL)
+			continue
+		}
+		if c.total > c.config.Timeout.Startup.D() {
+			nlog.Errorln(h.String() + ": " + cmn.StartupMayTimeout)
+		}
+	}
+}
+
+// apr+readiness is an internal startup probe; readiness alone is the external watchdog probe
+func (c *startupPoll) primaryOk(smap *smapX) bool {
+	query := url.Values{apc.QparamAskPrimary: []string{"true"}, apc.QparamHealthReadiness: []string{"true"}}
+	_, _, err := c.h.reqHealth(smap.Primary, c.config.Timeout.CplaneOperation.D(), query, smap, false /*retry pub-addr*/)
+	return err == nil
+}
+
+// primary has responded; check whether this node must rejoin and, if not, can declare readiness
+func (c *startupPoll) ready(smap *smapX) bool {
+	var (
+		h       = c.h
+		self    = smap.GetNode(h.SID())
+		current = self != nil && self.SameIncarnation(h.si)
+	)
+	// 1. must rejoin?
+	// - admitted by another (provisional) primary: join the one that has just responded
+	// - admitted but still not in the Smap after `startup_time`: retry (no-op if already admitted)
+	if !current && (!h.startup.joined.Load() || c.total >= c.nextJoin) {
+		nlog.Warningln(h.String(), "(self) is not current in", smap.StringEx(), "- joining", smap.Primary.StringEx())
+		c.rejoin(smap.Primary.URL(cmn.NetIntraControl), smap.Primary.URL(cmn.NetPublic))
+		return false
+	}
+	// 2. can declare readiness?
+	// - weighted target: Smap must have this incarnation, with a weight
+	// - primary may accept self-join before updating Smap (see dispatchSelfJoin)
+	if h.si.IsTarget() && smap.IsWeighted() {
+		return current && self.PlacementWeight() > 0
+	}
+	return true
+}
+
+func (c *startupPoll) rejoin(primaryURLs ...string) {
+	action := cos.Ternary(c.h.si.IsTarget(), apc.ActSelfJoinTarget, apc.ActSelfJoinProxy)
+	if status, err := c.node.joinCluster(action, primaryURLs...); err != nil {
+		nlog.Errorf(fmtFailedRejoin, c.h, err, status)
+	}
+	c.nextJoin = c.total + c.config.Timeout.Startup.D()
+}
+
+// primary is not responding; periodically, ask other nodes
+func (c *startupPoll) primaryChanged(smap *smapX) *cos.NodeStateInfo {
+	if c.total < c.nextDisc {
+		return nil
+	}
+	c.nextDisc = c.total + c.config.Timeout.Startup.D()/2
+
+	nsti, cnt := c.h.bcastHealth(smap, true /*checkAll*/)
+	if nsti == nil || nsti.Smap.Version <= smap.version() || cnt < maxVerConfirmations {
+		return nil
+	}
+	pid := smap.Primary.ID()
+	if nsti.Smap.Primary.ID == pid {
+		return nil
+	}
+	nlog.Warningf("%s: change of primary %s => %s - must rejoin", c.h.si, pid, nsti.Smap.Primary.ID)
+	return nsti
+}
+
+// update maintenance flags, check cluster ID (FATAL if different), and log
+func (c *startupPoll) started(smap *smapX) {
+	h := c.h
+	s := fmt.Sprintf("%s via primary health: cluster startup Ok, %s", h.si, smap.StringEx())
+	self := smap.GetNode(h.SID())
+	if self == nil {
+		nlog.Warningln(s, "\nNOTE:", fmt.Errorf(fmtSelfNotPresent, h, smap.StringEx()))
+		return
+	}
+	if self.Flags.IsSet(meta.SnodeMaint) {
+		h.si.Flags = self.Flags
+		nlog.Warningln(s + "; NOTE: starting in maintenance mode")
+		return
+	}
+	rmd := h.owner.rmd.get()
+	switch {
+	case rmd == nil || rmd.version() == 0:
+		nlog.Infoln(s)
+	case smap.UUID == rmd.CluID:
+		nlog.Infoln(s+",", rmd.String())
+	case rmd.CluID != "":
+		cos.ExitLog(h.owner.rmd.newClusterIntegrityErr(h.String(), smap.UUID, rmd.CluID, rmd.version())) // FATAL
+	default:
+		nlog.Warningf("local copy of RMD v%d does not have cluster ID (expecting %q)", rmd.version(), smap.UUID)
+		nlog.Infoln(s)
+	}
 }

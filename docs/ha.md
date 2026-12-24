@@ -40,14 +40,14 @@ A starting gateway performs three initial steps:
 
 The primary-role decision is implemented by [`determineRole`](https://github.com/NVIDIA/aistore/blob/main/ais/earlystart.go).
 
-A gateway that provisionally assumes the primary role then:
+A gateway that decides to continue as the primary is, at first, a **provisional primary**: it may still yield to another gateway. It then:
 
 1. Initializes a working Smap containing itself.
 2. Waits a configured amount of time for gateways and targets to self-join.
 3. Reconciles the highest-version cluster metadata reported by those registrations with its locally loaded metadata.
 4. Rediscovers cluster-wide metadata and resolves any remaining conflicts.
 
-If the gateway determines during this sequence that another gateway is the primary, it joins that gateway as a non-primary.
+If the provisional primary determines during this sequence that another gateway is the primary, it joins that gateway as a non-primary. Nodes that it has admitted in the meantime then self-join the actual primary, with no administrative action required.
 
 ### Target Smap recovery
 

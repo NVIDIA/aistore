@@ -671,7 +671,14 @@ func (c *clupost) dispatchSelfJoin(update bool) {
 // - no Smap: the node accepts metasync from any primary until cluster startup (see checkIntra)
 func (c *clupost) rejoinSmap() *smapX {
 	saved, current := c.regReq.Smap, c.smap
-	if saved == nil || !c.p.ClusterStarted() || current.GetNode(c.nsi.ID()) == nil {
+	if saved == nil || !c.p.ClusterStarted() {
+		return nil
+	}
+	if saved.UUID == current.UUID && saved.Version > current.Version {
+		nlog.Warningf("%s: self-joining %s has Smap v%d, newer than local %s - may reject metasync as a downgrade",
+			c.p, c.nsi.StringEx(), saved.Version, current.StringEx())
+	}
+	if current.GetNode(c.nsi.ID()) == nil {
 		return nil
 	}
 
@@ -873,13 +880,10 @@ func (c *clupost) kalive(osi *meta.Snode) (bool, error) {
 	}
 
 	debug.Func(func() {
-		if !_newVerifyingKey(osi.VerifyingKey, nsi.VerifyingKey) {
-			return
+		if _newVerifyingKey(osi.VerifyingKey, nsi.VerifyingKey) {
+			// self-join accepted but Smap not updated yet (see dispatchSelfJoin)
+			nlog.Warningln(p.String(), "keepalive from", nsi.StringEx(), "- new incarnation, not yet in", c.smap.StringEx())
 		}
-		ofp, _ := cos.NodeVerifyingKeyFingerprint(osi.VerifyingKey)
-		nfp, _ := cos.NodeVerifyingKeyFingerprint(nsi.VerifyingKey)
-		debug.Assertf(false, "not expecting verifying key change: %s(flags %s, fp %q) => %s(flags %s, fp %q)",
-			osi.StringEx(), osi.Fl2S(), ofp, nsi.StringEx(), nsi.Fl2S(), nfp)
 	})
 
 	p.keepalive.heardFrom(nsi.ID())

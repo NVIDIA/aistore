@@ -90,6 +90,7 @@ var (
 	_ xs.COI      = (*target)(nil)
 	_ core.Target = (*target)(nil)
 	_ fs.HC       = (*target)(nil)
+	_ joiner      = (*target)(nil)
 )
 
 func (*target) Name() string { return apc.Target } // as cos.Runner
@@ -542,22 +543,11 @@ func (t *target) Run() error {
 	return err
 }
 
-// apart from minor (albeit subtle) differences between `t.joinCluster` vs `p.joinCluster`
-// this method is otherwise identical to t.gojoin (TODO: unify)
 func (t *target) gojoin(config *cmn.Config) {
-	smap := t.owner.smap.get()
-	nsti := t.pollClusterStarted(config, smap.Primary)
+	poll := newStartupPoll(&t.htrun, t, config)
+	poll.run()
 	if nlog.Stopping() {
 		return
-	}
-
-	if nsti != nil {
-		// (primary changed)
-		nprimary := nsti.Smap.Primary
-		if status, err := t.joinCluster(apc.ActSelfJoinTarget, nprimary.CtrlURL, nprimary.PubURL); err != nil {
-			nlog.Errorf(fmtFailedRejoin, t, err, status)
-			return
-		}
 	}
 	t.markClusterStarted()
 

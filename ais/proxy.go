@@ -96,7 +96,10 @@ type (
 )
 
 // interface guard
-var _ cos.Runner = (*proxy)(nil)
+var (
+	_ cos.Runner = (*proxy)(nil)
+	_ joiner     = (*proxy)(nil)
+)
 
 func (*proxy) Name() string { return apc.Proxy } // as cos.Runner
 
@@ -374,36 +377,18 @@ func (p *proxy) joinCluster(action string, primaryURLs ...string) (status int, e
 	return
 }
 
-// apart from minor, albeit subtle, differences between `t.joinCluster` vs `p.joinCluster`
-// this method is otherwise identical to t.gojoin (TODO: unify)
 func (p *proxy) gojoin(config *cmn.Config) {
-	var (
-		smap      = p.owner.smap.get()
-		pub, ctrl string
-	)
-	if smap.Primary != nil && smap.Version > 0 {
-		pub = smap.Primary.URL(cmn.NetPublic)
-		ctrl = smap.Primary.URL(cmn.NetIntraControl)
-	}
-	nsti := p.pollClusterStarted(config, smap.Primary)
+	poll := newStartupPoll(&p.htrun, p, config)
+	poll.run()
 	if nlog.Stopping() {
 		return
-	}
-
-	if nsti != nil {
-		// (primary changed)
-		pub, ctrl = nsti.Smap.Primary.PubURL, nsti.Smap.Primary.CtrlURL
-		if status, err := p.joinCluster(apc.ActSelfJoinProxy, ctrl, pub); err != nil {
-			nlog.Errorf(fmtFailedRejoin, p, err, status)
-			return
-		}
 	}
 
 	// normally, immediately return with "is ready";
 	// otherwise, handle: (not present in cluster map | net-info changed)
 	i, sleep, total := 2, config.Timeout.MaxKeepalive.D(), config.Timeout.MaxHostBusy.D()
 	for total >= 0 {
-		smap = p.owner.smap.get()
+		smap := p.owner.smap.get()
 		si := smap.GetNode(p.SID())
 		if si == nil {
 			nlog.Errorf(fmtSelfNotPresent, p, smap.StringEx())
@@ -425,7 +410,8 @@ func (p *proxy) gojoin(config *cmn.Config) {
 		i++
 		total -= sleep
 		smap = p.owner.smap.get()
-		if ctrl == "" && smap.Primary != nil && smap.Version > 0 {
+		var pub, ctrl string
+		if smap.Primary != nil && smap.Version > 0 {
 			pub = smap.Primary.URL(cmn.NetPublic)
 			ctrl = smap.Primary.URL(cmn.NetIntraControl)
 		}
@@ -1402,7 +1388,7 @@ func (p *proxy) healthHandler(w http.ResponseWriter, r *http.Request) {
 		checkRebalance   bool
 		wantNodeState    bool
 		requirePrimary   bool // responder role, independent of startup
-		startupReadiness bool // internal startup probe (see pollClusterStarted)
+		startupReadiness bool // internal startup probe (see startupPoll)
 		senderID         string
 	)
 	// 1. parse

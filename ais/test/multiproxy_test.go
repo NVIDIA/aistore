@@ -8,10 +8,12 @@ package integration_test
 import (
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -1683,9 +1685,10 @@ func TestStartupFormerPrimary(t *testing.T) {
 		if !t.Run(tc.name, func(t *testing.T) {
 			testStartupFormerPrimary(t, tc.stateless)
 		}) {
-			break
+			return
 		}
 	}
+	t.Run("stranded_target", testStrandedTarget)
 }
 
 func testStartupFormerPrimary(t *testing.T, stateless bool) {
@@ -1746,7 +1749,8 @@ func testStartupFormerPrimary(t *testing.T, stateless bool) {
 		tassert.CheckError(t, err)
 
 		// former primary not in the elected Smap: either not restarted or still running as a
-		// provisional primary (stale Smap, `-ntargets=1`) - restart it with the current Smap and original args
+		// provisional primary (stale Smap, `-ntargets=1`) - restart it without Smap and with original args
+		// (a node that loads Smap without self in it won't start)
 		smap, err := api.GetClusterMap(tools.BaseAPIParams(electedURL))
 		tassert.CheckError(t, err)
 		if err == nil && smap.GetProxy(former.ID()) == nil {
@@ -1760,7 +1764,7 @@ func testStartupFormerPrimary(t *testing.T, stateless bool) {
 				err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.GlobalConfig), &formerConfig.ClusterConfig, nil)
 				tassert.CheckError(t, err)
 			}
-			err = jsp.SaveMeta(filepath.Join(formerConfig.ConfigDir, fname.Smap), smap, nil)
+			err = cos.RemoveFile(filepath.Join(formerConfig.ConfigDir, fname.Smap))
 			tassert.CheckError(t, err)
 			err = tools.RestoreNode(formerCmd, false, "former primary (cleanup)")
 			tassert.CheckError(t, err)
@@ -1798,9 +1802,13 @@ func testStartupFormerPrimary(t *testing.T, stateless bool) {
 	tassert.CheckFatal(t, err)
 	formerStarted = true
 	tassert.CheckFatal(t, tools.WaitNodeReady(formerURL, waitOpts))
-	boot := tools.GetClusterMap(t, formerURL)
-	tassert.Fatalf(t, boot.Primary.ID() == former.ID() && boot.CountTargets() == 0,
-		"expected provisional primary awaiting registrations, got %s", boot)
+	// when stateless: no cluster UUID and, therefore, no Smap to return (503) until the target joins
+	// and startup completes - polling for it here would deadlock
+	if !stateless {
+		boot := tools.GetClusterMap(t, formerURL)
+		tassert.Fatalf(t, boot.Primary.ID() == former.ID() && boot.CountTargets() == 0,
+			"expected provisional primary awaiting registrations, got %s", boot)
+	}
 
 	t.Setenv(env.AisPrimaryEP, formerURL)
 	err = tools.RestoreNode(targetCmd, false, "target joining former primary")
@@ -1809,27 +1817,33 @@ func testStartupFormerPrimary(t *testing.T, stateless bool) {
 	t.Setenv(env.AisPrimaryEP, "")
 
 	// First prove that the target actually registered with the provisional primary.
+	// (when stateless, rejoining is the proof: the target is the only source of the elected Smap)
 	deadline := time.Now().Add(formerConfig.Timeout.Startup.D())
-	for {
-		boot = tools.GetClusterMap(t, formerURL)
+	for !stateless {
+		boot := tools.GetClusterMap(t, formerURL)
 		if boot.GetTarget(target.ID()) != nil {
 			tassert.Fatalf(t, boot.Primary.ID() == former.ID(),
 				"target did not register before the former primary changed roles: %s", boot)
+			tlog.Logfln("%s admitted %s while %s remained primary of the running cluster", former.ID(), target.ID(), electedID)
 			break
 		}
 		tassert.Fatalf(t, time.Now().Before(deadline), "target never registered with former primary: %s", boot)
 		time.Sleep(100 * time.Millisecond)
 	}
-	tlog.Logfln("%s admitted %s while %s remained primary of the running cluster", former.ID(), target.ID(), electedID)
 
 	// The former primary must yield, rather than adopt the newer Smap and bump its
 	// version to take over. Check both views so convergence on the wrong leader fails.
 	deadline = time.Now().Add(formerConfig.Timeout.Startup.D() + tools.WaitClusterStartup)
 	for {
-		boot = tools.GetClusterMap(t, formerURL)
 		current := tools.GetClusterMap(t, electedURL)
 		tassert.Fatalf(t, current.Primary.ID() == electedID,
 			"former primary hijacked the cluster: expected %s, got %s", electedID, current)
+		if stateless && current.GetProxy(former.ID()) == nil {
+			tassert.Fatalf(t, time.Now().Before(deadline), "former primary did not rejoin as secondary: %s", current)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		boot := tools.GetClusterMap(t, formerURL)
 		tassert.Fatalf(t, boot.Primary.ID() != former.ID() || boot.Version <= elected.Version,
 			"former primary took over the recovered Smap: %s (elected %s)", boot, elected)
 		if boot.Primary.ID() == electedID && current.GetProxy(former.ID()) != nil {
@@ -1844,4 +1858,108 @@ func testStartupFormerPrimary(t *testing.T, stateless bool) {
 		original.CountActivePs(), 0, target.ID())
 	tassert.CheckFatal(t, err)
 	checkSmaps(t, electedURL)
+}
+
+// two targets admitted before change-of-mind #3 never get the first metasync:
+// - fresh: no Smap, must retry self-join
+// - returning (crashed, weighted): must join the running primary as a new incarnation
+func testStrandedTarget(t *testing.T) {
+	config, host, primaryURL, ports := privatePodCluster(t, 10, "ais-stranded-test")
+	config.Timeout.Startup = cos.Duration(30 * time.Second)
+	config.Rebalance.Enabled = false
+	scheme, _ := cmn.ParseURLScheme(primaryURL)
+	endpoint := func(i int) string {
+		return cmn.ProtoEndpoint(scheme, net.JoinHostPort(host, strconv.Itoa(ports[i])))
+	}
+	start := func(i int, role, id string, args ...string) (restart, crash func()) {
+		t.Helper()
+		node := &meta.Snode{DaeType: role, DaeID: id}
+		local := &cmn.LocalConfig{
+			ConfigDir: t.TempDir(),
+			LogDir:    t.TempDir(),
+			TestFSP:   cmn.TestFSPConf{Root: t.TempDir(), Count: 1},
+			HostNet: cmn.LocalNetConfig{
+				Hostname: host, HostnameIntraControl: host, Port: ports[i], PortIntraControl: ports[i+1],
+			},
+		}
+		var pid int
+		launch := func() {
+			t.Helper()
+			cfg := *config
+			pid = tools.DeployNode(t, node, &cfg, local, args...)
+		}
+		launch()
+		crash = func() { tools.CleanupNode(t, pid) }
+		t.Cleanup(crash)
+		return launch /*restart with the same local state*/, crash
+	}
+
+	// keep the running cluster and its mountpaths private to this subtest
+	bp := tools.BaseAPIParams(primaryURL)
+	wait := tools.WaitRetryOpts{MaxRetries: 200, Interval: 250 * time.Millisecond}
+	start(0, apc.Proxy, "electedProxy", "-ntargets=2")
+	start(2, apc.Target, "resident")
+	restart, crash := start(4, apc.Target, "returning")
+	tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
+		return api.GetProxyReadiness(tools.BaseAPIParams(endpoint(4))) == nil
+	}, wait))
+	original, err := api.GetClusterMap(bp)
+	tassert.CheckFatal(t, err)
+	target := original.GetTarget("returning")
+	tassert.Fatalf(t, target != nil, "missing returning target in %s", original)
+	for _, tsi := range original.Tmap {
+		tsi.SetPlacementWeight(100)
+	}
+	_, err = api.SetPlacementWeights(bp, original)
+	tassert.CheckFatal(t, err)
+	returning := tools.BaseAPIParams(endpoint(4))
+	tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
+		smap, err := api.GetClusterMap(returning)
+		return err == nil && smap.IsWeighted()
+	}, wait))
+
+	// only the returning target can tell the provisional primary about the running cluster
+	t.Setenv(env.AisPrimaryEP, "")
+	formerURL := endpoint(6)
+	config.Proxy.PrimaryURL, config.Proxy.OriginalURL, config.Proxy.DiscoveryURL = formerURL, "", ""
+	start(6, apc.Proxy, "formerProxy", "-ntargets=2")
+	tassert.CheckFatal(t, tools.WaitNodeReady(formerURL, &wait))
+	t.Setenv(env.AisPrimaryEP, formerURL)
+	fresh := tools.BaseAPIParams(endpoint(8))
+	start(8, apc.Target, "freshTarget")
+	tassert.CheckFatal(t, tools.WaitNodeReady(fresh.URL, &wait))
+	crash() // no self-removal: the elected primary keeps the previous incarnation
+	restart()
+	restarted := time.Now()
+
+	var smap *meta.Smap
+	tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
+		smap, err = api.GetClusterMap(bp)
+		return err == nil && smap.GetProxy("formerProxy") != nil
+	}, wait))
+	tassert.Fatalf(t, smap.Primary.ID() == "electedProxy" && smap.GetTarget("freshTarget") == nil,
+		"expected fresh target to be stranded after change-of-mind: %s", smap)
+	err = api.GetProxyReadiness(fresh)
+	tassert.Fatalf(t, cmn.IsStatusServiceUnavailable(err), "expected readiness 503 from stranded target, got %v", err)
+	tlog.Logfln("fresh target waiting for Smap after former primary yielded: %s", smap)
+
+	err = tools.WaitForCondition(func() bool {
+		smap, err := api.GetClusterMap(bp)
+		if err != nil || api.GetProxyReadiness(returning) != nil {
+			return false
+		}
+		tsi := smap.GetTarget("returning")
+		return tsi != nil && !tsi.SameIncarnation(target)
+	}, wait)
+	tassert.Fatalf(t, err == nil, "returning target failed to join as a new incarnation: %v", err)
+	tassert.Errorf(t, time.Since(restarted) < config.Timeout.Startup.D(), "returning target: joined only after startup timeout")
+
+	err = tools.WaitForCondition(func() bool { return api.GetProxyReadiness(fresh) == nil }, wait)
+	tassert.Fatalf(t, err == nil, "stranded target failed to rejoin: %v", err)
+	for _, node := range []api.BaseParams{bp, fresh} {
+		smap, err = api.GetClusterMap(node)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, smap.UUID == original.UUID && smap.Primary.ID() == "electedProxy" && smap.GetTarget("freshTarget") != nil,
+			"expected fresh target to rejoin the running cluster: %s", smap)
+	}
 }
