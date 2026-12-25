@@ -1914,7 +1914,7 @@ func testStrandedTarget(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	returning := tools.BaseAPIParams(endpoint(4))
 	tassert.CheckFatal(t, tools.WaitForCondition(func() bool {
-		smap, err := api.GetClusterMap(returning)
+		smap, err := api.GetNodeClusterMap(bp, target.ID())
 		return err == nil && smap.IsWeighted()
 	}, wait))
 
@@ -1956,8 +1956,8 @@ func testStrandedTarget(t *testing.T) {
 
 	err = tools.WaitForCondition(func() bool { return api.GetProxyReadiness(fresh) == nil }, wait)
 	tassert.Fatalf(t, err == nil, "stranded target failed to rejoin: %v", err)
-	for _, node := range []api.BaseParams{bp, fresh} {
-		smap, err = api.GetClusterMap(node)
+	for _, sid := range []string{"electedProxy", "freshTarget"} {
+		smap, err = api.GetNodeClusterMap(bp, sid)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, smap.UUID == original.UUID && smap.Primary.ID() == "electedProxy" && smap.GetTarget("freshTarget") != nil,
 			"expected fresh target to rejoin the running cluster: %s", smap)

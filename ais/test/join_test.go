@@ -85,7 +85,15 @@ func TestFastRejoin(t *testing.T) {
 		tassert.CheckFatal(t, api.EnableMountpath(bp, tsi, mpath))
 		disabled.Delete(mpath)
 	}
+	// self-join returns before the primary updates the Smap and starts the rebalance
+	smap, err := tools.WaitForClusterState(bp.URL, "target regained mountpaths", m.smap.Version,
+		m.originalProxyCount, m.originalTargetCount)
+	tassert.CheckFatal(t, err)
 	tools.WaitForRebalAndResil(t, bp)
+	if smap.SoftVersion == "" {
+		// publication during a full rebalance changes the Smap version it covers
+		waitSoftVersions(t, bp.URL)
+	}
 
 	for _, scoped := range []bool{false, true} {
 		// 2. the latest rebalance: full or bucket-scoped
