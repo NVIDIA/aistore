@@ -62,11 +62,13 @@ type (
 		hb           hbTracker
 		statsT       stats.Tracker
 		controlCh    chan controlSignal
+		retryStop    *cos.StopCh // closed on suspend or stop
+		ctrlMu       sync.Mutex
 		startedUp    *atomic.Bool
 		name         string
 		interval     time.Duration // config.Keepalive.Target.Interval or config.Keepalive.Proxy.Interval (10s)
 		inProgress   atomic.Bool
-		tickerPaused atomic.Bool
+		tickerPaused atomic.Bool // suspended (not set when stopped)
 	}
 	controlSignal struct {
 		err error
@@ -254,6 +256,13 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 				continue
 			}
 
+			// suspended or stopped (when unreachable, each direct call below takes `cplane_operation`)
+			if pkr.retryStop.Stopped() {
+				wg.Wait()
+				pkr.closeCh()
+				return true
+			}
+
 			// direct call first
 			started := mono.NanoTime()
 			_, status, err := pkr.p.reqHealth(si, config.Timeout.CplaneOperation.D(), nil, smap, false /*retry pub-addr*/)
@@ -433,6 +442,9 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 				smap    = pkr.p.owner.smap.get()
 			)
 			_, status, err := pkr.p.reqHealth(si, tout, nil, smap, true /*retry via pub-addr, if different*/)
+			if pkr.retryStop.Stopped() {
+				return false, true
+			}
 			if err == nil {
 				now := mono.NanoTime()
 				pkr.statsT.Add(stats.KeepAliveLatency, now-started)
@@ -453,10 +465,8 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 				continue
 			}
 			nlog.Warningf("unexpected error %v(%d) from %s", err, status, si.StringEx())
-		case sig := <-pkr.controlCh:
-			if sig.msg == kaStopMsg {
-				return false, true
-			}
+		case <-pkr.retryStop.Listen():
+			return false, true
 		}
 	}
 }
@@ -473,6 +483,7 @@ func (k *keepalive) init(keepaliver keepaliver, statsT stats.Tracker, startedUp 
 	k.statsT = statsT
 	k.startedUp = startedUp
 	k.controlCh = make(chan controlSignal) // unbuffered on purpose
+	k.retryStop = cos.NewStopCh()
 	k.interval = ival
 	k.hb = newHB(ival)
 }
@@ -501,11 +512,9 @@ func (k *keepalive) _wait(ticker *time.Ticker) (stopped bool) {
 			if k.startedUp.Load() { // i.e., `statsRunner.startedUp`
 				return false
 			}
-		case sig := <-k.controlCh:
-			switch sig.msg {
-			case kaStopMsg:
+		case _, ok := <-k.controlCh:
+			if !ok {
 				return true
-			default:
 			}
 		}
 	}
@@ -528,7 +537,9 @@ func (k *keepalive) _run() {
 		ticker    = time.NewTicker(k.interval)
 		lastCheck int64
 	)
-	k.tickerPaused.Store(false)
+	if k.paused() { // suspended during startup
+		ticker.Stop()
+	}
 	for {
 		select {
 		case <-ticker.C:
@@ -536,25 +547,22 @@ func (k *keepalive) _run() {
 			config := cmn.GCO.Get()
 			k.k.do(config)
 			k.configUpdate(k.k.cfg(config))
-		case sig := <-k.controlCh:
-			switch sig.msg {
-			case kaResumeMsg:
-				if k.tickerPaused.CAS(true, false) {
-					ticker.Reset(k.interval)
-				}
-			case kaSuspendMsg:
-				if k.tickerPaused.CAS(false, true) {
-					ticker.Stop()
-				}
-			case kaStopMsg:
+		case sig, ok := <-k.controlCh:
+			if !ok {
 				ticker.Stop()
 				return
+			}
+			switch sig.msg {
+			case kaResumeMsg:
+				ticker.Reset(k.interval)
+			case kaSuspendMsg:
+				ticker.Stop()
 			case kaErrorMsg:
 				config := cmn.GCO.Get()
-				if mono.Since(lastCheck) >= cmn.KeepaliveRetryDuration(config) {
+				if !k.paused() && mono.Since(lastCheck) >= cmn.KeepaliveRetryDuration(config) {
 					lastCheck = mono.NanoTime()
 					nlog.Infoln("triggered by", sig.err)
-					if stopped := k.k.do(config); stopped {
+					if stopped := k.k.do(config); stopped && !k.paused() {
 						ticker.Stop()
 						return
 					}
@@ -618,8 +626,8 @@ func (k *keepalive) do(smap *smapX, si *meta.Snode, config *cmn.Config) (stopped
 			i++
 			started := mono.NanoTime()
 			pid, status, err = k.k.sendKalive(nil, tout, started, false /*fast*/)
-			if pid == si.ID() {
-				return false // elected as primary
+			if pid == si.ID() || k.retryStop.Stopped() {
+				return false // elected or interrupted during the request
 			}
 			pname = meta.Pname(pid)
 			if err == nil {
@@ -648,10 +656,8 @@ func (k *keepalive) do(smap *smapX, si *meta.Snode, config *cmn.Config) (stopped
 			err = fmt.Errorf("%s: unexpected response from %s: %w(%d)", sname, pname, err, status)
 			debug.AssertNoErr(err)
 			nlog.Warningln(err)
-		case sig := <-k.controlCh:
-			if sig.msg == kaStopMsg {
-				return true
-			}
+		case <-k.retryStop.Listen():
+			return false // interrupted locally, no election
 		}
 	}
 }
@@ -662,11 +668,36 @@ func (k *keepalive) timeToPing(sid string) bool {
 
 func (k *keepalive) Stop(err error) {
 	nlog.Infof("Stopping %s, err: %v", k.Name(), err)
-	k.controlCh <- controlSignal{msg: kaStopMsg}
-	close(k.controlCh)
+	k.ctrl(kaStopMsg)
 }
 
 func (k *keepalive) ctrl(msg string) {
+	// only the runner receives control messages. suspend waits for all retries
+	// to return before resume can replace retryStop.
+	k.ctrlMu.Lock()
+	defer k.ctrlMu.Unlock()
+	if k.retryStop.Stopped() && !k.paused() {
+		return // stopped
+	}
+	switch msg {
+	case kaStopMsg:
+		k.tickerPaused.Store(false)
+		k.retryStop.Close()
+		close(k.controlCh)
+		return
+	case kaSuspendMsg:
+		if k.paused() {
+			return
+		}
+		k.tickerPaused.Store(true)
+		k.retryStop.Close()
+	case kaResumeMsg:
+		if !k.paused() {
+			return
+		}
+		k.retryStop = cos.NewStopCh()
+		k.tickerPaused.Store(false)
+	}
 	nlog.Infof("Sending %q on the control channel", msg)
 	k.controlCh <- controlSignal{msg: msg}
 }

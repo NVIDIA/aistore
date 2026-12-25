@@ -7,6 +7,7 @@ package ais
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -14,8 +15,10 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -23,6 +26,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/tools/tassert"
 )
@@ -2417,4 +2421,129 @@ func TestPlacementWeightsReady(t *testing.T) {
 	if !p.weightsReady(plain, "") {
 		t.Fatal("expected no wait once the cluster has started (pending)")
 	}
+}
+
+// stop interrupts all retries and the runner
+func TestStopDuringKeepaliveRetry(t *testing.T) {
+	var (
+		pkr  = &palive{}
+		si   = newSnode("target", apc.Target)
+		done = make(chan struct{})
+	)
+	pkr.keepalive.init(pkr, nil, nil, "palive", time.Hour)
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for range 2 {
+			if _, stopped := pkr.retry(si, ticker, time.Second, 1); !stopped {
+				t.Error("retry ignored stop")
+			}
+		}
+		pkr._run()
+		close(done)
+	}()
+	pkr.Stop(nil)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive still running after stop")
+	}
+}
+
+type retryNode struct {
+	*talive
+	pid string
+}
+
+func (*retryNode) cluUptime(int64) time.Duration { return 0 }
+
+func (k *retryNode) sendKalive(smap *smapX, _ time.Duration, _ int64, _ bool) (string, int, error) {
+	if smap == nil {
+		time.Sleep(time.Second) // retry in flight (synctest clock)
+	}
+	return k.pid, 0, context.DeadlineExceeded
+}
+
+type recordingKeepaliver struct {
+	keepaliver
+	calls int
+}
+
+func (r *recordingKeepaliver) do(*cmn.Config) bool {
+	r.calls++
+	return false
+}
+
+func TestSuspendDuringKeepaliveRetry(t *testing.T) {
+	smap := placementTestSmap()
+	for _, name := range []string{"target", "last-retry"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := &retryNode{talive: &talive{}, pid: smap.Primary.ID()}
+				rec := &recordingKeepaliver{keepaliver: k}
+				k.keepalive.init(rec, mock.NewStatsTracker(), nil, "talive", time.Hour)
+				config := cmn.GCO.Clone()
+				config.Keepalive.NumRetries, config.Keepalive.RetryFactor = 1, 1
+				config.Timeout.CplaneOperation = cos.Duration(time.Second)
+				go func() {
+					if k.keepalive.do(smap, smap.GetTarget(plT1), config) {
+						t.Error("suspend would trigger an election")
+					}
+					k._run()
+				}()
+				if name == "last-retry" {
+					time.Sleep(time.Second)
+				}
+				checkSuspendRetry(t, &k.keepalive, rec)
+			})
+		})
+	}
+	t.Run("primary", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pkr := &palive{}
+			rec := &recordingKeepaliver{keepaliver: pkr}
+			pkr.keepalive.init(rec, nil, nil, "palive", time.Hour)
+			go func() {
+				var wg sync.WaitGroup
+				for _, si := range smap.Tmap {
+					wg.Go(func() {
+						ticker := time.NewTicker(time.Hour)
+						defer ticker.Stop()
+						if _, stopped := pkr.retry(si, ticker, time.Second, 1); !stopped {
+							t.Error("retry ignored suspend")
+						}
+					})
+				}
+				wg.Wait()
+				pkr._run()
+			}()
+			checkSuspendRetry(t, &pkr.keepalive, rec)
+		})
+	})
+}
+
+func checkSuspendRetry(t *testing.T, k *keepalive, rec *recordingKeepaliver) {
+	t.Helper()
+	synctest.Wait() // all retries blocked
+	interval := k.interval
+	checkCalls := func(want int) {
+		t.Helper()
+		time.Sleep(interval + time.Second)
+		synctest.Wait()
+		tassert.Errorf(t, rec.calls == want, "paused=%t: got %d keepalive calls, expected %d", k.paused(), rec.calls, want)
+	}
+
+	k.ctrl(kaSuspendMsg)
+	tassert.Errorf(t, k.paused(), "lost suspend during retry")
+	checkCalls(0)
+	k.ctrl(kaResumeMsg)
+	tassert.Errorf(t, !k.paused(), "did not resume")
+	checkCalls(1)
+
+	// stop while suspended: no way back
+	k.ctrl(kaSuspendMsg)
+	checkCalls(1)
+	k.Stop(nil)
+	k.ctrl(kaResumeMsg)
+	tassert.Errorf(t, k.retryStop.Stopped() && !k.paused(), "resumed after stop")
 }
