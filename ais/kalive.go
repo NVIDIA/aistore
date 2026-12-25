@@ -265,7 +265,7 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 
 			// direct call first
 			started := mono.NanoTime()
-			_, status, err := pkr.p.reqHealth(si, config.Timeout.CplaneOperation.D(), nil, smap, false /*retry pub-addr*/)
+			status, err := pkr.ping(si, config.Timeout.CplaneOperation.D(), false /*retry pub-addr*/)
 			if err == nil {
 				now := mono.NanoTime()
 				pkr.statsT.Add(stats.KeepAliveLatency, now-started)
@@ -302,6 +302,18 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 	return false
 }
 
+// a proxy disputing our role is alive, including on the last retry
+// use the current Smap: this node may have already handed over the primary role (see _setPrimary)
+func (pkr *palive) ping(si *meta.Snode, tout time.Duration, retry bool) (int, error) {
+	smap := pkr.p.owner.smap.get()
+	_, status, err := pkr.p.reqHealth(si, tout, nil, smap, retry)
+	if err != nil && si.IsProxy() && isErrPrimaryConflict(err) {
+		nlog.Warningln(pkr.p.String(), si.StringEx(), err, smap.StringEx())
+		return status, nil
+	}
+	return status, err
+}
+
 // "slow-kalive"
 func (pkr *palive) goping(si *meta.Snode, wg cos.WG, smap *smapX, config *cmn.Config) {
 	if len(pkr.stoppedCh) > 0 {
@@ -324,7 +336,7 @@ func (pkr *palive) _pingRetry(si *meta.Snode, smap *smapX, config *cmn.Config) (
 		started      = mono.NanoTime()
 		pname, sname = pkr.p.String(), si.StringEx()
 	)
-	_, status, err := pkr.p.reqHealth(si, tout, nil, smap, true /*retry via pub-addr, if different*/)
+	status, err := pkr.ping(si, tout, true /*retry via pub-addr, if different*/)
 	if err == nil {
 		now := mono.NanoTime()
 		pkr.statsT.Add(stats.KeepAliveLatency, now-started)
@@ -441,7 +453,7 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 				started = mono.NanoTime()
 				smap    = pkr.p.owner.smap.get()
 			)
-			_, status, err := pkr.p.reqHealth(si, tout, nil, smap, true /*retry via pub-addr, if different*/)
+			status, err := pkr.ping(si, tout, true /*retry via pub-addr, if different*/)
 			if pkr.retryStop.Stopped() {
 				return false, true
 			}

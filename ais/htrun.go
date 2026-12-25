@@ -1801,9 +1801,10 @@ func (h *htrun) reqHealth(si *meta.Snode, tout time.Duration, q url.Values, smap
 	b, status, err := res.bytes, res.status, res.err
 	freeCR(res)
 
-	if err == nil {
+	// a successful public probe would mask the primary conflict
+	if err == nil || isErrPrimaryConflict(err) {
 		freeCargs(cargs)
-		return b, status, nil
+		return b, status, err
 	}
 
 	ni, no := h.si.String(), si.StringEx()

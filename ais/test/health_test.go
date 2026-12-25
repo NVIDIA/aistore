@@ -1,15 +1,18 @@
 // Package integration_test.
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
+	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -52,6 +55,36 @@ func TestPrimaryProxyHealth(t *testing.T) {
 	smap := tools.GetClusterMap(t, proxyURL)
 	err := api.Health(tools.BaseAPIParams(smap.Primary.PubNet.URL))
 	tassert.CheckError(t, err)
+}
+
+// two proxies claim primary, even at the same Smap version
+func TestPrimaryConflict(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinProxies: 2})
+
+	smap := tools.GetClusterMap(t, tools.GetPrimaryURL())
+	other, err := smap.GetRandProxy(true /*excludePrimary*/)
+	tassert.CheckFatal(t, err)
+
+	req := api.AllocRp()
+	defer api.FreeRp(req)
+	req.BaseParams = tools.BaseAPIParams(smap.Primary.ControlNet.URL)
+	req.BaseParams.Method, req.Path = http.MethodGet, apc.URLPathHealth.S
+	req.Header = http.Header{
+		apc.HdrSenderIsPrimary: {"true"},
+		apc.HdrSenderSmapVer:   {strconv.FormatInt(smap.Version, 10)},
+	}
+	for _, sid := range []string{other.ID(), "former"} {
+		req.Header.Set(apc.HdrSenderID, sid)
+		req.Header.Set(apc.HdrSenderName, meta.Pname(sid))
+		err = req.DoRequest()
+		expectStatus(t, err, http.StatusConflict)
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr.TypeCode == "ErrPrimaryConflict", "unexpected tcode %q", herr.TypeCode)
+	}
+
+	// the same ping to a secondary is just a liveness probe
+	req.BaseParams.URL = other.ControlNet.URL
+	tassert.CheckFatal(t, req.DoRequest())
 }
 
 func TestUnregisteredProxyHealth(t *testing.T) {

@@ -1604,3 +1604,62 @@ func TestReversePubBodyLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryConflictPing(t *testing.T) {
+	p := newTestProxy(t, true)
+	smap := p.owner.smap.get().clone()
+	smap.addProxy(newSnode("member", apc.Proxy))
+	smap.UUID, smap.Version = cos.GenUUID(), 42
+	p.owner.smap.put(smap)
+	p.startup.node.Store(1)
+	p.startup.cluster.Store(1)
+	for _, test := range []struct {
+		net              reqNet
+		id, primary, ver string
+		status           int
+	}{
+		{reqNetCtrl, "former", "true", "41", http.StatusConflict},
+		{reqNetCtrl, "former", "true", "42", http.StatusConflict},
+		{reqNetCtrl, "former", "true", "43", http.StatusConflict},
+		{reqNetCtrl, "former", "true", "bad", http.StatusConflict},
+		{reqNetCtrl, "member", "true", "41", http.StatusConflict},
+		{reqNetCtrl, "member", "true", "42", http.StatusConflict},
+		{reqNetCtrl, "member", "true", "43", http.StatusConflict},
+		{reqNetCtrl, "member", "true", "", http.StatusConflict},
+		{reqNetCtrl, p.SID(), "true", "41", http.StatusOK},
+		{reqNetCtrl, "former", "", "41", http.StatusOK},
+		{reqNetCtrl, "member", "", "41", http.StatusOK},
+		{reqNetCtrl, "member", "false", "41", http.StatusOK},
+		{reqNetPub, "former", "true", "41", http.StatusOK},
+	} {
+		p.keepalive = &palive{keepalive: keepalive{hb: newHB(time.Hour)}}
+		r := healthReq(test.net, "", test.id, smap.version())
+		r.Header.Set(apc.HdrSenderIsPrimary, test.primary)
+		if test.ver == "" {
+			r.Header.Del(apc.HdrSenderSmapVer)
+		} else {
+			r.Header.Set(apc.HdrSenderSmapVer, test.ver)
+		}
+		w := httptest.NewRecorder()
+		p.healthHandler(w, r)
+		tassert.Fatalf(t, w.Code == test.status, "%+v: got %d %q", test, w.Code, w.Body.String())
+		if w.Code == http.StatusConflict {
+			tassert.Fatalf(t, isErrPrimaryConflict(cmn.Str2HTTPErr(w.Body.String())), "%+v: %s", test, w.Body)
+			tassert.Fatalf(t, p.keepalive.timeToPing(test.id), "counted conflict from %s as a keepalive", test.id)
+		}
+	}
+
+	// exclude startup probes, targets, and malformed identities
+	for _, test := range []struct{ query, name string }{
+		{apc.QparamAskPrimary + "=true", meta.Pname("member")},
+		{"", meta.Tname("member")},
+		{"", meta.Pname("mismatch")},
+	} {
+		r := healthReq(reqNetCtrl, test.query, "member", smap.version())
+		r.Header.Set(apc.HdrSenderIsPrimary, "true")
+		r.Header.Set(apc.HdrSenderName, test.name)
+		w := httptest.NewRecorder()
+		p.healthHandler(w, r)
+		tassert.Fatalf(t, w.Code == http.StatusOK, "%+v: got %d", test, w.Code)
+	}
+}

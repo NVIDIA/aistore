@@ -2547,3 +2547,45 @@ func checkSuspendRetry(t *testing.T, k *keepalive, rec *recordingKeepaliver) {
 	k.ctrl(kaResumeMsg)
 	tassert.Errorf(t, k.retryStop.Stopped() && !k.paused(), "resumed after stop")
 }
+
+// a primary conflict must survive the public fallback and count as a reply on the last retry;
+// upon handing over the role, the next ping must not claim it
+func TestPrimaryConflictRetry(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 && r.Header.Get(apc.HdrSenderIsPrimary) != "" {
+			cmn.WriteErr(w, r, newErrPrimaryConflict(r, "p[elected]", "p[former]"), http.StatusConflict, Silent)
+		} // public fallback would return 200
+	}))
+	t.Cleanup(srv.Close)
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	tassert.CheckFatal(t, err)
+	psi := newSnode("elected", apc.Proxy)
+	psi.ControlNet.Init("http", host, port)
+	psi.PubNet.Init("http", "localhost", port)
+
+	p := newTestProxy(t, false)
+	pkr := &palive{p: p}
+	pkr.keepalive.init(pkr, mock.NewStatsTracker(), nil, "palive", time.Hour)
+	p.keepalive = pkr
+	_, status, err := p.reqHealth(psi, time.Second, nil, p.owner.smap.get(), true)
+	tassert.Fatalf(t, status == http.StatusConflict && isErrPrimaryConflict(err) && calls.Load() == 1,
+		"status=%d, err=%v, calls=%d", status, err, calls.Load())
+
+	calls.Store(0)
+	pkr.hb = newHB(time.Hour)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	ok, stopped := pkr.retry(psi, ticker, time.Second, 1)
+	tassert.Fatalf(t, ok && !stopped && calls.Load() == 1, "ok=%t, stopped=%t, calls=%d", ok, stopped, calls.Load())
+	tassert.Fatalf(t, !isErrPrimaryConflict(&cmn.ErrHTTP{Status: http.StatusConflict, TypeCode: tcodeKaliveRejected}),
+		"mistook keepalive rejection for a primary conflict")
+
+	smap := p.owner.smap.get().clone()
+	smap.addProxy(psi)
+	smap.Primary = psi
+	p.owner.smap.put(smap)
+	calls.Store(0)
+	status, err = pkr.ping(psi, time.Second, false)
+	tassert.Fatalf(t, status == http.StatusOK && err == nil, "claimed primary after handoff: status=%d, err=%v", status, err)
+}

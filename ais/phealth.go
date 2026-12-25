@@ -15,6 +15,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/core/meta"
 )
 
 type phealth struct {
@@ -97,6 +98,11 @@ func (c *phealth) ping() {
 		return
 	}
 	smap := p.owner.smap.get()
+	// signal only, before admission: the sender may no longer be in our Smap
+	if sname := c.primaryConflict(smap); sname != "" {
+		p.writeErr(w, r, newErrPrimaryConflict(r, p.String(), sname))
+		return
+	}
 	if ecode, err := p.checkIntra(r, smap, false /*only primary*/); err != nil {
 		if c.requirePrimary {
 			p.writeErr(w, r, err, ecode)
@@ -112,6 +118,22 @@ func (c *phealth) ping() {
 	if c.validate(smap) {
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// two distinct proxies claim to be primary, regardless of Smap versions; return the other one's name
+// TODO: prevent an isolated primary from removing everybody else from its Smap
+func (c *phealth) primaryConflict(smap *smapX) string {
+	if c.r.URL.RawQuery != "" || !cos.IsParseBool(c.r.Header.Get(apc.HdrSenderIsPrimary)) {
+		return ""
+	}
+	if !c.p.ClusterStarted() || !smap.isPrimary(c.p.si) {
+		return ""
+	}
+	sid, sname, prefix, err := c.p.parseSenderHdrs(c.r.Header)
+	if err != nil || prefix != meta.PnamePrefix || sid == c.p.SID() {
+		return ""
+	}
+	return sname
 }
 
 func (c *phealth) external() {

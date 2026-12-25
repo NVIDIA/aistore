@@ -143,8 +143,8 @@ func checkDownloadedObjects(t *testing.T, id string, bck cmn.Bck, objects []stri
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(
 		t, resp.FinishedCnt == len(objects),
-		"finished task mismatch (got: %d, expected: %d)",
-		resp.FinishedCnt, len(objects),
+		"%s: finished task mismatch (got: %d, expected: %d, errors: %d %v)",
+		&resp.Job, resp.FinishedCnt, len(objects), resp.ErrorCnt, resp.Errs[:min(2, len(resp.Errs))],
 	)
 
 	objs, err := tools.ListObjectNames(proxyURL, bck, "", 0, true /*cached*/)
@@ -624,7 +624,12 @@ func TestDownloadRemote(t *testing.T) {
 	}
 }
 
+// TODO: flaky (depends on GitHub)
+// - upon timeout, log job errors (api.DownloadStatus)
+// - replace the long file: the link returns 404
+// - ext/dload: add backoff when retrying 429 and 5xx (see downloadLocal)
 func TestDownloadStatus(t *testing.T) {
+	t.Skipf("skipping %s - see TODO", t.Name())
 	var (
 		bck = cmn.Bck{
 			Name:     testBucketName,

@@ -56,11 +56,12 @@ const (
 
 // private rejection codes
 const (
-	tcodeKaliveRejected = "ErrKaliveRejected"
-	tcodeJoinRejected   = "ErrJoinRejected"   // the joining node must fix its request (e.g., placement weight)
-	tcodeJoinUnresolved = "ErrJoinUnresolved" // the joining node's public hostname does not resolve (yet)
-	tcodeNotReadyToJoin = "ErrNotReadyToJoin" // force-join destination is not ready yet or has rebalance enabled
-	tcodeNotFound       = "ErrNotFound"       // cos.ErrNotFound
+	tcodePrimaryConflict = "ErrPrimaryConflict"
+	tcodeKaliveRejected  = "ErrKaliveRejected"
+	tcodeJoinRejected    = "ErrJoinRejected"   // the joining node must fix its request (e.g., placement weight)
+	tcodeJoinUnresolved  = "ErrJoinUnresolved" // the joining node's public hostname does not resolve (yet)
+	tcodeNotReadyToJoin  = "ErrNotReadyToJoin" // force-join destination is not ready yet or has rebalance enabled
+	tcodeNotFound        = "ErrNotFound"       // cos.ErrNotFound
 )
 
 // error types
@@ -128,6 +129,17 @@ func errHeadNoProps(node fmt.Stringer) error {
 	const tip = "use Go api.HeadObjectV2, Python SDK v2.0+, or a current CLI"
 	return fmt.Errorf("%s: HEAD(object) v2 requires the %q query parameter\n"+
 		"Note: HEAD(object) v1 was deprecated in v4.2 and is not supported since v5.3 - %s", node, apc.QparamHeadProps, tip)
+}
+
+func newErrPrimaryConflict(r *http.Request, self, sname string) *cmn.ErrHTTP {
+	herr := cmn.NewErrHTTP(r, fmt.Errorf("%s and %s both claim to be primary", self, sname), http.StatusConflict)
+	herr.TypeCode = tcodePrimaryConflict
+	return herr
+}
+
+func isErrPrimaryConflict(err error) bool {
+	herr := cmn.AsErrHTTP(err)
+	return herr != nil && herr.Status == http.StatusConflict && herr.TypeCode == tcodePrimaryConflict
 }
 
 // recognize admission failure separately from an unreachable primary
