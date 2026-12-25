@@ -1231,6 +1231,17 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 	p.owner.smap.mu.Unlock()
 	defer p.owner.smap.mu.Lock()
 
+	cm := p.askPrimary(psi, local)
+	if cm == nil || cm.SI.NetEq(psi) != nil || cm.Smap.UUID != recovered.UUID || cm.Smap.Version < recovered.Version {
+		nlog.Warningln(p.String(), "cannot confirm primary", psi.StringEx(), "- proceeding with primary startup")
+		return nil
+	}
+	return cm.Smap
+}
+
+// ask another primary for its cluster metadata
+// return nil unless it has started, is not voting, and is the primary in its own Smap
+func (p *proxy) askPrimary(psi *meta.Snode, local *smapX) *cluMeta {
 	cargs := allocCargs()
 	cargs.si = psi
 	cargs.req = cmn.HreqArgs{
@@ -1244,25 +1255,98 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 	freeCargs(cargs)
 	defer freeCR(res)
 	if res.err != nil {
-		nlog.Warningf("%s: cannot confirm primary %s: %v - proceeding with primary startup", p, psi, res.err)
+		nlog.Warningf("%s: failed to get cluster metadata from %s: %v", p, psi.StringEx(), res.err)
 		return nil
 	}
 
 	cm := res.v.(*cluMeta)
 	smap := cm.Smap
-	if cm.SI.Validate() != nil || !cm.SI.IsProxy() || cm.SI.ID() != psi.ID() || cm.SI.NetEq(psi) != nil ||
-		!cm.Flags.IsSet(cos.ClusterStarted) || cm.Flags.IsSet(cos.VoteInProgress) || smap.validate() != nil {
+	if cm.SI.Validate() != nil || !cm.SI.IsProxy() || cm.SI.ID() != psi.ID() || smap.validate() != nil {
+		nlog.Warningln(p.String(), "invalid cluster metadata from", psi.StringEx())
 		return nil
 	}
-	if !smap.Primary.IsProxy() || !smap.isPrimary(cm.SI) || smap.Primary.InMaintOrDecomm() ||
-		smap.Primary.NetEq(cm.SI) != nil || smap.UUID != recovered.UUID || smap.Version < recovered.Version {
+	if !cm.Flags.IsSet(cos.ClusterStarted) || cm.Flags.IsSet(cos.VoteInProgress) ||
+		!smap.Primary.IsProxy() || !smap.isPrimary(cm.SI) || smap.Primary.InMaintOrDecomm() || smap.Primary.NetEq(cm.SI) != nil {
+		nlog.Warningln(p.String(), psi.StringEx(), "is not (or not yet) primary:", smap.StringEx(), "flags", cm.Flags.String())
 		return nil
 	}
 	if _, err := smap.IsDupNet(p.si); err != nil {
-		nlog.Warningf("%s: cannot adopt confirmed %s: %v - proceeding with primary startup", p, smap, err)
+		nlog.Warningf("%s: cannot adopt %s: %v", p, smap.StringEx(), err)
 		return nil
 	}
-	return smap
+	return cm
+}
+
+// change-of-mind #4: same as #3, by a running primary:
+// - this proxy was isolated for a while; the rest of the cluster has elected another primary
+// - confirm the latter, adopt its (newer) Smap and all other cluster metadata, and join as non-primary
+// - if anything does not check out: remain primary until the next conflict
+func (p *proxy) demote(psi *meta.Snode) {
+	if !p.settingNewPrimary.CAS(false, true) {
+		return
+	}
+	defer p.settingNewPrimary.Store(false)
+
+	smap := p.owner.smap.get()
+	if !smap.isPrimary(p.si) {
+		return
+	}
+	cm := p.askPrimary(psi, smap)
+	if cm == nil {
+		return
+	}
+	if err := cm.validate(); err != nil {
+		nlog.Errorln(p.String(), "invalid cluster metadata from", psi.StringEx(), "err:", err)
+		return
+	}
+	if cm.Smap.UUID != smap.UUID || cm.Smap.Version <= smap.Version {
+		nlog.Errorln(p.String(), "remaining primary:", smap.StringEx(), "vs", cm.Smap.StringEx())
+		return
+	}
+
+	next := keepSoftVersion(cm.Smap, smap)
+	self := p.startupSelf(next)
+	self.Flags = self.Flags.Clear(meta.SnodeIC) // up to the new primary (see staffIC)
+	next.Pmap[p.SID()] = self
+	if err := p.owner.smap.synchronize(p.si, next, nil, p.smapOnUpdate); err != nil {
+		nlog.Errorln(p.String(), "remaining primary, err:", err)
+		return
+	}
+	if p.owner.smap.get().isPrimary(p.si) {
+		return // changed in the interim
+	}
+	p.metasyncer.becomeNonPrimary()
+	nlog.Warningln(p.String(), "change-of-mind #4:", smap.StringEx(), "=>", next.StringEx())
+
+	p.overrideCluMeta(cm, psi.StringEx())
+
+	if status, err := p.joinCluster(apc.ActSelfJoinProxy); err != nil {
+		nlog.Errorln(p.String(), "failed to join", psi.StringEx(), "err: [", err, status, "] - keepalive to retry")
+	}
+}
+
+// replace local BMD, config, RMD, and EtlMD regardless of their versions:
+// - discard changes made by this proxy while isolated, if any
+// - same version does not imply same content
+func (p *proxy) overrideCluMeta(cm *cluMeta, sender string) {
+	msg := p.newAmsgActVal(apc.ActPrimaryForce, nil)
+	nlog.Warningln(p.String(), "discarding local", p.owner.bmd.get().StringEx(), "and", cmn.GCO.Get().String(),
+		"=>", cm.BMD.StringEx(), "and", cm.Config.String())
+
+	if err := p.receiveConfig(cm.Config, msg, nil, sender); err != nil {
+		nlog.Errorln(err)
+	}
+	if err := p.receiveBMD(cm.BMD, msg, nil, sender); err != nil {
+		nlog.Errorln(err)
+	}
+	if cm.RMD != nil {
+		if err := p.receiveRMD(cm.RMD, msg, sender); err != nil {
+			nlog.Errorln(err)
+		}
+	}
+	if err := p.receiveEtlMD(cm.EtlMD, msg, nil, sender, nil); err != nil {
+		nlog.Errorln(err)
+	}
 }
 
 // recover max-version metadata from registrations and apply BMD, RMD, and config updates

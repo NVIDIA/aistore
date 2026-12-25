@@ -286,7 +286,10 @@ func TestKeepaliveCanRemove(t *testing.T) {
 			m.GetProxy(peer.ID()).ControlNet = test.proxy
 			m.GetTarget(plT1).ControlNet = test.target
 			p.owner.smap.put(m)
+			pkr.other.Store(nil)
 			tassert.Fatalf(t, pkr.canRemove(m) == test.allow, "expected canRemove=%t", test.allow)
+			psi := pkr.other.Load()
+			tassert.Fatalf(t, (psi != nil) == (test.name == "newer primary"), "unexpected other primary %v", psi)
 		})
 	}
 
@@ -2742,6 +2745,7 @@ func TestPrimaryConflictRetry(t *testing.T) {
 	defer ticker.Stop()
 	ok, stopped := pkr.retry(psi, ticker, time.Second, 1)
 	tassert.Fatalf(t, ok && !stopped && calls.Load() == 1, "ok=%t, stopped=%t, calls=%d", ok, stopped, calls.Load())
+	tassert.Fatalf(t, pkr.other.Load() == psi, "expected to detect %s", psi)
 	tassert.Fatalf(t, !isErrPrimaryConflict(&cmn.ErrHTTP{Status: http.StatusConflict, TypeCode: tcodeKaliveRejected}),
 		"mistook keepalive rejection for a primary conflict")
 
@@ -2752,4 +2756,120 @@ func TestPrimaryConflictRetry(t *testing.T) {
 	calls.Store(0)
 	status, err = pkr.ping(psi, time.Second, false)
 	tassert.Fatalf(t, status == http.StatusOK && err == nil, "claimed primary after handoff: status=%d, err=%v", status, err)
+}
+
+// change-of-mind #4: running primary vs. the one elected while it was isolated
+func TestDemotePrimary(t *testing.T) {
+	const lead = 5 // local BMD and config versions are ahead (made while isolated)
+	for _, test := range []struct {
+		name  string
+		other func(cm *cluMeta) // change reply
+		yield bool
+	}{
+		{"elected", func(*cluMeta) {}, true},
+		{"unreachable", nil, false},
+		{"same version", func(cm *cluMeta) { cm.Smap.Version = 42 }, false},
+		{"older", func(cm *cluMeta) { cm.Smap.Version = 41 }, false},
+		{"voting", func(cm *cluMeta) { cm.Flags = cm.Flags.Set(cos.VoteInProgress) }, false},
+		{"not started", func(cm *cluMeta) { cm.Flags = 0 }, false},
+		{"another cluster", func(cm *cluMeta) { cm.Smap.UUID = cos.GenUUID() }, false},
+		{"not a primary", func(cm *cluMeta) { cm.Smap.Primary = cm.Smap.GetProxy("third") }, false},
+		{"incomplete", func(cm *cluMeta) { cm.BMD = nil }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := newTestProxy(t, false)
+			var gcfg globalConfig
+			tassert.CheckFatal(t, gcfg._loadPlain("../cmn/tests/configs/config.json"))
+			cfg := cmn.GCO.Clone()
+			cfg.ClusterConfig = gcfg.ClusterConfig
+			cfg.SetRole(apc.Proxy)
+			cfg.ConfigDir, cfg.UUID, cfg.Version = t.TempDir(), cos.GenUUID(), 2+lead
+			cfg.LogDir = cfg.ConfigDir
+			cmn.GCO.Put(cfg)
+			p.owner.smap = newSmapOwner(cfg, false)
+			p.owner.config = newConfigOwner(cfg)
+			p.owner.rmd = newRMDOwner(cfg)
+			etl := newEtlMDOwnerPrx(cfg)
+			etl.put(newEtlMD())
+			p.owner.etl = etl
+			p.owner.bmd = newBMDOwnerPrx(cfg, &p.pagecache)
+			bmd := newBucketMD()
+			bmd.UUID, bmd.Version = cfg.UUID, 3+lead
+			p.owner.bmd.put(bmd)
+			p.metasyncer = &metasyncer{p: p, workCh: make(chan revsReq, 1)}
+			p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Hour)}}
+			p.startup.node.Store(1)
+			p.startup.cluster.Store(1)
+
+			var (
+				body  []byte
+				joins atomic.Int32
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(apc.HdrNodeVersion, cmn.VersionAIStore)
+				if r.Method == http.MethodPost {
+					joins.Add(1)
+					return
+				}
+				w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+			host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+			tassert.CheckFatal(t, err)
+			psi := newSnode("elected", apc.Proxy)
+			psi.PubNet.Init("http", host, port)
+			psi.ControlNet, psi.DataNet = psi.PubNet, psi.PubNet
+
+			smap := newSmap()
+			p.si.Flags = meta.SnodeIC
+			smap.addProxy(p.si)
+			smap.addProxy(psi)
+			for i, si := range []*meta.Snode{newSnode("third", apc.Proxy), newSnode(plT1, apc.Target)} {
+				si.PubNet.Init("http", fmt.Sprintf("10.0.0.%d", i+1), "51080")
+				si.ControlNet, si.DataNet = si.PubNet, si.PubNet
+				if si.IsProxy() {
+					smap.addProxy(si)
+				} else {
+					smap.addTarget(si)
+				}
+			}
+			smap.UUID, smap.Version, smap.Primary = cfg.UUID, 42, p.si
+			p.owner.smap.put(smap)
+
+			// the other primary has removed us
+			next := smap.clone()
+			next.delProxy(p.SID())
+			next.Primary, next.Version = next.GetProxy(psi.ID()), 142
+			nbmd := bmd.clone()
+			nbmd.Version = 3
+			ncfg := &globalConfig{ClusterConfig: cfg.ClusterConfig}
+			ncfg.Version = 2
+			cm := &cluMeta{SI: psi, Smap: next, BMD: nbmd, Config: ncfg, Flags: cos.ClusterStarted}
+			if test.other == nil {
+				srv.Close()
+			} else {
+				test.other(cm)
+				body = cos.MustMarshal(cm)
+			}
+
+			p.demote(psi)
+
+			var (
+				got        = p.owner.smap.get()
+				bver, cver = p.owner.bmd.get().version(), cmn.GCO.Get().Version
+			)
+			if test.yield {
+				tassert.Fatalf(t, got.Primary.ID() == psi.ID() && got.Version == 142 && got.GetProxy(p.SID()) != nil, "got %s", got)
+				tassert.Fatalf(t, !p.si.IsIC() && !got.IsIC(p.si), "expected to leave IC: %s", got.StringEx())
+				tassert.Fatalf(t, bver == 3 && cver == 2, "expected local changes discarded: BMD v%d, config v%d", bver, cver)
+				tassert.Fatalf(t, joins.Load() == 1, "expected to join once, got %d", joins.Load())
+			} else {
+				tassert.Fatalf(t, got == smap, "expected to remain primary, got %s", got)
+				tassert.Fatalf(t, bver == 3+lead && cver == 2+lead, "changed metadata: BMD v%d, config v%d", bver, cver)
+				tassert.Fatalf(t, joins.Load() == 0, "must not join")
+			}
+			tassert.Fatalf(t, !p.settingNewPrimary.Load(), "still in transition")
+		})
+	}
 }

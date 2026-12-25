@@ -55,6 +55,7 @@ type (
 		p          *proxy
 		stoppedCh  chan struct{}
 		toRemoveCh chan *meta.Snode
+		other      ratomic.Pointer[meta.Snode] // another primary, if detected
 		keepalive
 	}
 	keepalive struct {
@@ -239,6 +240,7 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 		cnt  = smap.Count()
 	)
 	pkr.openCh(cnt)
+	pkr.other.Store(nil)
 	wg := cos.NewClusterWaitGroup(sys.NumCPU(), cnt) // limit parallelism
 	for _, nm := range []meta.NodeMap{smap.Tmap, smap.Pmap} {
 		for sid, si := range nm {
@@ -286,10 +288,16 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 		pkr.closeCh()
 		return true
 	}
-	if len(pkr.toRemoveCh) == 0 {
-		return false
+	if len(pkr.toRemoveCh) > 0 {
+		if pkr.other.Load() == nil {
+			pkr.remove()
+		} else {
+			pkr.closeCh()
+		}
 	}
-	pkr.remove()
+	if psi := pkr.other.Load(); psi != nil {
+		p.demote(psi)
+	}
 	return false
 }
 
@@ -328,6 +336,13 @@ func (pkr *palive) canRemove(smap *smapX) bool {
 	}
 	if c.other != nil {
 		other := &c.other.Smap
+		psi := smap.GetProxy(other.Primary.ID)
+		if psi == nil { // joined and got elected while we were isolated
+			psi = &meta.Snode{}
+			psi.Init(other.Primary.ID, apc.Proxy, nil)
+			psi.ControlNet.URL = other.Primary.CtrlURL
+		}
+		pkr.other.Store(psi)
 		nlog.Errorf("%s: not removing nodes: another primary %s, Smap v%d - keeping %s", pkr.p, other.Primary.ID, other.Version, smap.StringEx())
 		return false
 	}
@@ -352,6 +367,7 @@ func (pkr *palive) ping(si *meta.Snode, tout time.Duration, retry bool) (int, er
 	_, status, err := pkr.p.reqHealth(si, tout, nil, smap, retry)
 	if err != nil && si.IsProxy() && isErrPrimaryConflict(err) {
 		nlog.Warningln(pkr.p.String(), si.StringEx(), err, smap.StringEx())
+		pkr.other.Store(si)
 		return status, nil
 	}
 	return status, err
