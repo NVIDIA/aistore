@@ -1519,7 +1519,7 @@ func (t *target) healthCtrlHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if smap.GetProxy(senderID) != nil {
+	if senderID == smap.Primary.ID() {
 		t.keepalive.heardFrom(senderID)
 	}
 }
