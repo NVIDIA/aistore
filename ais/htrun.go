@@ -1842,19 +1842,7 @@ func (h *htrun) bcastHealth(smap *smapX, checkAll bool) (*cos.NodeStateInfo, int
 		nlog.Errorf("%s: cannot execute with invalid %s", h, smap)
 		return nil, 0
 	}
-	c := getMaxCii{
-		h:        h,
-		maxNsti:  &cos.NodeStateInfo{},
-		query:    url.Values{apc.QparamClusterInfo: []string{"true"}},
-		timeout:  cmn.Rom.CplaneOperation(),
-		checkAll: checkAll,
-	}
-	smap.fill(c.maxNsti)
-
-	h._bch(&c, smap, apc.Proxy)
-	if checkAll || (c.cnt < maxVerConfirmations && smap.CountActiveTs() > 0) {
-		h._bch(&c, smap, apc.Target)
-	}
+	c := h.bcastCii(smap, checkAll)
 
 	// log
 	b, err := jsoniter.MarshalIndent(c.maxNsti.Smap, "", "    ")
@@ -1863,6 +1851,24 @@ func (h *htrun) bcastHealth(smap *smapX, checkAll bool) (*cos.NodeStateInfo, int
 	nlog.Infoln("flags:", c.maxNsti.Flags.String())
 
 	return c.maxNsti, c.cnt
+}
+
+func (h *htrun) bcastCii(smap *smapX, checkAll bool) *getMaxCii {
+	c := &getMaxCii{
+		h:        h,
+		maxNsti:  &cos.NodeStateInfo{},
+		query:    url.Values{apc.QparamClusterInfo: []string{"true"}},
+		timeout:  cmn.Rom.CplaneOperation(),
+		checkAll: checkAll,
+	}
+	smap.fill(c.maxNsti)
+
+	h._bch(c, smap, apc.Proxy)
+	if checkAll || (c.cnt < maxVerConfirmations && smap.CountActiveTs() > 0) {
+		h._bch(c, smap, apc.Target)
+	}
+
+	return c
 }
 
 func (h *htrun) _bch(c *getMaxCii, smap *smapX, nodeTy string) {

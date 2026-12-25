@@ -185,11 +185,13 @@ func TestKeepaliveRemoveReplaced(t *testing.T) {
 			p.owner.smap.smap.Store(smap)
 
 			pkr := &palive{p: p}
+			pkr.hb = newHB(time.Hour)
+			pkr.retryStop = cos.NewStopCh()
 			pkr.openCh(smap.Count())
 			pkr.toRemoveCh <- probed
 
 			var (
-				ctx   = &smapModifier{}
+				ctx   = &smapModifier{smap: smap}
 				clone = smap.clone()
 				err   = pkr._pre(ctx, clone)
 			)
@@ -203,6 +205,158 @@ func TestKeepaliveRemoveReplaced(t *testing.T) {
 				tassert.Fatalf(t, clone.GetTarget(plT1) != nil, "expected %s kept", plT1)
 			}
 			tassert.Fatalf(t, clone.GetTarget(plT2) != nil, "expected %s kept", plT2)
+		})
+	}
+}
+
+// two proxies and three targets: three missing peers could tie, four could win - keep Smap either way
+func TestKeepaliveCanRemove(t *testing.T) {
+	p := newTestProxy(t, false)
+	smap := p.owner.smap.get().clone()
+	smap.UUID = cos.GenUUID()
+	peer := newSnode("candidate", apc.Proxy)
+	smap.addProxy(peer)
+	for _, id := range []string{plT1, plT2, "third"} {
+		smap.addTarget(newSnode(id, apc.Target))
+	}
+
+	// a still higher version naming us must not mask the competing primary
+	var local cos.NodeStateInfo
+	smap.fill(&local)
+	other := local
+	other.Smap.Primary.ID = peer.ID()
+	other.Smap.Version++
+	local.Smap.Version += 2
+	voting := local
+	voting.Flags = cos.VoteInProgress
+
+	serve := func(reply *cos.NodeStateInfo, before func()) meta.NetInfo {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get(apc.QparamClusterInfo) != "true" {
+				t.Errorf("expected cluster info, got %s", r.URL)
+			}
+			if before != nil {
+				before()
+			}
+			_, _ = w.Write(cos.MustMarshal(reply))
+		}))
+		t.Cleanup(srv.Close)
+		host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+		tassert.CheckFatal(t, err)
+		var ni meta.NetInfo
+		ni.Init("http", host, port)
+		if reply == nil {
+			srv.Close()
+		}
+		return ni
+	}
+	up, elected, votingPeer, down := serve(&local, nil), serve(&other, nil), serve(&voting, nil), serve(nil, nil)
+	smap.GetTarget(plT2).ControlNet, smap.GetTarget("third").ControlNet = down, down
+	pkr := &palive{p: p}
+	pkr.keepalive.init(pkr, mock.NewStatsTracker(), nil, "palive", time.Hour)
+	p.keepalive = pkr
+
+	for _, test := range []struct {
+		name          string
+		proxy, target meta.NetInfo
+		allow         bool
+	}{
+		{"isolated", down, down, false},
+		{"tie", down, up, false},
+		{"minority", up, up, true},
+		{"newer primary", elected, up, false},
+		{"voting", down, votingPeer, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pkr.hb = newHB(time.Hour)
+			m := smap.clone()
+			m.GetProxy(peer.ID()).ControlNet = test.proxy
+			m.GetTarget(plT1).ControlNet = test.target
+			p.owner.smap.put(m)
+			tassert.Fatalf(t, pkr.canRemove(m) == test.allow, "expected canRemove=%t", test.allow)
+		})
+	}
+
+	t.Run("no candidate", func(t *testing.T) {
+		m := smap.clone()
+		m.GetProxy(peer.ID()).Flags = meta.SnodeNonElectable
+		p.owner.smap.put(m)
+		tassert.Fatalf(t, pkr.canRemove(m), "no other electable proxy")
+	})
+	t.Run("replied during discovery", func(t *testing.T) {
+		m := smap.clone()
+		m.GetProxy(peer.ID()).ControlNet = down
+		m.GetTarget(plT1).ControlNet = up
+		m.GetTarget("third").ControlNet = up
+		p.owner.smap.put(m)
+		pkr.hb = newHB(time.Hour)
+		pkr.openCh(m.Count())
+		pkr.toRemoveCh <- m.GetTarget(plT1)
+		pkr.toRemoveCh <- m.GetTarget(plT2)
+		tassert.Fatalf(t, pkr.canRemove(m), "expected removal allowed")
+		clone := m.clone()
+		tassert.CheckFatal(t, pkr._pre(&smapModifier{smap: m}, clone))
+		tassert.Fatalf(t, clone.GetTarget(plT1) != nil && clone.GetTarget(plT2) == nil, "removed wrong target")
+	})
+	t.Run("handoff during discovery", func(t *testing.T) {
+		m := smap.clone()
+		m.GetProxy(peer.ID()).ControlNet = down
+		m.GetTarget(plT1).ControlNet = serve(&local, func() {
+			next := m.clone()
+			next.Primary = next.GetProxy(peer.ID())
+			p.owner.smap.smap.Store(next)
+		})
+		p.owner.smap.put(m)
+		pkr.openCh(m.Count())
+		pkr.toRemoveCh <- m.GetTarget(plT2)
+		pkr.remove()
+		current := p.owner.smap.get()
+		tassert.Fatalf(t, current != m && current.GetTarget(plT2) != nil && len(pkr.toRemoveCh) == 0, "stale removal")
+	})
+
+	// exercise remove through Smap publication, including a concurrent change during discovery
+	cfg := cmn.GCO.Clone()
+	cfg.ConfigDir = t.TempDir()
+	p.owner.smap = newSmapOwner(cfg, false)
+	p.owner.bmd = newBMDOwnerPrx(cfg, &p.pagecache)
+	p.owner.bmd.put(newBucketMD())
+	for _, test := range []struct {
+		name  string
+		flags cos.BitFlags
+	}{
+		{"join during discovery", 0},
+		{"maintenance during discovery", meta.SnodeMaint},
+		{"decommission during discovery", meta.SnodeDecomm},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := smap.clone()
+			m.GetProxy(peer.ID()).ControlNet = up
+			m.GetTarget(plT1).ControlNet = serve(&local, func() {
+				next := m.clone()
+				if test.flags == 0 {
+					next.addTarget(newSnode("joined", apc.Target))
+				} else {
+					next.setNodeFlags(plT2, test.flags)
+				}
+				p.owner.smap.put(next)
+			})
+			p.owner.smap.put(m)
+			p.metasyncer = &metasyncer{p: p, workCh: make(chan revsReq, 1)}
+			pkr.hb = newHB(time.Hour)
+			pkr.openCh(m.Count())
+			pkr.toRemoveCh <- m.GetTarget(plT2)
+			pkr.toRemoveCh <- m.GetTarget("third")
+			pkr.remove()
+
+			current := p.owner.smap.get()
+			tassert.Fatalf(t, current.GetTarget("third") == nil, "expected unreachable active target removed")
+			current._free()
+			if test.flags == 0 {
+				tassert.Fatalf(t, current.GetTarget(plT2) == nil && current.GetTarget("joined") != nil, "join must not prevent removal")
+			} else {
+				si := current.GetTarget(plT2)
+				tassert.Fatalf(t, si != nil && si.Flags.IsSet(test.flags), "expected inactive target kept")
+			}
 		})
 	}
 }

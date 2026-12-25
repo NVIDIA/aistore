@@ -121,7 +121,6 @@ func (c *phealth) ping() {
 }
 
 // two distinct proxies claim to be primary, regardless of Smap versions; return the other one's name
-// TODO: prevent an isolated primary from removing everybody else from its Smap
 func (c *phealth) primaryConflict(smap *smapX) string {
 	if c.r.URL.RawQuery != "" || !cos.IsParseBool(c.r.Header.Get(apc.HdrSenderIsPrimary)) {
 		return ""

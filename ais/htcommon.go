@@ -147,11 +147,14 @@ type (
 	getMaxCii struct {
 		h          *htrun
 		maxNsti    *cos.NodeStateInfo
+		other      *cos.NodeStateInfo // newest Smap > local with a different primary
 		query      url.Values
 		maxConfVer int64
 		timeout    time.Duration
 		mu         sync.Mutex
 		cnt        int
+		cntPrimary int // peers reporting the local primary
+		voting     bool
 		checkAll   bool
 	}
 
@@ -708,6 +711,13 @@ func (c *getMaxCii) do(si *meta.Snode, wg cos.WG, smap *smapX) {
 		}
 	}
 	c.mu.Lock()
+	if nsti.Smap.Primary.ID == smap.Primary.ID() {
+		c.cntPrimary++
+	} else if nsti.Smap.Version > smap.version() && (c.other == nil || nsti.Smap.Version > c.other.Smap.Version) {
+		c.other = nsti
+	}
+	c.voting = c.voting || nsti.Flags.IsSet(cos.VoteInProgress)
+
 	if c.maxNsti.Smap.Version < nsti.Smap.Version {
 		// reset confirmation count if there's any sign of disagreement
 		if c.maxNsti.Smap.Primary.ID != nsti.Smap.Primary.ID || nsti.Flags.IsSet(cos.VoteInProgress) {

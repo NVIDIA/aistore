@@ -289,9 +289,18 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 	if len(pkr.toRemoveCh) == 0 {
 		return false
 	}
+	pkr.remove()
+	return false
+}
 
+// discard this sweep's candidates on every exit, including a concurrent handoff
+func (pkr *palive) remove() {
+	defer pkr.closeCh()
+	if !pkr.canRemove(pkr.p.owner.smap.get()) {
+		return
+	}
 	ctx := &smapModifier{pre: pkr._pre, final: pkr._final}
-	err := p.owner.smap.modify(ctx)
+	err := pkr.p.owner.smap.modify(ctx)
 	if err != nil {
 		if ctx.msg != nil {
 			nlog.Errorln("FATAL:", err)
@@ -299,7 +308,41 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 			nlog.Warningln(err)
 		}
 	}
-	return false
+}
+
+// before removing anybody, ask everybody (including nodes skipped by this sweep)
+// do not remove when:
+// - a vote is in progress or a newer Smap names another primary
+// - a majority of active nodes don't confirm this primary (compare with tallyVotes)
+func (pkr *palive) canRemove(smap *smapX) bool {
+	if !smap.isPrimary(pkr.p.si) {
+		return false
+	}
+	if _, err := smap.HrwProxy(pkr.p.SID()); err != nil {
+		return true // no other proxy to elect
+	}
+	c := pkr.p.bcastCii(smap, true /*checkAll*/)
+	if c.voting {
+		nlog.Warningln(pkr.p, "vote in progress, keeping", smap.StringEx())
+		return false
+	}
+	if c.other != nil {
+		other := &c.other.Smap
+		nlog.Errorf("%s: not removing nodes: another primary %s, Smap v%d - keeping %s", pkr.p, other.Primary.ID, other.Version, smap.StringEx())
+		return false
+	}
+
+	// decide
+	var (
+		total        = smap.CountActivePs() + smap.CountActiveTs()
+		lost         = total - 1 - c.cntPrimary
+		lostMajority = 2*lost > total // the candidate doesn't vote: require a one-vote margin
+	)
+	if lostMajority {
+		nlog.Errorf("%s: not removing nodes: %d out of %d don't confirm this primary - keeping %s", pkr.p, lost, total, smap.StringEx())
+		return false
+	}
+	return true
 }
 
 // a proxy disputing our role is alive, including on the last retry
@@ -375,9 +418,12 @@ func (pkr *palive) closeCh() {
 
 // after keepalive retries fail, remove only the node incarnations we probed
 func (pkr *palive) _pre(ctx *smapModifier, clone *smapX) error {
-	ctx.smap = pkr.p.owner.smap.get()
+	// recheck under the Smap lock after discovery (nodes may keep joining)
 	if !ctx.smap.isPrimary(pkr.p.si) {
 		return newErrNotPrimary(pkr.p.si, ctx.smap)
+	}
+	if pkr.p.settingNewPrimary.Load() || pkr.retryStop.Stopped() {
+		return fmt.Errorf("%s: interrupted, keeping %s", pkr.p, ctx.smap.StringEx())
 	}
 
 	var (
@@ -386,39 +432,33 @@ func (pkr *palive) _pre(ctx *smapModifier, clone *smapX) error {
 	)
 	sb.Grow(96)
 	sb.WriteString("keepalive: removing [")
-loop:
-	for {
-		select {
-		case probed := <-pkr.toRemoveCh:
-			sid := probed.ID()
-			// a re-registration may have replaced the node during retries
-			if si := clone.GetNode(sid); si != nil && (!si.EqNetID(probed) || !si.SameIncarnation(probed)) {
-				continue
-			}
-			sb.WriteString(" [")
-			switch {
-			case clone.GetProxy(sid) != nil:
-				clone.delProxy(sid)
-				clone.staffIC()
-				sb.WriteString(apc.Proxy)
-				cnt++
-			case clone.GetTarget(sid) != nil:
-				clone.delTarget(sid)
-				sb.WriteString(apc.Target)
-				cnt++
-			default:
-				sb.WriteString(unknownDaemonID) // (unlikely)
-				nlog.Warningf("node %s not present in the %s (old %s)", sid, clone, ctx.smap)
-			}
-			sb.WriteUint8(':')
-			sb.WriteString(sid)
-			sb.WriteString("] ")
-
-			// Remove reverse proxy entry for the node.
-			pkr.p.rproxy.nodes.Delete(sid)
-		default:
-			break loop
+	for range len(pkr.toRemoveCh) { // no more senders
+		probed := <-pkr.toRemoveCh
+		sid := probed.ID()
+		// may have replied to the discovery broadcast or checked in since the last retry
+		if !pkr.timeToPing(sid) {
+			continue
 		}
+		// the node may have entered maintenance or re-registered during retries or discovery
+		si := clone.GetActiveNode(sid)
+		if si == nil || !si.EqNetID(probed) || !si.SameIncarnation(probed) {
+			continue
+		}
+		if si.IsProxy() {
+			clone.delProxy(sid)
+			clone.staffIC()
+		} else {
+			clone.delTarget(sid)
+		}
+		cnt++
+		sb.WriteString(" [")
+		sb.WriteString(si.Type())
+		sb.WriteUint8(':')
+		sb.WriteString(sid)
+		sb.WriteString("] ")
+
+		// Remove reverse proxy entry for the node.
+		pkr.p.rproxy.nodes.Delete(sid)
 	}
 	sb.WriteUint8(']')
 	metaction := sb.String()
@@ -468,8 +508,7 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 
 			if i >= kaNumRetries {
 				debug.Assert(i == kaNumRetries)
-				nlog.Errorln("slow-kalive failure after", i, "attempts - removing", si.StringEx(),
-					"from", smap.StringEx())
+				nlog.Errorln("slow-kalive failure after", i, "attempts for", si.StringEx(), smap.StringEx())
 				return false, false
 			}
 
@@ -666,7 +705,6 @@ func (k *keepalive) do(smap *smapX, si *meta.Snode, config *cmn.Config) (stopped
 				return true
 			}
 			err = fmt.Errorf("%s: unexpected response from %s: %w(%d)", sname, pname, err, status)
-			debug.AssertNoErr(err)
 			nlog.Warningln(err)
 		case <-k.retryStop.Listen():
 			return false // interrupted locally, no election
