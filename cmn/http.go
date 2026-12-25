@@ -286,8 +286,10 @@ func CheckResp(resp *http.Response, method, path string) error {
 	if resp.StatusCode < http.StatusBadRequest {
 		return nil
 	}
+
+	var b []byte
 	if method == http.MethodHead {
-		// "A response to a HEAD method should not have a body."
+		// Content-Length may describe the corresponding GET, even on error
 		if msg := resp.Header.Get(apc.HdrError); msg != "" {
 			if herr := Str2HTTPErr(msg); herr != nil {
 				debug.Assert(herr.Status == resp.StatusCode, "herr status: ", herr.Status, " vs resp status: ", resp.StatusCode)
@@ -302,9 +304,10 @@ func CheckResp(resp *http.Response, method, path string) error {
 				URLPath:  path,
 			}
 		}
+	} else {
+		b, _ = ReadAllN(resp.Body, resp.ContentLength)
 	}
 
-	b, _ := ReadAllN(resp.Body, resp.ContentLength)
 	if len(b) == 0 {
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			msg := fmt.Sprintf("[%s]: starting up, please try again later...", http.StatusText(http.StatusServiceUnavailable))

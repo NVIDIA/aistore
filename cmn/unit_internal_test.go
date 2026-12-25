@@ -611,6 +611,27 @@ func TestReadAllNBoundedPrealloc(t *testing.T) {
 	}
 }
 
+// HEAD may report the corresponding GET length even on error
+func TestCheckRespHead(t *testing.T) {
+	const path = "/LICENSE"
+	resp := &http.Response{
+		StatusCode:    http.StatusNotFound,
+		Header:        make(http.Header),
+		ContentLength: 470,
+		Body:          http.NoBody,
+	}
+	herr := AsErrHTTP(CheckResp(resp, http.MethodHead, path))
+	if herr == nil || herr.Status != resp.StatusCode || herr.Method != http.MethodHead || herr.URLPath != path {
+		t.Fatalf("unexpected HEAD error: %+v", herr)
+	}
+
+	resp.Header.Set(apc.HdrError, "missing object")
+	herr = AsErrHTTP(CheckResp(resp, http.MethodHead, path))
+	if herr == nil || herr.Message != "missing object" || herr.Status != resp.StatusCode {
+		t.Fatalf("expected error from header, got %+v", herr)
+	}
+}
+
 func TestHasSpecialSymbols(t *testing.T) {
 	for c := range 256 {
 		s := "obj" + string([]byte{byte(c)}) + "name"
