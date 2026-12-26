@@ -21,7 +21,7 @@ mkdir -p /var/lib/ais/promote/prm
 for f in {11..15}; do echo "$RANDOM -- $RANDOM" > /var/lib/ais/promote/prm/$f.txt; done
 ais object promote /var/lib/ais/promote/prm ais://$BUCKET
 ais ls ais://$BUCKET --name-only -H
-ais object rm ais://$BUCKET --template "{1..100}.txt" // IGNORE
+ais object rm ais://$BUCKET --template "{1..100}.txt" --wait // IGNORE
 ais ls ais://$BUCKET
 
 rm -rf /var/lib/ais/promote/prm // IGNORE
