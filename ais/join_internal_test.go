@@ -106,6 +106,19 @@ func TestSelfJoinConfirmation(t *testing.T) {
 	}
 }
 
+func TestHeartbeatInterval(t *testing.T) {
+	hb := newHB(time.Hour)
+	hb.HeardFrom("primary", mono.NanoTime()-int64(time.Minute))
+	tassert.Fatalf(t, !hb.TimedOut("primary") && !hb.set(time.Hour), "unexpected initial timeout or change")
+
+	// a vote can check the primary while keepalive refreshes its interval
+	var wg sync.WaitGroup
+	wg.Go(func() { hb.TimedOut("primary") })
+	changed := hb.set(time.Second)
+	wg.Wait()
+	tassert.Fatalf(t, changed && hb.TimedOut("primary"), "expected the shorter timeout to take effect")
+}
+
 func TestKeepaliveConfirmationSnapshot(t *testing.T) {
 	osi := &meta.Snode{}
 	osi.Init("target", apc.Target, nil)

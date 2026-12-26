@@ -84,7 +84,7 @@ type (
 	}
 	heartBeat struct {
 		last     sync.Map
-		interval time.Duration // timeout
+		interval atomic.Int64 // timeout (ns)
 	}
 )
 
@@ -758,7 +758,11 @@ func (k *keepalive) paused() bool { return k.tickerPaused.Load() }
 // heartBeat //
 ///////////////
 
-func newHB(interval time.Duration) *heartBeat { return &heartBeat{interval: interval} }
+func newHB(interval time.Duration) *heartBeat {
+	hb := &heartBeat{}
+	hb.interval.Store(int64(interval))
+	return hb
+}
 
 func (hb *heartBeat) HeardFrom(id string, now int64) int64 {
 	var (
@@ -786,13 +790,11 @@ func (hb *heartBeat) TimedOut(id string) bool {
 	val := v.(*int64)
 	tim := ratomic.LoadInt64(val)
 
-	return mono.Since(tim) > hb.interval
+	return mono.Since(tim) > time.Duration(hb.interval.Load())
 }
 
 func (hb *heartBeat) reg(id string) { hb.last.Store(id, new(int64)) }
 
-func (hb *heartBeat) set(interval time.Duration) (changed bool) {
-	changed = hb.interval != interval
-	hb.interval = interval
-	return
+func (hb *heartBeat) set(interval time.Duration) bool {
+	return hb.interval.Swap(int64(interval)) != int64(interval)
 }

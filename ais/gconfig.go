@@ -173,13 +173,13 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 		return nil, err
 	}
 
+	clone.Version++
+	clone.LastUpdated = time.Now().String()
 	ctx.oldConfig = cmn.GCO.Get()
 	if err := cmn.GCO.Update(&clone.ClusterConfig); err != nil {
 		return nil, err
 	}
 
-	clone.Version++
-	clone.LastUpdated = time.Now().String()
 	clone._sgl = clone._encode(co.immSize)
 	co.immSize = max(co.immSize, clone._sgl.Len())
 	if err = co.persist(clone, nil); err != nil {
