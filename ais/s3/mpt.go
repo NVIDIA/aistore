@@ -130,6 +130,7 @@ func ListParts(manifest *core.Ufest) (parts []types.CompletedPart, ecode int, er
 	for i := range manifest.Count() {
 		c, err := manifest.GetChunk(i + 1)
 		if err != nil {
+			manifest.Unlock()
 			return nil, http.StatusNotFound, err
 		}
 		etag := c.ETag
