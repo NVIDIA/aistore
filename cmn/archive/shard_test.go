@@ -754,6 +754,8 @@ func TestShardBuildIndex_PAXSparse(t *testing.T) {
 			writeTAREntry(t, tw, hdr, int64(len(tc.body)), bytes.NewReader(tc.body))
 			r := randReader(t, 64)
 			writeTAREntry(t, tw, &tar.Header{Name: "regular.txt", Mode: 0o644, ModTime: modTime}, 64, r)
+			// same name again: the first (sparse) member must still win
+			writeTAREntry(t, tw, &tar.Header{Name: name, Mode: 0o644, ModTime: modTime}, 64, randReader(t, 64))
 			if err := tw.Close(); err != nil {
 				t.Fatal(err)
 			}
