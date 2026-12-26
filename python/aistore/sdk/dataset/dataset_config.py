@@ -100,7 +100,7 @@ class DatasetConfig:
             missing_attributes = []
             for cfg in all_attributes:
                 key, data = cfg.get_data_for_entry(filename)
-                if not data:
+                if data is None or (cfg is self.primary_attribute and not data):
                     missing_attributes.append(f"{filename} - {key}")
                 else:
                     item[key] = data

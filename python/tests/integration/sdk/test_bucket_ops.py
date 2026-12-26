@@ -682,6 +682,60 @@ class TestBucketOps(ParallelTestBase):
             dataset_config, skip_missing=False, pattern="dataset", maxcount=10
         )
 
+    @pytest.mark.nonparallel("temporarily writes to fixed local file")
+    def test_write_dataset_falsy_attributes(self):
+        dataset_directory = self.local_test_files.joinpath(DATASET_DIR)
+        dataset_directory.mkdir(exist_ok=True)
+        _create_files(
+            dataset_directory,
+            {
+                "file0.jpg": b"file0",
+                "file0.txt": b"",
+                "file1.jpg": b"file1",
+                "file1.txt": b"box",
+                "file2.jpg": b"file2",
+                "file3.jpg": b"",
+                "file3.txt": b"box",
+            },
+        )
+
+        dataset_config = DatasetConfig(
+            primary_attribute=DataAttribute(
+                path=dataset_directory, name="image", file_type="jpg"
+            ),
+            secondary_attributes=[
+                DataAttribute(path=dataset_directory, name="boxes", file_type="txt"),
+                LabelAttribute(
+                    name="cls", label_identifier=lambda filename: int(filename[-1])
+                ),
+            ],
+        )
+        shards = []
+
+        def post_process(shard_path):
+            self._register_for_post_test_cleanup(names=[shard_path], is_bucket=False)
+            shards.append(shard_path)
+
+        self.bucket.write_dataset(
+            dataset_config, pattern="dataset", maxcount=10, post=post_process
+        )
+
+        self.assertEqual(1, len(shards))
+        samples = {}
+        content = self.bucket.object(shards[0]).get_reader().read_all()
+        with tarfile.open(fileobj=io.BytesIO(content)) as tar:
+            for member in tar:
+                key, attribute = member.name.split(".", 1)
+                samples.setdefault(key, {})[attribute] = tar.extractfile(member).read()
+        # file2 has no "boxes" file and file3 is an empty image: both must still be skipped
+        self.assertCountEqual(
+            [
+                {"image.jpg": b"file0", "boxes.txt": b"", "cls": b"0"},
+                {"image.jpg": b"file1", "boxes.txt": b"box", "cls": b"1"},
+            ],
+            samples.values(),
+        )
+
     def test_list_archive(self):
         """Upload a tar archive and list its directory via ARCH_DIR flag."""
         arch_bck = self._create_bucket(prefix="arch-int")

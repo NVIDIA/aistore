@@ -14,7 +14,8 @@ class LabelAttribute(ConfigAttribute):
 
     Args:
         name (str): The name of the attribute, used as a reference and identifier in the dataset
-        label_identifier (Callable[[str], str]): A function that maps a file name to a label
+        label_identifier (Callable[[str], str]): A function that maps a file name to a label,
+            or to None if the label is missing
     """
 
     def __init__(self, name: str, label_identifier: Callable[[str], str]):
