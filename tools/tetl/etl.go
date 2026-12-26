@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,6 +99,8 @@ var (
 	}
 
 	client = &http.Client{}
+
+	fetched sync.Map // ETL name => immutable spec
 )
 
 var (
@@ -129,6 +132,9 @@ func GetTransformYaml(etlName string, replaceArgs ...string) ([]byte, error) {
 	}
 	if err := validateETLName(etlName); err != nil {
 		return nil, err
+	}
+	if spec, ok := fetched.Load(etlName); ok {
+		return spec.([]byte), nil
 	}
 
 	var (
@@ -174,6 +180,7 @@ func GetTransformYaml(etlName string, replaceArgs ...string) ([]byte, error) {
 		return nil, fmt.Errorf("%s: %s", resp.Status, string(b))
 	}
 
+	fetched.Store(etlName, b)
 	return b, nil
 }
 
