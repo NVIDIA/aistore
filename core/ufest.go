@@ -378,8 +378,11 @@ func (u *Ufest) _add(c *Uchunk) error {
 	// replace ("last wins")
 	dup := &u.chunks[idx]
 	if idx < l && dup.num == c.num {
-		if err := cos.RemoveFile(dup.path); err != nil {
-			return fmt.Errorf("%s: failed to replace chunk [%d, %s]: %v", utag, c.num, dup.path, err)
+		// same path (chunk paths are deterministic): the file already holds the replacement
+		if dup.path != c.path {
+			if err := cos.RemoveFile(dup.path); err != nil {
+				return fmt.Errorf("%s: failed to replace chunk [%d, %s]: %v", utag, c.num, dup.path, err)
+			}
 		}
 		u.size += c.size - dup.size
 		*dup = *c

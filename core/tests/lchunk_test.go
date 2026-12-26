@@ -217,6 +217,23 @@ var _ = Describe("Ufest Core Functionality", func() {
 			Expect(retrievedChunk.Size()).To(Equal(int64(2 * cos.MiB)))
 		})
 
+		It("should keep the replacement chunk file when it reuses the replaced chunk's path", func() {
+			for _, num := range []int{1, 2} {
+				for _, data := range []string{"original", "replacement"} {
+					chunk, err := manifest.NewChunk(num, lom)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(os.MkdirAll(filepath.Dir(chunk.Path()), cos.PermRWXRX)).To(Succeed())
+					Expect(os.WriteFile(chunk.Path(), []byte(data), cos.PermRWR)).To(Succeed())
+					Expect(manifest.Add(chunk, int64(len(data)), int64(num))).To(Succeed())
+				}
+				retrievedChunk, err := manifest.GetChunk(num)
+				Expect(err).NotTo(HaveOccurred())
+				b, err := os.ReadFile(retrievedChunk.Path())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(string(b)).To(Equal("replacement"))
+			}
+		})
+
 		It("should reject chunks with invalid numbers", func() {
 			// Test chunk number exceeding uint16 limit
 			_, err := manifest.NewChunk(70000, lom) // > math.MaxUint16
