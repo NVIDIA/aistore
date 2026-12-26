@@ -151,7 +151,7 @@ func GetTransformYaml(etlName string, replaceArgs ...string) ([]byte, error) {
 					return 0, err
 				}
 				status := resp.StatusCode
-				if status == http.StatusTooManyRequests || status/100 == 5 {
+				if cos.IsTransientStatus(status) {
 					cos.DrainReader(resp.Body)
 					cos.Close(resp.Body)
 					return status, cos.NewRetriableSoftFromStatus(status)

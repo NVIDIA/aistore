@@ -164,11 +164,38 @@ func TestDownloadRejectedHandoffStopsThrottler(t *testing.T) {
 
 type retryTransport struct {
 	status, calls int
+	failures      int // respond OK afterwards, if specified
 }
 
 func (tr *retryTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	tr.calls++
-	return &http.Response{StatusCode: tr.status, Body: http.NoBody}, nil
+	status := tr.status
+	if tr.failures > 0 && tr.calls > tr.failures {
+		status = http.StatusOK
+	}
+	return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+}
+
+func TestHeadLinkRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prev := g.clientH
+		defer func() { g.clientH = prev }()
+		for _, test := range []struct {
+			tr    retryTransport
+			calls int
+			ok    bool
+		}{
+			{retryTransport{status: 503, failures: 2}, 3, true},
+			{retryTransport{status: 429}, retryCnt, false},
+			{retryTransport{status: 404}, 1, false},
+		} {
+			g.clientH = &http.Client{Transport: &test.tr}
+			resp, err := headLink("http://example.org/object") //nolint:bodyclose // http.NoBody
+			if (err == nil) != test.ok || (resp != nil) != test.ok || test.tr.calls != test.calls {
+				t.Fatalf("%d: calls %d, err %v", test.tr.status, test.tr.calls, err)
+			}
+		}
+	})
 }
 
 func TestDownloadLocalBackoff(t *testing.T) {

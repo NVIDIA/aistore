@@ -18,6 +18,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -243,7 +244,25 @@ func parseGoogleCksumHeader(hdr []string) cos.StrKVs {
 	return cksums
 }
 
+func backoff(i int) time.Duration {
+	return cos.Jitter(min(cos.PollSleepMedium<<i, time.Second), mono.NanoTime())
+}
+
+// with retries, same as downloadLocal
 func headLink(link string) (resp *http.Response, err error) {
+	for i := range retryCnt {
+		if resp, err = _headLink(link); err == nil {
+			break
+		}
+		if herr := cmn.AsErrHTTP(err); herr == nil || !cos.IsTransientStatus(herr.Status) || i+1 == retryCnt {
+			break
+		}
+		time.Sleep(backoff(i))
+	}
+	return resp, err
+}
+
+func _headLink(link string) (resp *http.Response, err error) {
 	var (
 		req         *http.Request
 		ctx, cancel = context.WithTimeout(context.Background(), headReqTimeout)

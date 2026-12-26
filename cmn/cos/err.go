@@ -142,6 +142,11 @@ func NewRetriableSoftFromStatus(status int) error {
 	return fmt.Errorf("%d %s: %w", status, http.StatusText(status), ErrRetriableSoft)
 }
 
+// throttling or temporarily unavailable: worth retrying
+func IsTransientStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+}
+
 // ErrAlreadyExists
 
 func NewErrAlreadyExists(where fmt.Stringer, what string) *ErrAlreadyExists {

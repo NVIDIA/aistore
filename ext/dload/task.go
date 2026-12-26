@@ -16,7 +16,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/ext/etl"
@@ -200,12 +199,11 @@ func (task *singleTask) downloadLocal(lom *core.LOM) (err error) {
 			if _, exists := terminalStatuses[herr.Status]; exists {
 				return err // nothing we can do
 			}
-			if i+1 < retryCnt && (herr.Status == http.StatusTooManyRequests || herr.Status/100 == 5) {
-				sleep := min(cos.PollSleepMedium<<i, time.Second)
+			if i+1 < retryCnt && cos.IsTransientStatus(herr.Status) {
 				select {
 				case <-task.downloadCtx.Done():
 					return task.downloadCtx.Err()
-				case <-time.After(cos.Jitter(sleep, mono.NanoTime())):
+				case <-time.After(backoff(i)):
 				}
 			}
 		} else {
