@@ -6,13 +6,17 @@
 package dload
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/kvdb"
+	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/hk"
 )
 
@@ -152,4 +156,59 @@ func TestDownloadRejectedHandoffStopsThrottler(t *testing.T) {
 	default:
 		t.Fatal("rejected handoff left the job's throttler running")
 	}
+}
+
+//
+// task ---------------------------------------------------------------------
+//
+
+type retryTransport struct {
+	status, calls int
+}
+
+func (tr *retryTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	tr.calls++
+	return &http.Response{StatusCode: tr.status, Body: http.NoBody}, nil
+}
+
+func TestDownloadLocalBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prev := g.clientH
+		defer func() { g.clientH = prev }()
+		tr := &retryTransport{}
+		g.clientH = &http.Client{Transport: tr}
+		job := &singleDlJob{}
+		job.bck = meta.NewBck("test", apc.AIS, cmn.NsGlobal)
+		job.timeout = time.Minute
+		task := &singleTask{job: job, obj: dlObj{link: "http://example.org/object"}}
+		task.init()
+		defer task.cancel()
+
+		// 250ms, 500ms, then seven 1s waits, all with jitter
+		for _, status := range []int{429, 503} {
+			*tr = retryTransport{status: status}
+			start := time.Now()
+			err := task.downloadLocal(nil)
+			herr := cmn.AsErrHTTP(err)
+			if herr == nil || herr.Status != status || tr.calls != retryCnt {
+				t.Fatalf("%d: calls %d, err %v", status, tr.calls, err)
+			}
+			if d := time.Since(start); d < 7500*time.Millisecond || d > 8*time.Second {
+				t.Fatalf("%d: unexpected total backoff %v", status, d)
+			}
+		}
+
+		*tr = retryTransport{status: 404}
+		if err := task.downloadLocal(nil); err == nil || tr.calls != 1 {
+			t.Fatalf("404: calls %d, err %v", tr.calls, err)
+		}
+
+		*tr = retryTransport{status: 503}
+		start := time.Now()
+		time.AfterFunc(time.Millisecond, task.cancel)
+		err := task.downloadLocal(nil)
+		if !errors.Is(err, context.Canceled) || tr.calls != 1 || time.Since(start) != time.Millisecond {
+			t.Fatalf("cancel: calls %d, elapsed %v, err %v", tr.calls, time.Since(start), err)
+		}
+	})
 }
