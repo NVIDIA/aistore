@@ -265,6 +265,8 @@ func TestMultiStream(t *testing.T) {
 }
 
 func TestMultipleNetworks(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+
 	totalRecv, recvFunc := makeRecvFunc(t)
 
 	streams := make([]*transport.Stream, 0, 10)
@@ -300,10 +302,7 @@ func TestMultipleNetworks(t *testing.T) {
 }
 
 func TestSendCallback(t *testing.T) {
-	objectCnt := 10000
-	if testing.Short() {
-		objectCnt = 1000
-	}
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
 
 	ts := httptest.NewServer(objmux)
 	defer ts.Close()
@@ -320,7 +319,7 @@ func TestSendCallback(t *testing.T) {
 	var (
 		totalSend int64
 		mu        sync.Mutex
-		posted    = make([]*randReader, objectCnt)
+		posted    = make([]*randReader, 10000)
 	)
 	random := newRand(mono.NanoTime())
 	for idx := range posted {
@@ -391,6 +390,8 @@ func TestFinNoExtraRequest(t *testing.T) {
 // - fail the object on both sides: send completion and receive error, nothing received
 // - terminate the stream and fail queued objects
 func TestSendSizeMismatch(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+
 	for _, tc := range []struct {
 		name    string
 		delta   int
@@ -580,6 +581,8 @@ func receive10G(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 }
 
 func TestCompressedOne(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+
 	trname := "cmpr-one"
 	config := cmn.GCO.BeginUpdate()
 	config.Transport.LZ4BlockMaxSize = 256 * cos.KiB
@@ -606,11 +609,8 @@ func TestCompressedOne(t *testing.T) {
 	buf := slab.Alloc()
 	_, _ = cryptorand.Read(buf)
 	hdr := genStaticHeader(random)
-	size, prevsize, num, numhdr, numGs := int64(0), int64(0), 0, 0, int64(16)
-	if testing.Short() {
-		numGs = 2
-	}
-	for size < cos.GiB*numGs {
+	size, prevsize, num, numhdr := int64(0), int64(0), 0, 0
+	for size < 16*cos.GiB {
 		if num%7 == 0 { // header-only
 			hdr.ObjAttrs.Size = 0
 			stream.Send(&transport.Obj{Hdr: hdr})
@@ -747,12 +747,8 @@ func streamWriteUntil(t *testing.T, ii int, wg *sync.WaitGroup, ts *httptest.Ser
 
 	random := newRand(mono.NanoTime())
 	size, num, prevsize := int64(0), 0, int64(0)
-	runFor := duration
-	if testing.Short() {
-		runFor = 10 * time.Second
-	}
 	var randReader *randReader
-	for time.Since(now) < runFor {
+	for time.Since(now) < duration {
 		obj := transport.AllocSend()
 		obj.Hdr, randReader = makeRandReader(random, usePDU)
 		obj.Reader = randReader
