@@ -580,7 +580,7 @@ func (p *proxy) _syncFinal(ctx *smapModifier, clone *smapX) {
 		actMsgExt.UUID = ctx.rmdCtx.rebID
 		pairs = append(pairs, revsPair{ctx.rmdCtx.cur, actMsgExt})
 	}
-	debug.Assert(clone._sgl != nil)
+	debug.Assert(len(clone.encoded) != 0)
 
 	config, err := p.ensureConfigURLs()
 	if err != nil {

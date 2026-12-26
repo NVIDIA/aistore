@@ -72,6 +72,22 @@ func makeStaticStruct() (ts testStruct) {
 	return
 }
 
+func TestEncodeBytes(t *testing.T) {
+	// force growth beyond a single slab and backfill at both checksum offsets
+	data := trand.String(2 * memsys.MaxPageSlabSize)
+	for _, opts := range []jsp.Options{jsp.Plain(), {Checksum: true}, jsp.CksumSign(1), jsp.CCSign(1)} {
+		sgl := memsys.PageMM().NewSGL(0)
+		tassert.CheckFatal(t, jsp.Encode(sgl, data, opts))
+		want := sgl.ReadAll()
+		sgl.Free()
+		for _, size := range []int{0, len(want)} {
+			got, err := jsp.EncodeBytes(data, opts, size)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, bytes.Equal(got, want), "different encoding for %+v, size %d", opts, size)
+		}
+	}
+}
+
 func TestDecodeAndEncode(t *testing.T) {
 	tests := []struct {
 		name string

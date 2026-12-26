@@ -21,7 +21,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
 
 	onexxh "github.com/OneOfOne/xxhash"
@@ -233,7 +232,6 @@ func (t *tokenList) version() int64    { return t.Version } // no versioning: re
 func (*tokenList) uuid() string        { return "" }        // TODO: add
 func (t *tokenList) marshal() []byte   { return cos.MustMarshal(t) }
 func (t *tokenList) jit(_ *proxy) revs { return t }
-func (*tokenList) sgl() *memsys.SGL    { return nil }
 func (t *tokenList) String() string    { return fmt.Sprintf("TokenList v%d", t.Version) }
 
 //

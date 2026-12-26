@@ -20,12 +20,9 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/fs"
-	"github.com/NVIDIA/aistore/memsys"
 )
 
 const etlMDCopies = 2 // local copies
-
-var etlMDImmSize int64
 
 type (
 	etlMD struct {
@@ -73,16 +70,10 @@ func (*etlMD) tag() string       { return revsEtlMDTag }
 func (e *etlMD) version() int64  { return e.Version }
 func (*etlMD) uuid() string      { return "" } // TODO: add
 func (*etlMD) jit(p *proxy) revs { return p.owner.etl.get() }
-func (*etlMD) sgl() *memsys.SGL  { return nil }
 
-// always remarshal (TODO: unify and optimize across all cluster-level metadata types)
 func (e *etlMD) marshal() []byte {
-	sgl := memsys.PageMM().NewSGL(etlMDImmSize)
-	err := jsp.Encode(sgl, e, jsp.CCSign(cmn.MetaverEtlMD))
-	debug.AssertNoErr(err)
-	etlMDImmSize = max(etlMDImmSize, sgl.Len())
-	b := sgl.ReadAll() // TODO: optimize
-	sgl.Free()
+	b, err := jsp.EncodeBytes(e, e.JspOpts(), 0)
+	cos.AssertNoErr(err)
 	return b
 }
 
@@ -224,7 +215,7 @@ func (*etlMDOwnerTgt) persist(clone *etlMD, payload msPayload) (err error) {
 	if b == nil {
 		b = clone.marshal()
 	}
-	cnt, availCnt := fs.PersistOnMpaths(fname.Emd, "" /*backup*/, clone, etlMDCopies, b, nil /*sgl*/)
+	cnt, availCnt := fs.PersistOnMpaths(fname.Emd, "" /*backup*/, clone, etlMDCopies, b)
 	if cnt > 0 {
 		return
 	}

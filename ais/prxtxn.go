@@ -1186,7 +1186,7 @@ func (p *proxy) bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 
 // after a bucket change, metasync the BMD and any RMD prepared for a placement change
 func (p *proxy) bmodSync(ctx *bmdModifier, clone *bucketMD) {
-	debug.Assert(clone._sgl != nil)
+	debug.Assert(len(clone.encoded) != 0)
 	msg := p.newAmsg(ctx.msg, clone, ctx.txnID)
 	pairs := []revsPair{{clone, msg}}
 	if ctx.rmdCtx != nil {

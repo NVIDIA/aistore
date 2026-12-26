@@ -363,7 +363,6 @@ func TestKeepaliveCanRemove(t *testing.T) {
 
 			current := p.owner.smap.get()
 			tassert.Fatalf(t, current.GetTarget("third") == nil, "expected unreachable active target removed")
-			current._free()
 			if test.flags == 0 {
 				tassert.Fatalf(t, current.GetTarget(plT2) == nil && current.GetTarget("joined") != nil, "join must not prevent removal")
 			} else {
@@ -1463,7 +1462,6 @@ func TestPublishSoftVersions(t *testing.T) {
 		t.Fatal("lost published versions on restart")
 	}
 	payload := msPayload{revsSmapTag: cur.marshal()}
-	defer cur._free()
 	wire, _, err := p.extractSmap(payload, "test", true)
 	if err != nil || wire.SoftVersion != loaded.SoftVersion || wire.Primary.SoftVersion != cmn.VersionAIStore ||
 		wire.GetProxy(other.ID()).SoftVersion != "5.3.rc2" || wire.GetTarget(plT2).SoftVersion != "5.3.rc1" {
@@ -2115,7 +2113,6 @@ func TestCopyDstBpropsLock(t *testing.T) {
 	if err != nil || exists || src.IsAIS() || !dst.IsAIS() {
 		t.Fatalf("expected a new destination with inherited defaults: %v, %v", exists, err)
 	}
-	bo.get()._sgl.Free()
 	if !bo.locked {
 		t.Fatal("Smap unlocked while creating destination")
 	}

@@ -26,22 +26,45 @@ const (
 	lz4BufferSize = lz4.Block64Kb
 )
 
+// append while encoding, then backfill the reserved checksum
+type buffer []byte
+
+func (b *buffer) Write(p []byte) (int, error) {
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func (b *buffer) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(len(*b)-len(p)) {
+		return 0, io.ErrShortWrite
+	}
+	return copy((*b)[off:], p), nil
+}
+
+// encode directly into a byte slice with the given initial capacity
+func EncodeBytes(v any, opts Options, size int) ([]byte, error) {
+	b := make(buffer, 0, size)
+	if err := Encode(&b, v, opts); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 func Encode(ws cos.WriterAt, v any, opts Options) error {
 	var (
-		zw  *lz4.Writer
-		h   hash.Hash
-		w   io.Writer = ws
-		off int
+		zw     *lz4.Writer
+		h      hash.Hash
+		w      io.Writer = ws
+		prefix []byte
+		off    int
 	)
 	//
 	// 1. header
 	//
 	if opts.Signature {
-		var (
-			prefix [prefLen]byte
-			flags  uint32
-		)
-		copy(prefix[:], signature) // [ 0 - 63 ]
+		var flags uint32
+		prefix = make([]byte, prefLen, prefLen+cos.SizeXXHash64)
+		copy(prefix, signature) // [ 0 - 63 ]
 		l := len(signature)
 		debug.Assert(l < cos.SizeofI64)
 		prefix[l] = Metaver // current jsp version
@@ -58,15 +81,13 @@ func Encode(ws cos.WriterAt, v any, opts Options) error {
 		}
 		binary.BigEndian.PutUint32(prefix[off:], flags)
 		off += cos.SizeofI32
-
-		if _, err := w.Write(prefix[:]); err != nil {
-			return err
-		}
 		debug.Assert(off == prefLen)
 	}
 	if opts.Checksum {
-		var cksum [cos.SizeXXHash64]byte
-		if _, err := w.Write(cksum[:]); err != nil { // reserve for checksum
+		prefix = append(prefix, make([]byte, cos.SizeXXHash64)...) // reserve for checksum
+	}
+	if len(prefix) != 0 {
+		if _, err := w.Write(prefix); err != nil {
 			return err
 		}
 	}
@@ -107,7 +128,7 @@ func Encode(ws cos.WriterAt, v any, opts Options) error {
 	// 3. checksum
 	//
 	if opts.Checksum {
-		if _, err := ws.WriteAt(h.Sum(nil), int64(off)); err != nil {
+		if _, err := ws.WriteAt(h.Sum(prefix[off:off]), int64(off)); err != nil {
 			return err
 		}
 	}

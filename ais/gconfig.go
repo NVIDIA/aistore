@@ -17,21 +17,19 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/jsp"
 	"github.com/NVIDIA/aistore/cmn/nlog"
-	"github.com/NVIDIA/aistore/memsys"
 )
 
 type (
 	globalConfig struct {
-		_sgl *memsys.SGL
+		encoded []byte // immutable JSP encoding
 		cmn.ClusterConfig
 	}
 	configOwner struct {
 		globalFpath    string
-		immSize        int64
+		immSize        int
 		diskRLOnDemand atomic.Bool // persisted global config, before daemon overrides
 		sync.Mutex
 	}
@@ -59,26 +57,19 @@ func (config *globalConfig) version() int64 { return config.Version }
 func (config *globalConfig) uuid() string   { return config.UUID }
 func (*globalConfig) jit(p *proxy) revs     { g, _ := p.owner.config.get(); return g }
 
-func (config *globalConfig) sgl() *memsys.SGL {
-	if config._sgl.IsNil() {
-		return nil
-	}
-	return config._sgl
-}
-
 func (config *globalConfig) marshal() []byte {
-	config._sgl = config._encode(0)
-	return config._sgl.Bytes()
+	if config.encoded != nil {
+		return config.encoded
+	}
+	b, err := config._encode(0)
+	cos.AssertNoErr(err)
+	return b
 }
 
-func (config *globalConfig) _encode(immSize int64) (sgl *memsys.SGL) {
+func (config *globalConfig) _encode(immSize int) ([]byte, error) {
 	sparse := *config
 	sparse.ClusterConfig.PruneOmittables()
-
-	sgl = memsys.PageMM().NewSGL(immSize)
-	err := jsp.Encode(sgl, &sparse, config.JspOpts())
-	debug.AssertNoErr(err)
-	return
+	return jsp.EncodeBytes(&sparse, config.JspOpts(), immSize)
 }
 
 // Invariant: cluster config is sparse at rest and on the wire (see PruneOmittables),
@@ -180,11 +171,11 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 		return nil, err
 	}
 
-	clone._sgl = clone._encode(co.immSize)
-	co.immSize = max(co.immSize, clone._sgl.Len())
+	clone.encoded, err = clone._encode(co.immSize)
+	if err != nil {
+		return nil, err
+	}
 	if err = co.persist(clone, nil); err != nil {
-		clone._sgl.Free()
-		clone._sgl = nil
 		return nil, cmn.NewErrFailedTo(nil, "persist", clone, err)
 	}
 	return clone, nil
@@ -221,13 +212,15 @@ func (co *configOwner) persist(clone *globalConfig, payload msPayload) (err erro
 		return nil
 	}
 
-	sgl := clone._sgl
-	if sgl == nil {
-		sgl = clone._encode(co.immSize)
-		co.immSize = max(co.immSize, sgl.Len())
-		defer sgl.Free()
+	b := clone.encoded
+	if b == nil {
+		b, err = clone._encode(co.immSize)
+		if err != nil {
+			return err
+		}
 	}
-	return jsp.SaveMeta(co.globalFpath, clone, sgl)
+	co.immSize = min(cap(b), 2*len(b))
+	return jsp.SaveMeta(co.globalFpath, clone, cos.NewBuffer(b))
 }
 
 func (*configOwner) persistBytes(payload msPayload, globalFpath string) (done bool) {

@@ -555,6 +555,37 @@ func TestDpqVersionUploadID(t *testing.T) {
 // metasync -----------------------------------------------------------------------
 //
 
+func TestMetasyncReelection(t *testing.T) {
+	bo := &bmdOwnerPrx{fpath: filepath.Join(t.TempDir(), "bmd"), pgc: &pgc{}}
+	bmd := newBucketMD()
+	bmd.UUID, bmd.Version = cos.GenUUID(), 1
+	tassert.CheckFatal(t, bo.putPersist(bmd, nil))
+	disk, err := os.ReadFile(bo.fpath)
+	tassert.CheckFatal(t, err)
+
+	y := newMetasyncer(nil)
+	first := y.encode(revsBMDTag, bmd)
+	tassert.Fatalf(t, bytes.Equal(first, disk), "persisted and sent BMD differ")
+
+	// same BMD survives demotion and re-election, with Smap sent first
+	clear(y.lastSynced)
+	m := newSmap()
+	m.UUID, m.Version = bmd.UUID, 101
+	y.encode(revsSmapTag, m)
+	next := y.encode(revsBMDTag, bmd)
+	tassert.Fatalf(t, bytes.Equal(next, disk) && &next[0] == &first[0], "lost cached BMD")
+
+	// cloning must drop the encoding even before the version changes
+	clone := bmd.clone()
+	clone.UUID = cos.GenUUID()
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = clone.clone() })
+	body := y.encode(revsBMDTag, clone)
+	wg.Wait()
+	tassert.Fatalf(t, !bytes.Equal(body, disk) && clone.encoded == nil, "stale or mutated clone")
+	tassert.Fatalf(t, &y.encode(revsBMDTag, clone)[0] == &body[0], "re-encoded unchanged BMD")
+}
+
 func TestMetasyncProxyRejectsMissingIntraHeaders(t *testing.T) {
 	p := &proxy{}
 	p.si = newSnode("p1", apc.Proxy)
@@ -583,13 +614,12 @@ func TestExtractConfigHydratesSparse(t *testing.T) {
 	src.UUID = current.UUID
 	tassert.CheckFatal(t, src.ClusterConfig.HydrateOmittables())
 
-	sgl := src._encode(0)
-	defer sgl.Free()
+	b := src.marshal()
 
 	// Verify that _encode actually produced the representation that caused the
 	// regression: default-omittable sections are absent on the wire.
 	var sparse globalConfig
-	_, err := jsp.Decode(bytes.NewReader(sgl.Bytes()), &sparse, sparse.JspOpts(), "sparse config test")
+	_, err := jsp.Decode(bytes.NewReader(b), &sparse, sparse.JspOpts(), "sparse config test")
 	tassert.CheckFatal(t, err)
 
 	tassert.Fatalf(t,
@@ -607,7 +637,7 @@ func TestExtractConfigHydratesSparse(t *testing.T) {
 		sparse.LRU, sparse.FSHC, sparse.Keepalive, sparse.Rebalance)
 
 	// Exercise the real metasync receive boundary, not HydrateOmittables directly.
-	payload := msPayload{revsConfTag: sgl.Bytes()}
+	payload := msPayload{revsConfTag: b}
 	got, _, err := (&htrun{}).extractConfig(payload, "test")
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, got != nil, "extractConfig returned nil config")

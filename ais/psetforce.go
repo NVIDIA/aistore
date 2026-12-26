@@ -673,7 +673,7 @@ func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 		nlog.Infoln("\t+", etl.String())
 	}
 	// metasync
-	debug.Assert(clone._sgl != nil)
+	debug.Assert(len(clone.encoded) != 0)
 	_ = p.metasyncer.sync(pairs...)
 
 	// synchronize IC tables

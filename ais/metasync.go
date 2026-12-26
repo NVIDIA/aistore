@@ -113,7 +113,6 @@ type (
 		uuid() string        // UUID
 		marshal() (b []byte) // marshals the revs
 		jit(p *proxy) revs   // current (just-in-time) instance
-		sgl() *memsys.SGL    // jsp-encoded SGL
 		String() string      // smap.String(), etc.
 	}
 	revsPair struct {
@@ -127,21 +126,23 @@ type (
 		selected  meta.Nodes
 		ty        int // enum: { reqSync, reqNotify }
 	}
-	msPayload map[string][]byte     // tag => revs' body
-	ndRevs    map[string]int64      // tag => version (see nodesRevs)
-	tagl      map[int64]*memsys.SGL // version => SGL jsp-formatted
+	msPayload  map[string][]byte // tag => revs' body
+	ndRevs     map[string]int64  // tag => version (see nodesRevs)
+	syncedRevs struct {
+		revs
+		body []byte // immutable, including retries
+	}
 
 	// main
 	metasyncer struct {
-		p          *proxy            // parent
-		nodesRevs  map[string]ndRevs // cluster-wide node ID => ndRevs sync-ed
-		sgls       map[string]tagl   // tag => (version => SGL)
-		lastSynced map[string]revs   // tag => revs last/current sync-ed
-		stopCh     chan struct{}     // stop channel
-		workCh     chan revsReq      // work channel
-		retryTimer *time.Timer       // timer to sync pending
-		chanFull   cos.ChanFull      // as implied
-		timerOn    atomic.Bool       // true iff retryTimer is scheduled
+		p          *proxy                // parent
+		nodesRevs  map[string]ndRevs     // cluster-wide node ID => ndRevs sync-ed
+		lastSynced map[string]syncedRevs // tag => revs last/current sync-ed
+		stopCh     chan struct{}         // stop channel
+		workCh     chan revsReq          // work channel
+		retryTimer *time.Timer           // timer to sync pending
+		chanFull   cos.ChanFull          // as implied
+		timerOn    atomic.Bool           // true iff retryTimer is scheduled
 	}
 	// metasync Rx structured error
 	errMsync struct {
@@ -164,8 +165,7 @@ func (*metasyncer) Name() string { return "metasyncer" }
 func newMetasyncer(p *proxy) (y *metasyncer) {
 	y = &metasyncer{p: p}
 	y.nodesRevs = make(map[string]ndRevs, 8)
-	y.inigls()
-	y.lastSynced = make(map[string]revs, revsMaxTags)
+	y.lastSynced = make(map[string]syncedRevs, revsMaxTags)
 
 	y.stopCh = make(chan struct{}, 1)
 	y.workCh = make(chan revsReq, dfltControlChanCap)
@@ -198,8 +198,7 @@ func (y *metasyncer) Run() error {
 			}
 			if revsReq.isNil() { // <== see becomeNonPrimary()
 				y.nodesRevs = make(map[string]ndRevs)
-				y.free()
-				y.lastSynced = make(map[string]revs)
+				clear(y.lastSynced)
 				y.tmOff()
 				break
 			}
@@ -214,9 +213,6 @@ func (y *metasyncer) Run() error {
 			// schedule timed retry via handlePending()
 			if failedCnt > 0 && revsReq.ty != reqNotify {
 				y.tmOn()
-			}
-			for _, revs := range y.lastSynced {
-				y.delold(revs, 1)
 			}
 		case <-y.retryTimer.C:
 			y.timerOn.Store(false)
@@ -333,21 +329,7 @@ func (y *metasyncer) do(pairs []revsPair, reqT int, selected meta.Nodes) (failed
 			revsBody = revs.marshal()
 		} else {
 			revs = y.jit(pair)
-
-			// in an unlikely event, the revs may still carry sgl that has been freed
-			// via becomeNonPrimary => y.free() sequence; checking sgl.IsNil() is a compromise
-			if sgl := revs.sgl(); sgl != nil && !sgl.IsNil() {
-				// fast path
-				revsBody = sgl.Bytes()
-				y.addnew(revs)
-			} else {
-				// slow path
-				revsBody = revs.marshal()
-				if sgl := revs.sgl(); sgl != nil {
-					y.addnew(revs)
-				}
-			}
-			y.lastSynced[tag] = revs
+			revsBody = y.encode(tag, revs)
 		}
 		if tag == revsRMDTag {
 			md := revs.(*rebMD)
@@ -446,6 +428,17 @@ func (y *metasyncer) do(pairs []revsPair, reqT int, selected meta.Nodes) (failed
 	}
 	failedCnt += len(refused)
 	return failedCnt
+}
+
+// reuse the last encoding even when the revision was loaded from disk.
+// compare instances: distinct revisions can have the same version.
+func (y *metasyncer) encode(tag string, r revs) []byte {
+	if last := y.lastSynced[tag]; last.revs == r {
+		return last.body
+	}
+	b := r.marshal()
+	y.lastSynced[tag] = syncedRevs{r, b}
+	return b
 }
 
 func (y *metasyncer) jit(pair revsPair) revs {
@@ -585,18 +578,11 @@ func (y *metasyncer) handlePending() (failedCnt int) {
 		msg     = y.p.newAmsgStr("metasync: handle-pending", nil) // NOTE: same msg for all revs
 		msgBody = cos.MustMarshal(msg)
 	)
-	for tag, revs := range y.lastSynced {
-		debug.AssertFunc(func() bool { return tag == revs.tag() })
-		if sgl := revs.sgl(); sgl != nil && !sgl.IsNil() {
-			payload[tag] = sgl.Bytes()
-		} else {
-			payload[tag] = revs.marshal()
-			if sgl := revs.sgl(); sgl != nil {
-				y.addnew(revs)
-			}
-		}
+	for tag, last := range y.lastSynced {
+		debug.AssertFunc(func() bool { return tag == last.tag() })
+		payload[tag] = last.body
 		payload[tag+revsActionTag] = msgBody
-		pairs = append(pairs, revsPair{revs, msg})
+		pairs = append(pairs, revsPair{last.revs, msg})
 	}
 	var (
 		urlPath = apc.URLPathMetasync.S
@@ -672,57 +658,6 @@ func (y *metasyncer) isPrimary() (err error) {
 	err = newErrNotPrimary(y.p.si, smap)
 	nlog.Errorln(err)
 	return
-}
-
-////////////
-// y.sgls //
-////////////
-
-func (y *metasyncer) inigls() {
-	y.sgls = make(map[string]tagl, revsMaxTags)
-	y.sgls[revsSmapTag] = tagl{}
-	y.sgls[revsBMDTag] = tagl{}
-	y.sgls[revsConfTag] = tagl{}
-}
-
-func (y *metasyncer) free() {
-	for _, tagl := range y.sgls {
-		for _, sgl := range tagl {
-			sgl.Free()
-		}
-	}
-	y.inigls()
-}
-
-func (y *metasyncer) addnew(revs revs) {
-	vgl, ok := y.sgls[revs.tag()]
-	if !ok {
-		vgl = tagl{}
-		y.sgls[revs.tag()] = vgl
-	}
-	if sgl, ok := vgl[revs.version()]; ok {
-		if sgl == revs.sgl() {
-			return
-		}
-		// free the duplicate (created previously via "slow path")
-		sgl.Free()
-	}
-	vgl[revs.version()] = revs.sgl()
-}
-
-func (y *metasyncer) delold(revs revs, except int64) {
-	vgl, ok := y.sgls[revs.tag()]
-	if !ok {
-		return
-	}
-	for v, sgl := range vgl {
-		if v < revs.version()-except {
-			if !sgl.IsNil() {
-				sgl.Free()
-			}
-			delete(vgl, v)
-		}
-	}
 }
 
 ///////////////////////////

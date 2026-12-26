@@ -22,7 +22,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/jsp"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/xact"
 )
@@ -86,7 +85,6 @@ func (r *rebMD) version() int64  { return r.Version }
 func (r *rebMD) uuid() string    { return r.CluID }
 func (r *rebMD) marshal() []byte { return cos.MustMarshal(r) }
 func (*rebMD) jit(p *proxy) revs { return p.owner.rmd.get() }
-func (*rebMD) sgl() *memsys.SGL  { return nil }
 
 func (r *rebMD) inc() { r.Version++ }
 

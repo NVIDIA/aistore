@@ -5,7 +5,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  */
-package memsys_test
+package memsys
 
 import (
 	"fmt"
@@ -13,30 +13,26 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools/tassert"
 )
 
-// GuardReader reads are guarded vs Free; reads-after-Free return EOF; see memsys.GuardReader
+// GuardReader reads are guarded vs Free; reads-after-Free return EOF; see GuardReader
 func TestGuardReaderFree(t *testing.T) {
-	mem := &memsys.MMSA{Name: "guardr.test", MinPctFree: 50}
+	mem := &MMSA{Name: "guardr.test", MinPctFree: 50}
 	mem.Init(0)
 	defer mem.Terminate(false)
 
 	sgl := mem.NewSGL(128)
 	sgl.Write(make([]byte, 3000))
-	rdr := memsys.NewGuardReader(sgl)
+	rdr := NewGuardReader(sgl)
 
 	view, err := rdr.Open()
 	tassert.CheckFatal(t, err)
 
 	n, err := view.Read(make([]byte, 1000))
 	tassert.Fatalf(t, n == 1000 && err == nil, "read before Free: (%d, %v)", n, err)
-	tassert.Fatalf(t, !sgl.IsNil(), "SGL freed before Free")
 
-	rdr.Free()
-	rdr.Free() // idempotent
-	tassert.Fatalf(t, sgl.IsNil(), "SGL must be freed upon GuardReader.Free")
+	freeGuardReader(t, rdr)
 
 	// lingering transport reads after Free: clean EOF, no panic
 	n, err = view.Read(make([]byte, 1000))
@@ -45,7 +41,7 @@ func TestGuardReaderFree(t *testing.T) {
 
 // concurrent reads racing Free: no panic, no unexpected error, no SGL leak
 func TestGuardReaderStress(t *testing.T) {
-	mem := &memsys.MMSA{Name: "guardr.stress", MinPctFree: 50}
+	mem := &MMSA{Name: "guardr.stress", MinPctFree: 50}
 	mem.Init(0)
 	defer mem.Terminate(false)
 
@@ -56,7 +52,7 @@ func TestGuardReaderStress(t *testing.T) {
 	for range rounds {
 		sgl := mem.NewSGL(128)
 		sgl.Write(make([]byte, 8192))
-		rdr := memsys.NewGuardReader(sgl)
+		rdr := NewGuardReader(sgl)
 
 		var (
 			wg      sync.WaitGroup
@@ -86,27 +82,25 @@ func TestGuardReaderStress(t *testing.T) {
 		for range numReaders {
 			<-started
 		}
-		rdr.Free() // concurrently with the readers
-		rdr.Free() // idempotent, ditto
+		freeGuardReader(t, rdr) // concurrently with the readers
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
 			tassert.CheckFatal(t, err)
 		}
-		tassert.Fatalf(t, sgl.IsNil(), "SGL leaked with concurrent readers racing Free")
 	}
 }
 
 // deterministic overlap: reader completes one read, signals, and keeps reading
 // while main frees mid-stream; the reader must then observe clean reads or EOF
 func TestGuardReaderFreeMidStream(t *testing.T) {
-	mem := &memsys.MMSA{Name: "guardr.midstream", MinPctFree: 50}
+	mem := &MMSA{Name: "guardr.midstream", MinPctFree: 50}
 	mem.Init(0)
 	defer mem.Terminate(false)
 
 	sgl := mem.NewSGL(128)
 	sgl.Write(make([]byte, 8192))
-	rdr := memsys.NewGuardReader(sgl)
+	rdr := NewGuardReader(sgl)
 
 	view, err := rdr.Open()
 	tassert.CheckFatal(t, err)
@@ -137,7 +131,16 @@ func TestGuardReaderFreeMidStream(t *testing.T) {
 	}()
 
 	<-firstRead
-	rdr.Free()
+	freeGuardReader(t, rdr)
 	tassert.CheckFatal(t, <-done)
-	tassert.Fatalf(t, sgl.IsNil(), "SGL must be freed after mid-stream Free")
+}
+
+// check the private slab, never the recycled SGL
+func freeGuardReader(t *testing.T, rdr *GuardReader) {
+	t.Helper()
+	s := rdr.z.slab
+	want := len(s.put) + len(rdr.z.sgl)
+	rdr.Free()
+	rdr.Free() // idempotent
+	tassert.Fatalf(t, len(s.put) == want, "returned buffers: got %d, expected %d", len(s.put), want)
 }

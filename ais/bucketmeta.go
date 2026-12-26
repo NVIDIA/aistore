@@ -25,7 +25,6 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
-	"github.com/NVIDIA/aistore/memsys"
 )
 
 // NOTE: to access bucket metadata and related structures, external
@@ -48,10 +47,13 @@ const bmdCopies = 2 // local copies
 
 type (
 	bucketMD struct {
-		cksum              *cos.Cksum  // BMD checksum
-		_sgl               *memsys.SGL // jsp-formatted
-		vstr               string      // itoa(Version), to have it handy for http redirects
-		minVer, requiredBy string      // join requirement (proxy only)
+		cksum      *cos.Cksum // BMD checksum
+		encoded    []byte     // immutable JSP encoding
+		vstr       string     // itoa(Version), to have it handy for http redirects
+		minVer     string     // join requirement (proxy only)
+		requiredBy string     // ditto
+
+		// public JSON
 		meta.BMD
 	}
 	bmdOwner interface {
@@ -69,7 +71,8 @@ type (
 		sync.Mutex
 	}
 	bmdOwnerPrx struct {
-		pgc *pgc
+		pgc     *pgc
+		immSize int
 		bmdOwnerBase
 		fpath string
 	}
@@ -106,8 +109,6 @@ var (
 	_ bmdOwner    = (*bmdOwnerPrx)(nil)
 	_ bmdOwner    = (*bmdOwnerTgt)(nil)
 )
-
-var bmdImmSize int64
 
 // c-tor
 func newBucketMD() *bucketMD {
@@ -198,8 +199,7 @@ func (m *bucketMD) clone() *bucketMD {
 		dst.Providers[provider] = dstNamespaces
 	}
 
-	dst.vstr = m.vstr
-	dst._sgl = nil
+	dst.encoded = nil
 	return dst
 }
 
@@ -255,24 +255,13 @@ func (m *bucketMD) version() int64  { return m.Version }
 func (m *bucketMD) uuid() string    { return m.UUID }
 func (*bucketMD) jit(p *proxy) revs { return p.owner.bmd.get() }
 
-func (m *bucketMD) sgl() *memsys.SGL {
-	if m._sgl.IsNil() {
-		return nil
-	}
-	return m._sgl
-}
-
 func (m *bucketMD) marshal() []byte {
-	m._sgl = m._encode()
-	return m._sgl.Bytes()
-}
-
-func (m *bucketMD) _encode() (sgl *memsys.SGL) {
-	sgl = memsys.PageMM().NewSGL(bmdImmSize)
-	err := jsp.Encode(sgl, m, m.JspOpts())
-	debug.AssertNoErr(err)
-	bmdImmSize = max(bmdImmSize, sgl.Len())
-	return
+	if m.encoded != nil {
+		return m.encoded
+	}
+	b, err := jsp.EncodeBytes(m, m.JspOpts(), 0)
+	cos.AssertNoErr(err)
+	return b
 }
 
 //////////////////
@@ -335,13 +324,13 @@ func (bo *bmdOwnerPrx) init() (prev bool) {
 
 func (bo *bmdOwnerPrx) putPersist(bmd *bucketMD, payload msPayload) (err error) {
 	if !bo.persistBytes(payload, bo.fpath) {
-		debug.Assert(bmd._sgl == nil)
-		bmd._sgl = bmd._encode()
-		err = jsp.SaveMeta(bo.fpath, bmd, bmd._sgl)
+		debug.Assert(bmd.encoded == nil)
+		bmd.encoded, err = jsp.EncodeBytes(bmd, bmd.JspOpts(), bo.immSize)
 		if err != nil {
-			bmd._sgl.Free()
-			bmd._sgl = nil
+			return err
 		}
+		bo.immSize = min(cap(bmd.encoded), 2*len(bmd.encoded))
+		err = jsp.SaveMeta(bo.fpath, bmd, cos.NewBuffer(bmd.encoded))
 	}
 	if err == nil {
 		bo.put(bmd)
@@ -366,18 +355,8 @@ func (p *proxy) modifyBMD(ctx *bmdModifier) (clone *bucketMD, err error) {
 	if ctx.lockSmap {
 		p.owner.smap.mu.Unlock()
 	}
-	if err != nil || ctx.terminate {
-		if clone._sgl != nil {
-			clone._sgl.Free()
-			clone._sgl = nil
-		}
-		return
-	}
-	if ctx.final != nil {
+	if err == nil && !ctx.terminate && ctx.final != nil {
 		ctx.final(ctx, clone)
-	} else if clone._sgl != nil {
-		clone._sgl.Free()
-		clone._sgl = nil
 	}
 	return
 }
@@ -420,20 +399,14 @@ func (bo *bmdOwnerTgt) putPersist(bmd *bucketMD, payload msPayload) (err error) 
 }
 
 func (*bmdOwnerTgt) persist(clone *bucketMD, payload msPayload) (err error) {
-	var (
-		b   []byte
-		sgl *memsys.SGL
-	)
-	if payload != nil {
-		if bmdValue := payload[revsBMDTag]; bmdValue != nil {
-			b = bmdValue
+	b := payload[revsBMDTag]
+	if b == nil {
+		b, err = jsp.EncodeBytes(clone, clone.JspOpts(), 0)
+		if err != nil {
+			return err
 		}
 	}
-	if b == nil {
-		sgl = clone._encode()
-		defer sgl.Free()
-	}
-	cnt, availCnt := fs.PersistOnMpaths(fname.Bmd, fname.BmdPrevious, clone, bmdCopies, b, sgl)
+	cnt, availCnt := fs.PersistOnMpaths(fname.Bmd, fname.BmdPrevious, clone, bmdCopies, b)
 	if cnt > 0 {
 		return
 	}

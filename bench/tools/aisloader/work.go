@@ -225,7 +225,7 @@ func completeWorkOrder(wo *workOrder, terminating bool) {
 			if time.Duration(now-w.end) < wo2FreeDelay {
 				break
 			}
-			if w.sgl != nil && !w.sgl.IsNil() {
+			if w.sgl != nil {
 				w.sgl.Free()
 				w.sgl = nil
 				freeWO(w)

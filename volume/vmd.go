@@ -78,7 +78,7 @@ func (vmd *VMD) load(mpath string) (err error) {
 }
 
 func (vmd *VMD) persist() (err error) {
-	cnt, availCnt := fs.PersistOnMpaths(fname.Vmd, "", vmd, vmdCopies, nil, nil /*wto*/)
+	cnt, availCnt := fs.PersistOnMpaths(fname.Vmd, "", vmd, vmdCopies, nil)
 	if cnt > 0 {
 		return
 	}

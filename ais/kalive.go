@@ -472,7 +472,7 @@ func (pkr *palive) _pre(ctx *smapModifier, clone *smapX) error {
 // after keepalive removes nodes, distribute the Smap and update any new IC members
 func (pkr *palive) _final(ctx *smapModifier, clone *smapX) {
 	msg := pkr.p.newAmsg(ctx.msg, nil)
-	debug.Assert(clone._sgl != nil)
+	debug.Assert(len(clone.encoded) != 0)
 	_ = pkr.p.metasyncer.sync(revsPair{clone, msg})
 	pkr.p.syncNewICOwners(ctx.smap, clone)
 }
