@@ -50,7 +50,7 @@ import (
 // └─────────────────────────────────────────────────────────────────────────┘
 //
 // This indexer supports regular-file members from the common TAR variants handled by Go's stdlib,
-// including long-name PAX/GNU cases. We intentionally skip sparse (tar.TypeGNUSparse)
+// including long-name PAX/GNU cases. We intentionally skip sparse (tar.TypeGNUSparse and PAX sparse)
 // and non-regular entries (directories, links, device nodes, FIFOs).
 
 const (
@@ -133,6 +133,9 @@ func BuildShardIndex(r io.ReaderAt, srcSize int64, srcCksum *cos.Cksum) (*ShardI
 		sr   = io.NewSectionReader(r, 0, srcSize)
 		tr   = tar.NewReader(sr)
 		ents = make([]_shentry, 0, cos.ClampInt(int(srcSize/TarBlockSize), minCap, maxCap))
+		// names of skipped sparse members: a later member with the same name must not
+		// be indexed, or it would win over the first one found by sequential scan
+		sparse = make(map[string]struct{})
 	)
 	for {
 		hdr, err := tr.Next()
@@ -144,11 +147,19 @@ func BuildShardIndex(r io.ReaderAt, srcSize int64, srcCksum *cos.Cksum) (*ShardI
 		}
 		switch hdr.Typeflag {
 		case tar.TypeReg, tar.TypeRegA:
+			if isPAXSparse(hdr) {
+				sparse[hdr.Name] = struct{}{} // same as tar.TypeGNUSparse below
+				continue
+			}
 			// regular file - index below
 		case tar.TypeGNUSparse:
+			sparse[hdr.Name] = struct{}{}
 			continue // not indexed: logical size != physical; caller falls back to sequential scan
 		default:
 			continue // skip directories, symlinks, devices, etc.
+		}
+		if _, ok := sparse[hdr.Name]; ok {
+			continue
 		}
 		if len(ents) >= shardIdxMaxEntries {
 			return nil, _emitErr("too many entries (max %d)", shardIdxMaxEntries)
@@ -181,6 +192,12 @@ func BuildShardIndex(r io.ReaderAt, srcSize int64, srcCksum *cos.Cksum) (*ShardI
 		return nil, err
 	}
 	return idx, nil
+}
+
+// PAX-format sparse files have regular typeflag; GNU sparse versions 0.0 and 0.1 may omit "major"
+// (compare with stdlib `readGNUSparsePAXHeaders`)
+func isPAXSparse(hdr *tar.Header) bool {
+	return hdr.PAXRecords["GNU.sparse.major"] != "" || hdr.PAXRecords["GNU.sparse.map"] != ""
 }
 
 // TODO: move it out of prod.
