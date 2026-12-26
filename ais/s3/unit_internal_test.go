@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +24,9 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
+	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/core/mock"
+	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/tools/tassert"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -611,6 +615,47 @@ var _ = Describe("Continuation token", func() {
 		})
 	})
 })
+
+//
+// multipart ----------------------------------------------------------------
+//
+
+// a missing part number must not leave the manifest locked
+func TestListPartsMissingPartUnlocks(t *testing.T) {
+	fs.NewTestMFS(mock.NewIOS())
+	mpath := filepath.Join(t.TempDir(), "mpath")
+	tassert.CheckFatal(t, cos.CreateDir(mpath))
+	mi, err := fs.AddTestMpath(mpath, "daeID")
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { fs.Remove(mpath) })
+	bck := meta.NewBck("list-parts", apc.AIS, cmn.NsGlobal, &cmn.Bprops{})
+	mock.NewTarget(mock.NewBaseBownerMock(bck))
+	tassert.CheckFatal(t, mi.CreateMissingBckDirs(bck.Bucket()))
+	lom := &core.LOM{ObjName: "obj"}
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	manifest, err := core.NewUfest("", lom, false /*must-exist*/)
+	tassert.CheckFatal(t, err)
+
+	// upload part 2 only
+	c, err := manifest.NewChunk(2, lom)
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, manifest.Add(c, 1, 2))
+
+	if _, _, err := ListParts(manifest); err == nil {
+		t.Fatal("expected error: part 1 is missing")
+	}
+	locked := make(chan struct{})
+	go func() {
+		manifest.Lock()
+		manifest.Unlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ListParts returned with the manifest still locked")
+	}
+}
 
 //
 // conditional reads (see cond.go)
