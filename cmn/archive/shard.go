@@ -50,7 +50,7 @@ import (
 // └─────────────────────────────────────────────────────────────────────────┘
 //
 // This indexer supports regular-file members from the common TAR variants handled by Go's stdlib,
-// including long-name PAX/GNU cases. We intentionally skip sparse (tar.TypeGNUSparse)
+// including long-name PAX/GNU cases. We intentionally skip sparse (tar.TypeGNUSparse and PAX sparse)
 // and non-regular entries (directories, links, device nodes, FIFOs).
 
 const (
@@ -144,6 +144,9 @@ func BuildShardIndex(r io.ReaderAt, srcSize int64, srcCksum *cos.Cksum) (*ShardI
 		}
 		switch hdr.Typeflag {
 		case tar.TypeReg, tar.TypeRegA:
+			if isPAXSparse(hdr) {
+				continue // same as tar.TypeGNUSparse below
+			}
 			// regular file - index below
 		case tar.TypeGNUSparse:
 			continue // not indexed: logical size != physical; caller falls back to sequential scan
@@ -181,6 +184,12 @@ func BuildShardIndex(r io.ReaderAt, srcSize int64, srcCksum *cos.Cksum) (*ShardI
 		return nil, err
 	}
 	return idx, nil
+}
+
+// PAX-format sparse files have regular typeflag; GNU sparse versions 0.0 and 0.1 may omit "major"
+// (compare with stdlib `readGNUSparsePAXHeaders`)
+func isPAXSparse(hdr *tar.Header) bool {
+	return hdr.PAXRecords["GNU.sparse.major"] != "" || hdr.PAXRecords["GNU.sparse.map"] != ""
 }
 
 // TODO: move it out of prod.
