@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 
-from typing import Callable, Tuple
+from typing import Callable, Optional, Tuple, Union
 from aistore.sdk.dataset.config_attribute import ConfigAttribute
 
 
@@ -14,10 +14,14 @@ class LabelAttribute(ConfigAttribute):
 
     Args:
         name (str): The name of the attribute, used as a reference and identifier in the dataset
-        label_identifier (Callable[[str], str]): A function that maps a file name to a label
+        label_identifier (Callable[[str], Optional[Union[str, int]]]): A function that maps a file name
+            to a label, or to None if the label is missing. WebDataset encodes integer labels only
+            under some names, such as `cls`, and rejects them under `label`
     """
 
-    def __init__(self, name: str, label_identifier: Callable[[str], str]):
+    def __init__(
+        self, name: str, label_identifier: Callable[[str], Optional[Union[str, int]]]
+    ):
         self.name = name
         self.label_identifier = label_identifier
 
