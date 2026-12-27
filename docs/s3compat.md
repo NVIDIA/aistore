@@ -39,6 +39,7 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
   * [Finding the AIS endpoint](#finding-the-ais-endpoint)
   * [Question marks in object names](#question-marks-in-object-names)
   * [Consecutive slashes in object names](#consecutive-slashes-in-object-names)
+  * [Trailing slash in object names](#trailing-slash-in-object-names)
   * [Checksum considerations](#checksum-considerations)
   * [HTTPS vs HTTP](#https-vs-http)
 * [Using s3cmd with AIS](#using-s3cmd-with-ais)
@@ -189,7 +190,7 @@ CopyObject uses the destination bucket and object in the request path and the UR
 
 The proxy checks GET access to the source bucket and PUT access to the destination bucket. With `auth.intra_cluster.request_auth` enabled, the redirect signature also binds the source bucket. See [Authentication Boundaries](/docs/auth.md#authentication-boundaries) for configuration and [Upgrade Notes](/docs/relnotes/5.2.md#signed-s3-copyobject-redirects) for rolling-upgrade compatibility.
 
-Version-specific copies (`?versionId=...` in the source header) are unsupported and return HTTP 501 (`NotImplemented`). Empty version IDs, unsupported source-header query parameters, and consecutive slashes in the source return HTTP 400 (`InvalidArgument`).
+Version-specific copies (`?versionId=...` in the source header) are unsupported and return HTTP 501 (`NotImplemented`). Empty version IDs, unsupported source-header query parameters, and consecutive or trailing slashes in the source return HTTP 400 (`InvalidArgument`).
 
 ## Configuring Clients
 
@@ -210,6 +211,12 @@ Earlier AIS versions reinterpreted a `?` in the decoded path as the start of a q
 ### Consecutive slashes in object names
 
 S3 requests whose path contains consecutive slashes (`//`), including the encoded form `%2F%2F`, are rejected with HTTP 400 (`InvalidArgument`). Earlier versions silently dropped empty path components, so `a//b` and `a/b` addressed the same object. The same rule applies to the CopyObject source header.
+
+### Trailing slash in object names
+
+S3 requests for an object name that ends with a slash (`a/`), including the encoded form `a%2F`, are rejected with HTTP 400 (`InvalidArgument`). Earlier versions silently dropped the trailing slash, so `a/` and `a` addressed the same object. The same rule applies to the CopyObject source header.
+
+This includes zero-size "directory marker" objects that some S3 clients create (and probe for) to represent empty directories. AIS does not need them: list objects with prefix and delimiter instead.
 
 ---
 

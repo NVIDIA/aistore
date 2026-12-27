@@ -1184,8 +1184,9 @@ func TestS3SpecialObjectKeys(t *testing.T) {
 		srcVer, dstVer := version("a"), version("a+")
 		tassert.Fatalf(t, srcVer != "" && dstVer != "", "missing object versions")
 
-		// Use wire paths so %2F reaches the server as an escaped slash, not literal %2F.
-		reject := func(method, key, src string) {
+		// send wire paths verbatim and check the proxy response without following redirects
+		rt := newCustomTransport(false /*pathStyle*/)
+		check := func(method, key, src string, want int) {
 			t.Helper()
 			req, err := http.NewRequestWithContext(t.Context(), method, *cfg.BaseEndpoint+"/"+bck.Name+"/"+key, http.NoBody)
 			tassert.CheckFatal(t, err)
@@ -1193,14 +1194,30 @@ func TestS3SpecialObjectKeys(t *testing.T) {
 			if src != "" {
 				req.Header.Set(cos.S3HdrObjSrc, bck.Name+"/"+src)
 			}
-			resp, err := cfg.HTTPClient.Do(req)
+			resp, err := rt.RoundTrip(req)
 			tassert.CheckFatal(t, err)
-			tassert.CheckFatal(t, resp.Body.Close())
-			tassert.Errorf(t, resp.StatusCode == http.StatusBadRequest, "%s %q (source %q): got %s", method, key, src, resp.Status)
+			defer resp.Body.Close()
+			tassert.Fatalf(t, resp.StatusCode == want, "%s %q (source %q): got %s, want %d", method, key, src, resp.Status, want)
+			if want == http.StatusBadRequest && method != http.MethodHead {
+				var s3Err aiss3.Error
+				tassert.CheckFatal(t, xml.NewDecoder(resp.Body).Decode(&s3Err))
+				tassert.Errorf(t, s3Err.Code == aiss3.ErrCodeInvalidArgument, "%s %q: got %q", method, key, s3Err.Code)
+			}
+		}
+		reject := func(method, key, src string) {
+			t.Helper()
+			check(method, key, src, http.StatusBadRequest)
+		}
+		for _, query := range []string{"?acl", "?policy", "?cors", "?lifecycle"} {
+			check(http.MethodGet, query, "", http.StatusNotImplemented)
+			check(http.MethodGet, "a"+query, "", http.StatusNotImplemented)
+			reject(http.MethodGet, "a/"+query, "")
+			reject(http.MethodGet, "a%2F"+query, "")
 		}
 		for _, suffix := range []string{"/", "%2F"} {
 			reject(http.MethodPut, "a+", "a"+suffix)
 			reject(http.MethodPut, "a+"+suffix, "a")
+			reject(http.MethodGet, "a"+suffix+"?uploads", "")
 		}
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete} {
 			reject(method, "a/", "")

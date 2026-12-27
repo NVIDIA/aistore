@@ -112,8 +112,11 @@ func ObjName(items []string) string { return path.Join(items[1:]...) }
 // on failure: write an S3 error response
 func JoinValidateOname(w http.ResponseWriter, r *http.Request, items []string) (oname string, err error) {
 	oname = ObjName(items)
+	if cos.IsLastB(r.URL.Path, '/') {
+		oname += "/" // restore trailing slash dropped by cmn.ParseURL and ObjName - to fail validation
+	}
 	if err = cos.ValidateOname(oname); err != nil {
-		WriteErr(w, r, ErrInfo{Err: err})
+		WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
 	}
 	return
 }

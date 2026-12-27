@@ -40,16 +40,6 @@ var (
 	errS3BckObj = errors.New("missing or empty bucket and/or object name")
 )
 
-// parseURL drops empty components. Check the decoded path, allowing /bucket/.
-func rejectS3TrailingSlash(w http.ResponseWriter, r *http.Request, items []string) bool {
-	if len(items) < 2 || !strings.HasSuffix(r.URL.Path, "/") {
-		return false
-	}
-	err := fmt.Errorf("invalid URL %q: object names cannot end with a slash", r.URL.Path)
-	s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
-	return true
-}
-
 // [METHOD] /s3
 func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	if !p.cluStartedWithRetry() {
@@ -75,9 +65,6 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.URL.Path, "//") {
 		err := fmt.Errorf("invalid URL %q: consecutive slashes (\"//\") are not supported", r.URL.Path)
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
-		return
-	}
-	if rejectS3TrailingSlash(w, r, apiItems) {
 		return
 	}
 
@@ -116,6 +103,11 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 			_, acl       = q[s3.QparamACL]
 		)
 		if lifecycle || policy || cors || acl {
+			if len(apiItems) > 1 {
+				if _, err := s3.JoinValidateOname(w, r, apiItems); err != nil {
+					return
+				}
+			}
 			p.unsupported(w, r, apiItems[0])
 			return
 		}
@@ -620,7 +612,10 @@ func (p *proxy) copyObjS3(w http.ResponseWriter, r *http.Request, items []string
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
-	// dst
+	// validate the destination before redirecting (older source target)
+	if _, err := s3.JoinValidateOname(w, r, items); err != nil {
+		return
+	}
 	bckDst := p.initByNameOnly(w, r, items[0])
 	if bckDst == nil {
 		return
@@ -691,6 +686,11 @@ func (p *proxy) getObjS3(w http.ResponseWriter, r *http.Request, items []string,
 		return
 	}
 	if listMultipart {
+		if len(items) != 1 {
+			err := errors.New("ListMultipartUploads requires a bucket path")
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+			return
+		}
 		p.listMultipart(w, r, bck, q)
 		return
 	}
@@ -717,7 +717,7 @@ func (p *proxy) getObjS3(w http.ResponseWriter, r *http.Request, items []string,
 	p.s3Redirect(w, r, tsi, smap, redurl, bck.Name)
 }
 
-// GET /s3/<bucket-name>/<object-name> with `s3.QparamMptUploads`
+// GET /s3/<bucket-name>?uploads
 func (p *proxy) listMultipart(w http.ResponseWriter, r *http.Request, bck *meta.Bck, q url.Values) {
 	keyMarker := q.Get(s3.QparamMptKeyMarker)
 	uploadIDMarker := q.Get(s3.QparamMptUploadIDMarker)
