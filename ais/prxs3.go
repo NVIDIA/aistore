@@ -161,9 +161,12 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(apiItems) == 1 {
 			q := r.URL.Query()
-			_, multiple := q[s3.QparamMultiDelete]
-			if multiple {
+			if q.Has(s3.QparamMultiDelete) {
 				p.delMultipleObjs(w, r, apiItems[0])
+				return
+			}
+			if q.Has(s3.QparamCORS) || q.Has(s3.QparamPolicy) || q.Has(s3.QparamLifecycle) {
+				p.unsupported(w, r, apiItems[0])
 				return
 			}
 			// perms: apc.AceDestroyBucket
@@ -844,6 +847,7 @@ func (p *proxy) getBckVersioningS3(w http.ResponseWriter, r *http.Request, bucke
 }
 
 // GET /s3/<bucket-name>?lifecycle|cors|policy|acl
+// DELETE /s3/<bucket-name>?lifecycle|cors|policy
 func (p *proxy) unsupported(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, ecode, err := meta.InitByNameOnly(bucket, p.owner.bmd); err != nil {
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
