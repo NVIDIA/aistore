@@ -60,6 +60,10 @@ func (t *target) s3Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(apiItems) > 1 && rejectObjTaggingS3(w, r) {
+		return
+	}
+
 	switch r.Method {
 	case http.MethodHead:
 		t.headObjS3(w, r, apiItems, dpq)

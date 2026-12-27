@@ -18,6 +18,7 @@ const (
 	QparamLifecycle         = "lifecycle"
 	QparamCORS              = "cors"
 	QparamPolicy            = "policy"
+	QparamTagging           = "tagging"
 	QparamACL               = "acl"
 	QparamMultiDelete       = "delete"             // delete multiple objects in a single request
 	QparamMaxKeys           = "max-keys"           // maximum number of objects to return in listing
