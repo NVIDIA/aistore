@@ -124,16 +124,24 @@ func PageUploads(results []UploadInfoResult, params ListMptUploadsParams) *ListM
 	return result
 }
 
-func ListParts(manifest *core.Ufest) (parts []types.CompletedPart, ecode int, err error) {
+// list currently uploaded parts; part numbers may have gaps
+// - nil for a missing or closed upload, non-nil even if no parts uploaded yet
+func ListParts(manifest *core.Ufest) []types.CompletedPart {
+	if manifest == nil {
+		return nil
+	}
 	manifest.Lock()
-	parts = make([]types.CompletedPart, 0, manifest.Count())
+	defer manifest.Unlock()
+	if !manifest.Active() {
+		return nil
+	}
+
+	parts := make([]types.CompletedPart, 0, manifest.Count())
 	for i := range manifest.Count() {
-		c, err := manifest.GetChunk(i + 1)
-		if err != nil {
-			manifest.Unlock()
-			return nil, http.StatusNotFound, err
-		}
-		etag := c.ETag
+		var (
+			c    = manifest.ChunkAt(i)
+			etag = c.ETag
+		)
 		if etag == "" {
 			if c.MD5 != nil {
 				debug.Assert(len(c.MD5) == cos.LenMD5Hash)
@@ -147,8 +155,7 @@ func ListParts(manifest *core.Ufest) (parts []types.CompletedPart, ecode int, er
 			PartNumber: apc.Ptr(int32(c.Num())),
 		})
 	}
-	manifest.Unlock()
-	return parts, 0, nil
+	return parts
 }
 
 // validate that the caller requests completion of

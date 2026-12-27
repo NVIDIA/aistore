@@ -102,6 +102,26 @@ func TestFinalizeObjKeepsArchiveWorkfile(t *testing.T) {
 	tassert.Fatalf(t, os.IsNotExist(err), "expected PUT to remove its work file, got %v", err)
 }
 
+func TestS3ListPartsGaps(t *testing.T) {
+	lom := &core.LOM{ObjName: t.Name()}
+	tassert.CheckFatal(t, lom.InitBck(meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)))
+	u, err := core.NewUfest("", lom, false)
+	tassert.CheckFatal(t, err)
+	tassert.Fatal(t, s3.ListParts(u) != nil, "expected an active upload")
+	for _, num := range []int{5, 2} {
+		c, err := u.NewChunk(num, lom)
+		tassert.CheckFatal(t, err)
+		tassert.CheckFatal(t, u.Add(c, 1, int64(num)))
+	}
+	parts := s3.ListParts(u)
+	tassert.Fatalf(t, len(parts) == 2 && *parts[0].PartNumber == 2 && *parts[1].PartNumber == 5,
+		"expected parts [2 5], got %v", parts)
+
+	// abort between the registry lookup and ListParts
+	u.Abort(lom)
+	tassert.Fatal(t, s3.ListParts(u) == nil, "listed an aborted upload")
+}
+
 func TestResumeLongNameMPU(t *testing.T) {
 	const payload = "checkpointed part"
 	name := "dir/" + strings.Repeat("p", 280)

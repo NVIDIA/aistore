@@ -81,7 +81,14 @@ const (
 	sizeLoad = MaxChunkCount * estPackedChunkSize
 )
 
-// single flag so far
+// in memory only
+const (
+	ufestActive int32 = iota
+	ufestCompleted
+	ufestAborted
+)
+
+// on disk
 const (
 	flCompleted uint16 = 1 << 0 // Ufest.flags
 )
@@ -112,10 +119,10 @@ type (
 		chunks          []Uchunk       // all chunks
 		size            int64          // total
 		mu              sync.Mutex     // to protect state
-		completed       atomic.Bool    // in memory: true when completed, otherwise partial
+		state           atomic.Int32   // active, completed, or aborted
 		streamInUse     atomic.Bool    // true if a part is currently writing to streamCksum
 		count           uint16         // = len(chunks)
-		flags           uint16         // persistent; currently enum { flCompleted }
+		flags           uint16         // persistent (flCompleted)
 		expectedPartNum uint16         // next expected part number (starts at 1)
 	}
 )
@@ -167,8 +174,9 @@ func NewUfest(id string, lom *LOM, mustExist bool) (*Ufest, error) {
 	return u, nil
 }
 
-// immutable once completed
-func (u *Ufest) Completed() bool { return u.completed.Load() }
+func (u *Ufest) Active() bool    { return u.state.Load() == ufestActive }
+func (u *Ufest) Completed() bool { return u.state.Load() == ufestCompleted }
+func (u *Ufest) Aborted() bool   { return u.state.Load() == ufestAborted }
 
 func (u *Ufest) Lom() *LOM          { return u.lom }
 func (u *Ufest) Size() int64        { return u.size }
@@ -399,6 +407,10 @@ func (u *Ufest) _add(c *Uchunk) error {
 	return nil
 }
 
+// return i-th chunk in the ascending order of chunk numbers (compare with GetChunk below)
+// - hold the manifest mutex (ditto)
+func (u *Ufest) ChunkAt(i int) *Uchunk { return &u.chunks[i] }
+
 // find a chunk by part number
 // - hold the manifest mutex when accessing a shared, mutable manifest
 func (u *Ufest) GetChunk(num int) (*Uchunk, error) {
@@ -454,7 +466,7 @@ func (u *Ufest) Abort(lom *LOM) {
 	defer u.mu.Unlock()
 
 	u.flags &^= flCompleted
-	u.completed.Store(false)
+	u.state.Store(ufestAborted)
 
 	u.removeChunks(lom, false /*except first*/)
 	if u.id == "" {
@@ -520,7 +532,7 @@ func (u *Ufest) LoadCompleted(lom *LOM) error {
 		debug.Assert(false)
 		return fmt.Errorf("%s %s: not marked 'completed'", tagCompleted, u._utag(lom.Cname()))
 	}
-	u.completed.Store(true)
+	u.state.Store(ufestCompleted)
 	return nil
 }
 
@@ -648,7 +660,7 @@ func (u *Ufest) storeCompleted(lom *LOM, overrideCompleted bool) error {
 	defer u.mu.Unlock()
 
 	// validate
-	if !overrideCompleted {
+	if !overrideCompleted || u.Aborted() {
 		if err := u._errCompleted(lom); err != nil {
 			return err
 		}
@@ -689,7 +701,6 @@ func (u *Ufest) storeCompleted(lom *LOM, overrideCompleted bool) error {
 
 	// store
 	u.flags |= flCompleted
-	u.completed.Store(true)
 
 	sgl := g.pmm.NewSGL(u._packSize())
 
@@ -698,15 +709,18 @@ func (u *Ufest) storeCompleted(lom *LOM, overrideCompleted bool) error {
 	sgl.Free()
 
 	if err == nil {
+		u.state.Store(ufestCompleted)
 		partial := u._fqns(lom, false)
 		err = cos.RemoveFile(partial)
 		debug.AssertNoErr(err)
 		return nil
 	}
 
-	// undo
-	u.flags &^= flCompleted // undo
-	u.completed.Store(false)
+	// undo (keep a relocated manifest completed)
+	if !u.Completed() {
+		u.flags &^= flCompleted
+		u.state.Store(ufestAborted)
+	}
 	if nerr := cos.Rename(lom.FQN, orig); nerr != nil {
 		nlog.Errorf("failed to store %s: w/ nested error [%v, %v]", u._itag(lom.Cname()), err, nerr)
 		T.FSHC(err, lom.Mountpath(), lom.FQN)
@@ -717,8 +731,11 @@ func (u *Ufest) storeCompleted(lom *LOM, overrideCompleted bool) error {
 }
 
 func (u *Ufest) _errCompleted(lom *LOM) error {
-	if u.Completed() {
+	switch u.state.Load() {
+	case ufestCompleted:
 		return errors.New(u._itag(lom.Cname()) + ": already completed")
+	case ufestAborted:
+		return errors.New(u._itag(lom.Cname()) + ": aborted")
 	}
 	return nil
 }
@@ -904,7 +921,7 @@ func (u *Ufest) fread(sgl *memsys.SGL, completed bool) error {
 // write the manifest under its mutex
 // - writing a completed manifest also requires the LOM write lock
 func (u *Ufest) fwrite(lom *LOM, sgl *memsys.SGL, completed bool) error {
-	debug.AssertFunc(func() bool { return u.Completed() == completed })
+	debug.AssertFunc(func() bool { return (u.flags&flCompleted != 0) == completed })
 	debug.Func(func() { debug.Assert(!completed || lom.IsLocked() == apc.LockWrite, "expecting w-locked", lom.Cname()) })
 
 	fqn := u._fqns(lom, completed)

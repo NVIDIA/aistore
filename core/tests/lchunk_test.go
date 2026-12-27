@@ -79,7 +79,7 @@ var _ = Describe("Ufest Core Functionality", func() {
 			Expect(manifest).NotTo(BeNil())
 			Expect(len(manifest.ID())).To(BeNumerically(">=", 8))
 			Expect(manifest.Created().After(startTime.Add(-time.Second))).To(BeTrue())
-			Expect(manifest.Completed()).To(BeFalse())
+			Expect(manifest.Active()).To(BeTrue())
 			Expect(manifest.Lom()).To(Equal(lom))
 		})
 
@@ -92,7 +92,7 @@ var _ = Describe("Ufest Core Functionality", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(manifest.ID()).To(Equal(customID))
-			Expect(manifest.Completed()).To(BeFalse())
+			Expect(manifest.Active()).To(BeTrue())
 		})
 	})
 
@@ -397,6 +397,7 @@ var _ = Describe("Ufest Core Functionality", func() {
 
 			// Abort and verify cleanup
 			manifest.Abort(manifest.Lom())
+			Expect(manifest.Aborted()).To(BeTrue())
 
 			// Files should be removed (may not fail if already gone)
 			for _, path := range chunkPaths {
@@ -449,7 +450,7 @@ var _ = Describe("Ufest Core Functionality", func() {
 			err = manifest.StorePartial(lom, false /*locked*/)
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(manifest.Completed()).To(BeFalse())
+			Expect(manifest.Active()).To(BeTrue())
 
 			clone, err := core.NewUfest(manifest.ID(), lom, true)
 			Expect(err).NotTo(HaveOccurred())
@@ -458,7 +459,7 @@ var _ = Describe("Ufest Core Functionality", func() {
 			defer lom.Unlock(false)
 			err = clone.LoadPartial(lom)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(clone.Completed()).To(BeFalse())
+			Expect(clone.Active()).To(BeTrue())
 			loaded, err := clone.GetChunk(1)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(loaded.ETag).To(Equal(`"provider-part-1"`))

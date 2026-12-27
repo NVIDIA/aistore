@@ -274,16 +274,12 @@ func (t *target) listPartsMptS3(w http.ResponseWriter, r *http.Request, bck *met
 	}
 
 	manifest, _ := t.ups.get(uploadID, lom)
-	if manifest == nil {
+	parts := s3.ListParts(manifest)
+	if parts == nil {
 		s3.WriteMptErr(w, r, s3.NewErrNoSuchUpload(uploadID, nil), http.StatusNotFound, lom, uploadID)
 		return
 	}
 
-	parts, ecode, err := s3.ListParts(manifest)
-	if err != nil {
-		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
-		return
-	}
 	result := &s3.ListPartsResult{Bucket: bck.Name, Key: objName, UploadID: uploadID, Parts: parts}
 	sgl := t.gmm.NewSGL(0)
 	result.MustMarshal(sgl)
