@@ -16,6 +16,7 @@ import (
 	"github.com/NVIDIA/aistore/transport"
 )
 
+// [backward compatibility] on-disk EC slices with shortened names
 // TODO: remove this source and all "legacy" usages in ec/ with the EC v2 migration
 // (bucket re-encode + space cleanup); see also apc.QparamECLegacyBase
 

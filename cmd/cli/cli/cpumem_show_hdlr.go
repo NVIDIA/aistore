@@ -6,8 +6,6 @@
 package cli
 
 import (
-	"errors"
-
 	"github.com/NVIDIA/aistore/cmd/cli/teb"
 
 	"github.com/urfave/cli"
@@ -49,17 +47,6 @@ func showCluDetail(c *cli.Context, cpu bool) error {
 		}
 	}
 
-	const errCapability = "this command requires all cluster nodes to run AIS v4.5 or later"
-	if cpu {
-		if !supportsDetailedCPU(tstatusMap) || !supportsDetailedCPU(pstatusMap) {
-			return errors.New(errCapability)
-		}
-	} else {
-		if !supportsDetailedMem(tstatusMap) || !supportsDetailedMem(pstatusMap) {
-			return errors.New(errCapability)
-		}
-	}
-
 	if usejs {
 		body := struct {
 			Proxies teb.NodeStatusMap `json:"proxies,omitempty"`
@@ -79,28 +66,4 @@ func showCluDetail(c *cli.Context, cpu bool) error {
 	tableP, tableT := teb.MakeTabMem(smap, pstatusMap, tstatusMap, units)
 	out := tableP.Template(hideHeader) + tableT.Template(true)
 	return teb.Print(out, out, teb.Jopts(usejs))
-}
-
-func supportsDetailedCPU(statusMap teb.NodeStatusMap) bool {
-	for _, ds := range statusMap {
-		if ds.Node.Snode.InMaintOrDecomm() {
-			continue
-		}
-		if ds.MemCPUInfo.Proc == nil {
-			return false
-		}
-	}
-	return true
-}
-
-func supportsDetailedMem(statusMap teb.NodeStatusMap) bool {
-	for _, ds := range statusMap {
-		if ds.Node.Snode.InMaintOrDecomm() {
-			continue
-		}
-		if ds.MemCPUInfo.Proc == nil || ds.MemCPUInfo.Mem == nil {
-			return false
-		}
-	}
-	return true
 }

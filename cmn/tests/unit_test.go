@@ -188,9 +188,9 @@ func TestBpropsPlacementUpdate(t *testing.T) {
 	}
 }
 
-func TestBpropsHTTPExtraCompatibility(t *testing.T) {
+func TestBpropsExtra(t *testing.T) {
 	var bprops cmn.Bprops
-	data := []byte(`{"extra":{"http":{"original_url":"https://example.com/"},"aws":{"profile":"p1"},"gcp":{"application_creds":"gcp.json"},"oci":{"region":"us-phoenix-1"},"custom":"k=v"}}`)
+	data := []byte(`{"extra":{"aws":{"profile":"p1"},"gcp":{"application_creds":"gcp.json"},"oci":{"region":"us-phoenix-1"},"custom":"k=v"}}`)
 	if err := cos.JSON.Unmarshal(data, &bprops); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +202,16 @@ func TestBpropsHTTPExtraCompatibility(t *testing.T) {
 	}
 	if !reflect.DeepEqual(bprops.Extra, want) {
 		t.Fatalf("got %+v, want %+v", bprops.Extra, want)
+	}
+	// stored by v4.x: load and drop; reject when updating
+	for _, extra := range []string{`{"http":{}}`, `{"hdfs":{}}`, `{"http":{"original_url":"https://example.com/"}}`} {
+		var props cmn.ExtraProps
+		if err := cos.JSON.UnmarshalFromString(extra, &props); err != nil || props != (cmn.ExtraProps{}) {
+			t.Errorf("failed to load stored bucket properties %s: %+v, %v", extra, props, err)
+		}
+		if err := cos.JSON.UnmarshalFromString(extra, &cmn.ExtraToSet{}); err == nil {
+			t.Errorf("accepted obsolete bucket properties %s", extra)
+		}
 	}
 }
 

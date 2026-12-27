@@ -25,7 +25,7 @@ const (
 )
 
 const (
-	LenShortID = 9  // min valid UUID length; retain compatibility with older nodes
+	LenShortID = 9  // [backward compatibility] minimum length of existing UUIDs
 	LenBEID    = 10 // BEID
 
 	lenUUID = 11 // GenUUID: letter + 9 alphanumerics + letter, ~65 bits

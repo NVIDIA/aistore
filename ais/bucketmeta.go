@@ -207,10 +207,12 @@ func (m *bucketMD) clone() *bucketMD {
 func (m *bucketMD) requiredSoftVer() (minVer, what string) {
 	var placement, rlOnDemand *meta.Bck
 	m.RangeProps(func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool {
+		// [backward compatibility] pre-5.3 nodes cannot decode on-demand rate limiting
 		if props.RateLimit.Backend.OnDemand {
 			rlOnDemand = meta.NewBck(name, provider, ns, props)
 			return true // highest requirement
 		}
+		// [backward compatibility] pre-5.2 nodes cannot decode placement overrides
 		if props.Placement != nil && placement == nil {
 			placement = meta.NewBck(name, provider, ns, props)
 		}

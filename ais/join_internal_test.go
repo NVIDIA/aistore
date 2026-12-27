@@ -2039,6 +2039,9 @@ func TestPublishedJoinReq(t *testing.T) {
 	check := func(ver, what string) {
 		t.Helper()
 		got, why := p.joinReq(so.get(), bo.get())
+		if !cos.VersionAtLeast(got, cmn.MinVerNodeJoin) {
+			t.Fatalf("join requirement %s (%s) below MinVerNodeJoin %s", got, why, cmn.MinVerNodeJoin)
+		}
 		if got != ver || why != what {
 			t.Fatalf("expected %s (%s), got %s (%s)", ver, what, got, why)
 		}

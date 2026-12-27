@@ -40,6 +40,12 @@ const MinVerNodeJoin = "5.0" // mandatory bridge release and HdrNodeVersion
 // - compare major.minor via cos.VersionAtLeast (ignores RC/build suffixes)
 // - use VersionAIStore for exact matches
 // - list releases with mixed-version checks in TestMinVerNodeJoin
+//
+// mark code that only supports older nodes, clients, or CLI: "[backward compatibility] pre-X.Y"
+// - X.Y: the first release that does not need it
+// - remove the code once MinVerNodeJoin >= X.Y (TestMinVerNodeJoin fails and lists it)
+// - stored data and metadata (e.g., config, BMD, LOM): same tag, without "pre-X.Y" right after it
+// (strict decoding, and no guarantee that it was rewritten since)
 const (
 	Ver5_1 = "5.1" // node verifying keys and intra-cluster authentication
 	Ver5_2 = "5.2" // typed keepalive rejection, placement, per-target bucket summary

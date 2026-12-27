@@ -135,7 +135,8 @@ func newNonce() uint64 {
 func checkNonce(nonce uint64) error {
 	switch kind := nonce >> nonceKindShift; kind {
 	case 0:
-		return nil // legacy
+		// [backward compatibility] pre-5.3 signers use a monotonic counter
+		return nil
 	case nonceKindTime:
 	default:
 		return fmt.Errorf("unsupported nonce kind %d", kind)

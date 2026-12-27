@@ -177,8 +177,8 @@ func (r *ListObjectResult) FromLsoResult(lst *cmn.LsoRes, token string) {
 // lsoTokSep = NUL as the separator: `uuid` (cos.GenUUID) is alphanumeric and cannot contain one,
 // so splitting on the first NUL is unambiguous whatever `orig` holds.
 //
-// Anything that does not parse as the above is taken for pre-v5.1 token
-// and handed back as-is with an empty UUID (i.e. the legacy path - new xaction per page).
+// [backward compatibility] pre-5.1 token: anything that does not parse as the above;
+// handed back as-is with an empty UUID (i.e. the legacy path - new xaction per page).
 //
 // The reverse - v5.1 token reaching an older-version node - is not supported.
 //

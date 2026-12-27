@@ -447,8 +447,9 @@ const (
 	maxCustomLen = 128
 )
 
-// TODO: remove in 5.2 or later
-// [backward compatibility] provider extras removed with HDFS (v4.3) and HTTP (v5.0)
+// [backward compatibility] load BMD with provider extras removed in v4.3 (HDFS) and v5.0 (HTTP)
+// - v4.x stored `"http": {}` with every bucket
+// - later versions do not rewrite BMD until it changes
 func (c *ExtraProps) UnmarshalJSON(data []byte) error {
 	type Alias ExtraProps // not to recurs
 	var tmp Alias

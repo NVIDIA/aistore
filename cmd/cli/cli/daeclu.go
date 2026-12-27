@@ -27,8 +27,6 @@ import (
 	"github.com/urfave/cli"
 )
 
-const ver4_5 = "4.5" // CLI only: older clusters report load averages instead of system CPU usage
-
 type (
 	cluWarnNodes struct {
 		alerts       []string
@@ -84,6 +82,7 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.No
 		return errU
 	}
 
+	opts := teb.ClusterTabOpts{Units: units, Verbose: verbose}
 	body := teb.StatusHelper{
 		Smap:      smap,
 		CluConfig: cfg,
@@ -95,24 +94,24 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.No
 	if res, ok := pstatusMap[sid]; ok {
 		pm := teb.NodeStatusMap{res.Snode.ID(): res}
 		h := teb.StatsAndStatusHelper{Pmap: pm}
-		table := h.MakeTabP(smap, _clusterTabOpts(units, verbose, pm))
+		table := h.MakeTabP(smap, opts)
 		out := table.Template(hideHeader)
 		return teb.Print(res, out, teb.Jopts(usejs))
 	}
 	if res, ok := tstatusMap[sid]; ok {
 		tm := teb.NodeStatusMap{res.Snode.ID(): res}
 		h := teb.StatsAndStatusHelper{Tmap: tm}
-		table := h.MakeTabT(smap, _clusterTabOpts(units, verbose, tm))
+		table := h.MakeTabT(smap, opts)
 		out := table.Template(hideHeader)
 		return teb.Print(res, out, teb.Jopts(usejs))
 	}
 	if sid == apc.Proxy {
-		table := body.Stst.MakeTabP(smap, _clusterTabOpts(units, verbose, pstatusMap))
+		table := body.Stst.MakeTabP(smap, opts)
 		out := table.Template(hideHeader)
 		return teb.Print(body, out, teb.Jopts(usejs))
 	}
 	if sid == apc.Target {
-		table := body.Stst.MakeTabT(smap, _clusterTabOpts(units, verbose, tstatusMap))
+		table := body.Stst.MakeTabT(smap, opts)
 		out := table.Template(hideHeader)
 		return teb.Print(body, out, teb.Jopts(usejs))
 	}
@@ -123,19 +122,8 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.No
 	//
 	// `ais show cluster` (two tables and Summary)
 	//
-	// Unified opts so both tables agree on SysCPU/Load columns during rolling upgrades
-	var (
-		showSysCPU = supportsAllAtLeast(tstatusMap, ver4_5) &&
-			supportsAllAtLeast(pstatusMap, ver4_5)
-		opts = teb.ClusterTabOpts{
-			Units:      units,
-			Verbose:    verbose,
-			ShowSysCPU: showSysCPU,
-			ShowLoad:   verbose || !showSysCPU,
-		}
-		tableP = body.Stst.MakeTabP(smap, opts)
-		tableT = body.Stst.MakeTabT(smap, opts)
-	)
+	tableP := body.Stst.MakeTabP(smap, opts)
+	tableT := body.Stst.MakeTabT(smap, opts)
 
 	// totals: num disks and capacity; software version and build time; backend detection
 	body.NumDisks, body.Capacity = _totals(body.Stst.Tmap, units, cfg)
@@ -196,19 +184,6 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.No
 	}
 
 	return teb.Print(body, out.String(), teb.Jopts(usejs))
-}
-
-// per-map ClusterTabOpts:
-// - SysCPU shown iff every live node supports it;
-// - LoadAvg - in verbose mode or as a fallback when SysCPU is hidden.
-func _clusterTabOpts(units string, verbose bool, m teb.NodeStatusMap) teb.ClusterTabOpts {
-	showSysCPU := supportsAllAtLeast(m, ver4_5)
-	return teb.ClusterTabOpts{
-		Units:      units,
-		Verbose:    verbose,
-		ShowSysCPU: showSysCPU,
-		ShowLoad:   verbose || !showSysCPU,
-	}
 }
 
 func _totals(tmap teb.NodeStatusMap, units string, cfg *cmn.ClusterConfig) (num int, cs string) {

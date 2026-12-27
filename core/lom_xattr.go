@@ -28,7 +28,7 @@ import (
 
 // LOM
 const (
-	// backward compat v3.31 and prior
+	// [backward compatibility] on-disk metadata through v3.31
 	MetaverLOM_V1 = 1
 
 	// current

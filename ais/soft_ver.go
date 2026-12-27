@@ -44,8 +44,7 @@ import (
 // TODO:
 // - once cmn.MinVerNodeJoin >= 5.3:
 //   * stamp Snode.SoftVersion upon join
-//   * remove pre-5.3 paths: unversioned fast keepalive, pgcBcast version filter
-//     (see TestMinVerNodeJoin)
+//   * remove code marked "[backward compatibility]" with pre-5.2 and pre-5.3 (see cmn/ver_const.go)
 // - joinReq: add cmn.Bprops.OnDiskFormat once the first format bit is defined
 // - raise Smap.SoftVersion beyond cmn.Ver5_3: when and by whom
 // - force-join: check every source node against the destination's join requirements before commit (ais/psetforce)
@@ -545,7 +544,7 @@ func (p *proxy) checkBpropsVer(old, nprops *cmn.Bprops, smap *smapX, action stri
 	return replace, err
 }
 
-// enabling on-demand rate limiting in bucket props or cluster config requires v5.3 on all members
+// [backward compatibility] pre-5.3 members block on-demand rate limiting in bucket props and cluster config
 func (p *proxy) checkRLOnDemandVer(smap *smapX, action string) error {
 	if err := p.checkMembersVer(smap, action, cmn.Ver5_3, 0); err != nil {
 		return cmn.NewErrHTTP(nil, err, http.StatusConflict)
@@ -568,12 +567,14 @@ func (p *proxy) joinReq(smap *smapX, bmd *bucketMD) (minVer, what string) {
 	if smap.SoftVersion != "" {
 		return smap.SoftVersion, "published software level"
 	}
+	// [backward compatibility] pre-5.3 nodes cannot join with on-demand rate limiting
 	if p.owner.config.diskRLOnDemand.Load() || rlBackendOnDemand(cmn.GCO.Get().RateLimit) {
 		return cmn.Ver5_3, "backend on-demand rate limiting"
 	}
 	if bmd.minVer == cmn.Ver5_3 {
 		return bmd.minVer, bmd.requiredBy
 	}
+	// [backward compatibility] pre-5.2 nodes cannot join with placement weights or bucket overrides
 	if smap.weighted {
 		return cmn.Ver5_2, "placement weights"
 	}

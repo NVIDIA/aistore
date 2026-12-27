@@ -8,9 +8,13 @@ package cmn
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +23,7 @@ import (
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/tools/tassert"
 
 	jsoniter "github.com/json-iterator/go"
 )
@@ -100,6 +105,30 @@ func TestMinVerNodeJoin(t *testing.T) {
 			t.Errorf("MinVerNodeJoin is %s: remove pre-%s node compatibility checks", MinVerNodeJoin, ver)
 		}
 	}
+	checkBackCompat(t)
+}
+
+// find "[backward compatibility] pre-X.Y" with X.Y <= MinVerNodeJoin
+func checkBackCompat(t *testing.T) {
+	marker := regexp.MustCompile(`\[backward compatibility\] pre-(\d+\.\d+)`)
+	err := filepath.WalkDir("..", func(path string, de fs.DirEntry, err error) error {
+		if err != nil || de.IsDir() || filepath.Ext(path) != ".go" || strings.HasSuffix(path, "_test.go") {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			for _, m := range marker.FindAllStringSubmatch(line, -1) {
+				if cos.VersionAtLeast(MinVerNodeJoin, m[1]) {
+					t.Errorf("%s:%d: MinVerNodeJoin is %s: remove code marked %q", path, i+1, MinVerNodeJoin, m[0])
+				}
+			}
+		}
+		return nil
+	})
+	tassert.CheckFatal(t, err)
 }
 
 // Guards against:

@@ -224,7 +224,7 @@ func (p *proxy) fastKaliveRsp(w http.ResponseWriter, r *http.Request, smap *smap
 }
 
 // fast keepalive: check and record the sender's version
-// - pre-5.2 senders omit the header: obtain their version via slow keepalive once
+// - [backward compatibility] pre-5.2 senders omit the header: obtain their version via slow keepalive once
 func (p *proxy) fastKaliveVer(r *http.Request, si *meta.Snode, smap *smapX) bool {
 	ver := r.Header.Get(apc.HdrNodeVersion)
 	pr := p.primary()
@@ -399,6 +399,7 @@ func (c *clupost) setActionCheckVer() (stop bool) {
 			c.p.writeErr(c.w, c.r, err, http.StatusConflict)
 			return true
 		}
+		// [backward compatibility] pre-5.1 nodes have no verifying key
 		debug.AssertFunc(func() bool {
 			return c.nsi.VerifyingKey == nil || cos.VersionAtLeast(c.nversStr, cmn.Ver5_1)
 		})
@@ -894,7 +895,7 @@ func (c *clupost) rejectKalive(err error) error {
 	if cos.VersionAtLeast(c.nversStr, cmn.Ver5_2) { // introduced isErrKaliveRejected
 		return err
 	}
-	// pre-5.2 nodes - log instead
+	// [backward compatibility] pre-5.2 nodes do not know this error - log instead
 	nlog.Errorln(c.p.String(), err)
 	return nil
 }
@@ -988,7 +989,8 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 			if cos.VersionAtLeast(c.nversStr, cmn.Ver5_2) { // introduced isErrKaliveRejected
 				return false, false, fmt.Errorf("%w: %v", errKaliveRejected, err)
 			}
-			return false, false, errors.New(p.String() + ": " + err.Error()) // pre-5.2
+			// [backward compatibility] pre-5.2 nodes (ditto)
+			return false, false, errors.New(p.String() + ": " + err.Error())
 		}
 	}
 	started, starting := p.ClusterStarted(), p.owner.rmd.starting.Load()

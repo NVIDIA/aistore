@@ -73,7 +73,7 @@ func (rate *tcrate) acquire() bool {
 	return rate.dst == nil || rate.dst.RetryAcquire(time.Second, rate.abortCh)
 }
 
-// in-band 'done' from a peer that predates T2T 'done' (v5.3): mixed-version jobs are not supported
+// [backward compatibility] pre-5.3 peers send 'done' in-band: mixed-version jobs are not supported
 func abortInbandDone(r core.Xact, sid string) error {
 	err := fmt.Errorf("%s: in-band 'done' from %s (older version?): mixed-version jobs are not supported",
 		r.Name(), meta.Tname(sid))

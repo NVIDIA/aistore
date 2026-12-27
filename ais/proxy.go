@@ -215,7 +215,7 @@ func initPID(config *cmn.Config) (string, error) {
 }
 
 // K8s: return legacy MY_NODE-derived ID if local Smap records it (and does not record the pod-derived one)
-// - same as pre-5.3: proxy ID follows K8s node, whichever pod runs there (and at whichever IP)
+// - [backward compatibility] persisted pre-5.3 proxy ID follows the K8s node, whichever pod runs there
 func _loadPre53PID(config *cmn.Config) string {
 	if !k8s.IsK8s() {
 		return ""

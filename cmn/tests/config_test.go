@@ -108,34 +108,17 @@ func TestConfigTestEnv(t *testing.T) {
 }
 
 func TestBackendConfValidateProviders(t *testing.T) {
-	t.Run("legacy ht ignored", func(t *testing.T) {
-		conf := cmn.BackendConf{
-			Conf: map[string]any{
-				"ht":    map[string]any{},
-				apc.AWS: map[string]any{},
-			},
-			Providers: map[string]cmn.Ns{"ht": cmn.NsGlobal},
-		}
-		if err := conf.Validate(); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := conf.Conf["ht"]; ok {
-			t.Error("legacy ht configuration was not removed")
-		}
-		if _, ok := conf.Providers["ht"]; ok {
-			t.Error("legacy ht provider was registered")
-		}
-		if ns, ok := conf.Providers[apc.AWS]; !ok || ns != cmn.NsGlobal {
-			t.Errorf("AWS provider not preserved: %+v", conf.Providers)
-		}
-	})
-
-	t.Run("unknown rejected", func(t *testing.T) {
-		conf := cmn.BackendConf{Conf: map[string]any{"unknown": map[string]any{}}}
+	conf := cmn.BackendConf{Conf: map[string]any{apc.AWS: map[string]any{}}}
+	tassert.CheckFatal(t, conf.Validate())
+	if ns, ok := conf.Providers[apc.AWS]; !ok || ns != cmn.NsGlobal {
+		t.Errorf("AWS provider not registered: %+v", conf.Providers)
+	}
+	for _, provider := range []string{"ht", "unknown"} {
+		conf := cmn.BackendConf{Conf: map[string]any{provider: map[string]any{}}}
 		if err := conf.Validate(); err == nil || !strings.Contains(err.Error(), "unknown backend provider") {
-			t.Fatalf("expected unknown-provider error, got %v", err)
+			t.Errorf("expected unknown-provider error for %q, got %v", provider, err)
 		}
-	})
+	}
 }
 
 func TestConfigFSPaths(t *testing.T) {
@@ -421,60 +404,30 @@ func TestAuthConfValidateSuccess(t *testing.T) {
 	tassert.Errorf(t, (&cmn.AuthConf{IntraCluster: intra}).Validate() != nil, "expected invalid node-join nonce window")
 }
 
-func TestAuthConfFieldRename(t *testing.T) {
+func TestAuthConfFields(t *testing.T) {
 	var auth cmn.AuthConf
-	err := jsoniter.Unmarshal([]byte(`{"enabled":true,"cluster_key":{"enabled":true}}`), &auth)
+	err := cos.JSON.Unmarshal([]byte(`{"client_auth_required":true,"intra_cluster":{"request_auth":true}}`), &auth)
 	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, auth.ClientAuthRequired && auth.IntraCluster.RequestAuth, "failed to decode legacy auth config: %+v", auth)
-	b, err := jsoniter.Marshal(auth)
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, !strings.Contains(string(b), `"enabled"`), "marshaled legacy auth field: %s", b)
-	var reloaded cmn.AuthConf
-	tassert.CheckFatal(t, jsoniter.Unmarshal(b, &reloaded))
-	tassert.Fatalf(t, reloaded.ClientAuthRequired && reloaded.IntraCluster.RequestAuth,
-		"failed legacy config round trip: %+v", reloaded)
-
-	var intra cmn.AuthConf
-	err = jsoniter.Unmarshal([]byte(`{"intra_cluster":{"enabled":true}}`), &intra)
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, intra.IntraCluster.RequestAuth, "failed to decode legacy intra-cluster config: %+v", intra)
-
-	err = jsoniter.Unmarshal([]byte(`{"enabled":true,"client_auth_required":false,"intra_cluster":{"enabled":true,"request_auth":false,"node_join_secret_path":"/etc/ais/join-secret"}}`), &auth)
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, !auth.ClientAuthRequired && !auth.IntraCluster.RequestAuth && auth.IntraCluster.NodeJoinSecretPath == "/etc/ais/join-secret",
-		"explicit auth fields must take precedence: %+v", auth)
+	tassert.Fatalf(t, auth.ClientAuthRequired && auth.IntraCluster.RequestAuth, "failed to decode auth config: %+v", auth)
 
 	var update cmn.ConfigToSet
 	err = update.FillFromKVS([]string{"auth.client_auth_required=true", "auth.intra_cluster.request_auth=true", "auth.intra_cluster.node_join_secret_path=/etc/ais/join-secret"})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, *update.Auth.ClientAuthRequired && *update.Auth.IntraCluster.RequestAuth && *update.Auth.IntraCluster.NodeJoinSecretPath == "/etc/ais/join-secret",
-		"failed to parse renamed auth fields: %+v", update.Auth)
-	// [backward compatibility] pre-5.0 dotted names, key-value flavor
-	legacy := cmn.ConfigToSet{}
-	err = legacy.FillFromKVS([]string{
-		"auth.enabled=false", "auth.cluster_key.enabled=true", "auth.cluster_key.nonce_window=2m",
-	})
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, legacy.Auth.ClientAuthRequired != nil && !*legacy.Auth.ClientAuthRequired,
-		"legacy auth.enabled must map to client_auth_required: %+v", legacy.Auth)
-	tassert.Fatalf(t, legacy.Auth.IntraCluster.RequestAuth != nil && *legacy.Auth.IntraCluster.RequestAuth,
-		"legacy auth.cluster_key.enabled must map to request_auth: %+v", legacy.Auth.IntraCluster)
-	tassert.Fatalf(t, legacy.Auth.IntraCluster.NonceWindow.D() == 2*time.Minute,
-		"legacy auth.cluster_key.nonce_window must map through: %+v", legacy.Auth.IntraCluster)
+		"failed to parse auth fields: %+v", update.Auth)
 
-	// ditto, query flavor (api.SetClusterConfig; e.g. a v4.x CLI)
-	legacyQ := cmn.ConfigToSet{}
-	err = legacyQ.FillFromQuery(url.Values{
-		"auth.cluster_key.enabled":      []string{"true"},
-		"auth.cluster_key.nonce_window": []string{"2m"},
-	})
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, *legacyQ.Auth.IntraCluster.RequestAuth && legacyQ.Auth.IntraCluster.NonceWindow.D() == 2*time.Minute,
-		"query flavor must resolve legacy names: %+v", legacyQ.Auth.IntraCluster)
-
-	// (unlike the JSON flavor, where IntraClusterConf.UnmarshalJSON does accept it)
-	err = (&cmn.ConfigToSet{}).FillFromKVS([]string{"auth.intra_cluster.enabled=true"})
-	tassert.Fatalf(t, err != nil, "the never-released intra_cluster.enabled must not be aliased")
+	for _, data := range []string{`{"enabled":true}`, `{"cluster_key":{}}`, `{"intra_cluster":{"enabled":true}}`} {
+		err = cos.JSON.UnmarshalFromString(data, &cmn.AuthConf{})
+		tassert.Errorf(t, err != nil, "accepted obsolete auth config %s", data)
+		err = cos.JSON.UnmarshalFromString(data, &cmn.AuthConfToSet{})
+		tassert.Errorf(t, err != nil, "accepted obsolete auth update %s", data)
+	}
+	for _, name := range []string{"auth.enabled", "auth.cluster_key.enabled", "auth.intra_cluster.enabled"} {
+		err = (&cmn.ConfigToSet{}).FillFromKVS([]string{name + "=true"})
+		tassert.Errorf(t, err != nil, "unexpected config key %q accepted", name)
+		err = (&cmn.ConfigToSet{}).FillFromQuery(url.Values{name: {"true"}})
+		tassert.Errorf(t, err != nil, "unexpected query parameter %q accepted", name)
+	}
 
 	auth = cmn.AuthConf{}
 	err = jsoniter.Unmarshal([]byte(`{"intra_cluster":{"self_join_auth":true,"node_join_secret_path":"/etc/ais/join-secret"}}`), &auth)

@@ -12,9 +12,8 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
-// dsort (distributed sort) is removed; keep the endpoint for older CLI binaries
-// that still list dsort jobs (`ais show job`, completions, etc.)
-// TODO: remove one release later
+// dsort (distributed sort) is removed
+// [backward compatibility] pre-5.3 CLI binaries still list dsort jobs (`ais show job`, completions, etc.)
 
 const dsortRemoved = "dsort is removed and no longer supported"
 

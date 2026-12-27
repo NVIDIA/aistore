@@ -41,18 +41,6 @@ func parseAisnodeVersionOrWarn(c *cli.Context, s string) (v cos.Version, ok bool
 	return v, false
 }
 
-func supportsAllAtLeast(statusMap teb.NodeStatusMap, version string) bool {
-	for _, ds := range statusMap {
-		if ds.Node.Snode.InMaintOrDecomm() {
-			continue
-		}
-		if !cos.VersionAtLeast(ds.Version, version) {
-			return false
-		}
-	}
-	return true // default
-}
-
 func clusterSupportsAtLeast(c *cli.Context, version string) bool {
 	smap, err := getClusterMap(c)
 	if err != nil {

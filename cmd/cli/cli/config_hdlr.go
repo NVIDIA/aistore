@@ -264,6 +264,7 @@ show:
 	return nil
 }
 
+// [backward compatibility] pre-5.1 clusters accept the settings but leave them inactive
 func warnIntraClusterAuthPrestage(c *cli.Context, nvs cos.StrKVs) {
 	const fmtwarn = "'%s' is accepted and persisted, but has no effect until all nodes are running v5.1 or later"
 	var (

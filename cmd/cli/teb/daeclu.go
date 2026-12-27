@@ -48,10 +48,8 @@ type (
 	NodeStatusMap map[string]*stats.NodeStatus // by node ID (SID)
 
 	ClusterTabOpts struct {
-		Units      string
-		Verbose    bool
-		ShowSysCPU bool
-		ShowLoad   bool
+		Units   string
+		Verbose bool
 	}
 )
 
@@ -62,14 +60,14 @@ func (h *StatsAndStatusHelper) MakeTabP(smap *meta.Smap, opts ClusterTabOpts) *T
 		status       = h.onlineStatus()
 		versions     = h.versions()
 		builds       = h.buildTimes()
-		showThrottle = anyThrottled(h.Pmap) // can optimize-out if !opts.ShowSysCPU (pre-4.4)
+		showThrottle = anyThrottled(h.Pmap)
 		cols         = []*header{
 			{name: colProxy},
 			{name: colMemUsed},
 			{name: colMemAvail},
-			{name: colSysCPU, hide: !opts.ShowSysCPU},
+			{name: colSysCPU},
 			{name: colThrottled, hide: !showThrottle},
-			{name: colLoadAvg, hide: !opts.ShowLoad},
+			{name: colLoadAvg, hide: !opts.Verbose},
 			{name: colUptime},
 			{name: colPodName, hide: len(pods) == 1 && pods[0] == ""},
 			{name: colStatus, hide: len(status) == 1 && status[0] == NodeOnline},
@@ -163,16 +161,16 @@ func (h *StatsAndStatusHelper) MakeTabT(smap *meta.Smap, opts ClusterTabOpts) *T
 		status       = h.onlineStatus()
 		versions     = h.versions()
 		builds       = h.buildTimes()
-		showThrottle = anyThrottled(h.Tmap) // ditto
+		showThrottle = anyThrottled(h.Tmap)
 		cols         = []*header{
 			{name: colTarget},
 			{name: colMemUsed},
 			{name: colMemAvail},
 			{name: colCapUsed},
 			{name: colCapAvail},
-			{name: colSysCPU, hide: !opts.ShowSysCPU},
+			{name: colSysCPU},
 			{name: colThrottled, hide: !showThrottle},
-			{name: colLoadAvg, hide: !opts.ShowLoad},
+			{name: colLoadAvg, hide: !opts.Verbose},
 			{name: colRebalance, hide: len(h.rebalance()) == 0},
 			{name: colWeight, hide: !smap.IsWeighted()},
 			{name: colUptime},

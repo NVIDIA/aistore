@@ -1640,7 +1640,7 @@ func (b *hdbBody) Close() error {
 }
 
 // NOTE:
-// - pre-5.2 peer will return 400 => fall back to per-object HEADs
+// - [backward compatibility] pre-5.2 peer will return 400 => fall back to per-object HEADs
 // - peer under critical load will return 429 (see objHeadBatch) => no fallback, count peer-busy
 // - generally, intra-cluster protocols across nodes running incompatible software versions -
 //   and the respective deployments - are not supported

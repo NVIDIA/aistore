@@ -36,7 +36,8 @@ type summCtx[T any] struct {
 }
 
 func (p *proxy) bsummAct(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, actMsg *apc.ActMsg, msg *apc.BsummCtrlMsg, system bool) {
-	// proxy-only: never forward to targets (pre-5.2 nodes reject unknown fields)
+	// proxy-only: never forward to targets
+	// [backward compatibility] pre-5.2 nodes reject unknown fields
 	perTarget := msg.PerTarget
 	msg.PerTarget = false
 

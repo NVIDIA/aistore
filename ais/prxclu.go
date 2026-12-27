@@ -1328,6 +1328,7 @@ func (p *proxy) pgcBcast(smap *smapX, body []byte) sliceResults {
 		if id == p.SID() || si.InMaintOrDecomm() {
 			continue
 		}
+		// [backward compatibility] pre-5.3 nodes have no page cache
 		if ver := pr.nodeVer(si); ver != "" && !cos.VersionAtLeast(ver, cmn.Ver5_3) {
 			continue
 		}
@@ -1553,9 +1554,10 @@ func (p *proxy) recheckStartup(smap *smapX) (clone *smapX, msgs []string) {
 	clone = smap
 	minVer, what := p.joinReq(smap, p.owner.bmd.get())
 	if minVer == cmn.MinVerNodeJoin {
+		// [backward compatibility] pre-5.2 nodes cannot join a weighted cluster
 		// an unpublished Smap may not have its weighted flag yet
 		if !smap.IsWeighted() {
-			return
+			return clone, nil
 		}
 		minVer, what = cmn.Ver5_2, "placement weights"
 	}

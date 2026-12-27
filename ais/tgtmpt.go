@@ -194,7 +194,7 @@ func _loadPartial(id string, lom *core.LOM) (*core.Ufest, error) {
 	}
 	err = manifest.LoadPartial(lom)
 	if cos.IsNotExist(err) && strings.IndexByte(id, '.') >= 0 {
-		// fallback: an older (dotted) partial manifest on disk
+		// [backward compatibility] dotted partial manifest on disk
 		if legacy, e := core.NewUfest(id, lom, true /*must-exist*/); e == nil {
 			manifest = legacy
 			err = manifest.LoadPartial(lom)
