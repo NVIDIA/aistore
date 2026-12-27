@@ -1645,6 +1645,111 @@ func TestS3ReadConditions(t *testing.T) {
 	})
 }
 
+// blob-download GET (S3) with preconditions, remote bucket:
+// - 304 or 412: do not download (and do not cache) the object
+// - conditions hold: download via blob downloader, that is, using the requested chunk size
+func TestS3BlobReadConditions(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{CloudBck: true, Bck: cliBck})
+	const (
+		objSize   = 4 * cos.MiB
+		chunkSize = 256 * cos.KiB
+	)
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cliBck
+		objName  = "blob-conditional-read-" + trand.String(6)
+		body     = []byte(trand.String(objSize))
+		s3Client = s3.New(s3.Options{
+			HTTPClient: newS3Client(false /*pathStyle*/), Region: env.AwsDefaultRegion(),
+			Credentials: getS3Credentials(t), BaseEndpoint: aws.String(proxyURL + "/s3"),
+		})
+	)
+	tlog.Logfln("PUT and evict %s (%s)", bck.Cname(objName), cos.SizeIEC(objSize))
+	tools.PutObject(t, bck, objName, readers.NewBytes(body), objSize)
+	t.Cleanup(func() { tassert.CheckError(t, api.DeleteObject(bp, bck, objName)) })
+	tassert.CheckFatal(t, api.EvictObject(bp, bck, objName))
+
+	head, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, aws.ToString(head.ETag) != "" && head.LastModified != nil, "expecting ETag and Last-Modified")
+
+	const mismatch = `"0000"`
+	var (
+		etag     = aws.ToString(head.ETag)
+		explicit = [2]string{apc.HdrBlobDownload, "true"}
+		above    = [2]string{apc.HdrBlobThreshold, strconv.Itoa(objSize)}
+		below    = [2]string{apc.HdrBlobThreshold, strconv.Itoa(objSize + 1)}
+	)
+	for _, test := range []struct {
+		name                 string
+		blob                 [2]string
+		ifMatch, ifNoneMatch string
+		ifModSince           *time.Time
+		warm                 bool
+		status               int // 0: success
+	}{
+		{name: "if-match", blob: explicit, ifMatch: etag},
+		{name: "if-match-threshold", blob: above, ifMatch: etag},
+		{name: "if-none-match-mismatch", blob: explicit, ifNoneMatch: mismatch},
+		{name: "if-match-mismatch", blob: explicit, ifMatch: mismatch, status: http.StatusPreconditionFailed},
+		{name: "if-match-mismatch-threshold", blob: above, ifMatch: mismatch, status: http.StatusPreconditionFailed},
+		{name: "if-none-match", blob: explicit, ifNoneMatch: etag, status: http.StatusNotModified},
+		{name: "if-modified-since", blob: explicit, ifModSince: head.LastModified, status: http.StatusNotModified},
+		// regular GET
+		{name: "if-match-mismatch-below-threshold", blob: below, ifMatch: mismatch, status: http.StatusPreconditionFailed},
+		{name: "if-match-mismatch-warm", blob: explicit, ifMatch: mismatch, warm: true, status: http.StatusPreconditionFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			evict := func() { tassert.CheckError(t, api.EvictObject(bp, bck, objName)) }
+			if test.warm {
+				_, err := api.GetObject(bp, bck, objName, nil)
+				tassert.CheckFatal(t, err)
+				t.Cleanup(evict)
+			}
+
+			input := &s3.GetObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName), IfModifiedSince: test.ifModSince}
+			if test.ifMatch != "" {
+				input.IfMatch = aws.String(test.ifMatch)
+			}
+			if test.ifNoneMatch != "" {
+				input.IfNoneMatch = aws.String(test.ifNoneMatch)
+			}
+			out, err := s3Client.GetObject(t.Context(), input, s3.WithAPIOptions(
+				smithyhttp.SetHeaderValue(test.blob[0], test.blob[1]),
+				smithyhttp.SetHeaderValue(apc.HdrBlobChunk, strconv.Itoa(chunkSize)),
+			))
+			if test.status != 0 {
+				var herr interface{ HTTPStatusCode() int }
+				tassert.Fatalf(t, errors.As(err, &herr), "expecting HTTP %d, got %v", test.status, err)
+				tassert.Errorf(t, herr.HTTPStatusCode() == test.status, "expecting HTTP %d, got %v", test.status, err)
+				tassert.Errorf(t, tools.CheckObjIsPresent(proxyURL, bck, objName) == test.warm, "unexpected in-cluster presence")
+				return
+			}
+			tassert.CheckFatal(t, err)
+			data, err := io.ReadAll(out.Body)
+			out.Body.Close()
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, bytes.Equal(data, body), "content mismatch (%d bytes)", len(data))
+			tassert.Errorf(t, aws.ToString(out.ETag) == etag, "expecting ETag %s, got %s", etag, aws.ToString(out.ETag))
+
+			// blob GET streams the last chunk before committing the object:
+			// wait for the latter (via object lock) and check the in-cluster copy
+			var warm bytes.Buffer
+			_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &warm})
+			tassert.CheckFatal(t, err)
+			t.Cleanup(evict)
+			tassert.Errorf(t, bytes.Equal(warm.Bytes(), body), "in-cluster content mismatch (%d bytes)", warm.Len())
+
+			op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsChunked, api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, op.Chunks != nil && op.Chunks.ChunkCount == objSize/chunkSize && op.Chunks.MaxChunkSize == chunkSize,
+				"expecting blob download with %d chunks, got %+v", objSize/chunkSize, op.Chunks)
+			tlog.Logfln("blob GET: %d chunks of %s", op.Chunks.ChunkCount, cos.SizeIEC(op.Chunks.MaxChunkSize))
+		})
+	}
+}
+
 func TestS3ContentTypeGCP(t *testing.T) {
 	testS3ContentTypeRemote(t, apc.GCP, http.DetectContentType([]byte("content-type round trip")))
 }

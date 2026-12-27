@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
@@ -26,28 +28,24 @@ import (
 
 // return done=false when the caller should continue with regular GET
 func (t *target) getBlob(w http.ResponseWriter, r *http.Request, dpq *dpq, lom *core.LOM,
-	blobDownload bool, thresholdStr string) (done bool, ecode int, err error) {
-	var threshold int64
-	if thresholdStr != "" {
-		var err error
-		if threshold, err = strconv.ParseInt(thresholdStr, 10, 64); err != nil {
+	thresh string, explicit, s3conds bool) (done bool, ecode int, err error) {
+	var minSize int64
+	if thresh != "" {
+		if minSize, err = strconv.ParseInt(thresh, 10, 64); err != nil {
 			return true, http.StatusBadRequest, fmt.Errorf("blob-downloader: failed to parse %s=%s: %w",
-				apc.HdrBlobThreshold, thresholdStr, err)
+				apc.HdrBlobThreshold, thresh, err)
 		}
-		if threshold < 0 {
+		if minSize < 0 {
 			return true, http.StatusBadRequest, fmt.Errorf("blob-downloader: invalid %s=%s: expecting a non-negative value",
-				apc.HdrBlobThreshold, thresholdStr)
+				apc.HdrBlobThreshold, thresh)
 		}
 	}
-	if !blobDownload && threshold == 0 {
+	if !explicit && minSize == 0 {
 		return false, 0, nil
 	}
 
-	// keep regular GET semantics for range read and archive extraction:
-	// - threshold only: fall through to regular GET
-	// - explicit blob download: reject the conflicting request
 	if r.Header.Get(cos.HdrRange) != "" || dpq.isArch() {
-		if blobDownload {
+		if explicit {
 			return true, http.StatusBadRequest, fmt.Errorf("blob-downloader: %s cannot be combined with range read or archive extraction",
 				apc.HdrBlobDownload)
 		}
@@ -57,10 +55,11 @@ func (t *target) getBlob(w http.ResponseWriter, r *http.Request, dpq *dpq, lom *
 		return true, http.StatusBadRequest, fmt.Errorf("blob-downloader is not supported for local buckets: %s", lom.Bck().Cname(""))
 	}
 
-	// control msg
-	var (
-		msg apc.BlobMsg
-	)
+	if lom.IsFeatureSet(feat.DisableColdGET) {
+		return false, 0, nil // regular GET serves warm objects and rejects cold misses
+	}
+
+	var msg apc.BlobMsg
 	if err := msg.FromHeader(r.Header); err != nil {
 		return true, http.StatusBadRequest, err
 	}
@@ -74,42 +73,38 @@ func (t *target) getBlob(w http.ResponseWriter, r *http.Request, dpq *dpq, lom *
 			RespWriter:    w, // NOTE: make a blocking call
 			Lom:           lom,
 			Msg:           &msg,
-			BlobThreshold: max(threshold, core.MinBlobDlGetSize),
+			BlobThreshold: max(minSize, core.MinBlobDlGetSize),
 			Parent:        xs.BlobParentGET,
 		}
-		rsphdr = &rsphdr{hdr: w.Header(), lom: lom, s3: dpq.isS3, ctype: true}
+		resp  = &rsphdr{hdr: w.Header(), lom: lom, s3: dpq.isS3, ctype: true}
+		conds = cos.Ternary(s3conds, r.Header, nil)
 	)
-	xid, _, err := t.blobdlLocked(args, rsphdr)
-
-	if err != nil {
-		if xs.IsErrBlobDlOneChunk(err) {
-			// a) nothing to parallelize - proceed anyway w/ regular GET (explicit or not)
-			if cmn.Rom.V(4, cos.ModAIS) {
-				nlog.Infoln("GET", lom.Cname(), "falling back to regular GET:", err)
-			}
-			return false, 0, nil
+	xid, ecode, err := t.blobdlLocked(args, resp, conds)
+	if err == nil {
+		if ecode != 0 { // 304 or 412
+			writeS3ReadCond(w, r, resp.oa, *resp.v, ecode)
+			return true, 0, nil
 		}
-		if xs.IsErrBlobDlAdmission(err) {
-			if !blobDownload {
-				// b) threshold only: it's a GET - regular GET
-				if cmn.Rom.V(4, cos.ModAIS) {
-					nlog.Infoln("GET", lom.Cname(), "falling back to regular GET:", err)
-				}
-				return false, 0, nil
-			}
-			ecode = http.StatusTooManyRequests
-			err = cmn.NewErrTooManyRequests(err, ecode)
-		}
-		if xid != "" {
-			// streaming w/ bytes on the wire - avoid "superfluous response"
-			nlog.Warningln("GET", lom.Cname(), "via blob-download["+xid+"]:", err)
-			err = nil
-		}
+		return xid != "", 0, nil
 	}
 
-	if xid == "" && err == nil {
-		// c) ditto - regular GET
+	admission := xs.IsErrBlobDlAdmission(err)
+	switch {
+	case xs.IsErrBlobDlOneChunk(err) || (admission && !explicit):
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Infoln("GET", lom.Cname(), "falling back to regular GET:", err)
+		}
 		return false, 0, nil
+	case admission:
+		ecode = http.StatusTooManyRequests
+		err = cmn.NewErrTooManyRequests(err, ecode)
+	case cmn.IsErrBusy(err):
+		ecode = http.StatusConflict
+	}
+	if xid != "" {
+		// already streaming - avoid a second response
+		nlog.Warningln("GET", lom.Cname(), "via blob-download["+xid+"]:", err)
+		err = nil
 	}
 	return true, ecode, err
 }
@@ -205,50 +200,61 @@ func (t *target) blobdlWlock(params *core.BlobParams, oa *cmn.ObjAttrs) (string,
 	return t._blobdl(params, oa, nil)
 }
 
-// blobdlLocked mirrors cold GET's locking:
-// - qualify under rlock
-// - upgrade rlock -> wlock
-// - hold wlock through the blocking operation
-func (t *target) blobdlLocked(params *core.BlobParams, rsphdr *rsphdr) (string, core.Xact, error) {
-	debug.Func(func() { debug.Assert(params.RespWriter != nil && rsphdr != nil && rsphdr.hdr != nil) })
-	if err := t.checkBlobdlCap(); err != nil {
-		return "", nil, err
-	}
+// qualify under rlock, then upgrade and hold the wlock through the download
+// - 304 or 412: return the remote validators in resp
+// - empty xid without status or error: fall back to regular GET
+func (t *target) blobdlLocked(params *core.BlobParams, resp *rsphdr, conds http.Header) (xid string, ecode int, err error) {
+	debug.Func(func() { debug.Assert(params.RespWriter != nil && resp != nil && resp.hdr != nil) })
 	var uplock *_uplock
 	lom := params.Lom
 
 	// policy: an explicit blob GET fails w/ ErrBusy when there's a write in progress
 	if !lom.TryLock(false) {
-		return "", nil, cmn.NewErrBusy("blob", lom.Cname())
+		return "", 0, cmn.NewErrBusy("blob", lom.Cname())
 	}
 	debug.Func(func() { debug.Assert(lom.IsLocked() == apc.LockRead) })
 
 do:
-	oa, deleted, err := lom.LoadLatest(params.Msg.LatestVer)
+	oa, ecode, err := lom.LoadLatestWithStatus(params.Msg.LatestVer)
 	switch {
-	case deleted: // remotely
-		debug.Func(func() { debug.Assert(params.Msg.LatestVer && err != nil) })
-		lom.Unlock(false)
-		return "", nil, err
 	case oa != nil:
 		debug.Func(func() { debug.Assert(params.Msg.LatestVer && err == nil) })
 		// remotely newer
 	case err == nil:
 		lom.Unlock(false)
-		return "", nil, nil // the object is already warm and can be served directly
-	case !cmn.IsErrObjNought(err):
+		return "", 0, nil // the object is already warm and can be served directly
+	case ecode != 0 || !cmn.IsErrObjNought(err):
 		lom.Unlock(false)
-		return "", nil, err
+		return "", ecode, err
 	default:
-		oa, _, err = t.HeadCold(context.Background(), lom, nil /*origReq*/)
+		oa, ecode, err = t.HeadCold(context.Background(), lom, nil /*origReq*/)
 		if err != nil {
 			lom.Unlock(false)
-			return "", nil, err
+			return "", ecode, err
 		}
 	}
 	if params.BlobThreshold > 0 && oa.Size < params.BlobThreshold {
 		lom.Unlock(false)
-		return "", nil, nil
+		return "", 0, nil
+	}
+
+	if conds != nil {
+		v := s3.GetValidators(oa)
+		status, ready := s3.EvalColdReadConds(conds, v)
+		if !ready || (status == 0 && !canPinBlob(lom.Bck().RemoteBck().Provider, oa)) {
+			lom.Unlock(false)
+			return "", 0, nil
+		}
+		resp.oa, resp.v = oa, &v // respond with the evaluated validators
+		if status != 0 {
+			lom.Unlock(false)
+			return "", status, nil
+		}
+	}
+
+	if err := t.checkBlobdlCap(); err != nil {
+		lom.Unlock(false)
+		return "", http.StatusInsufficientStorage, err
 	}
 
 	// see the `goi.lom.UpgradeLock()` path in tgtobj.go
@@ -259,11 +265,30 @@ do:
 		}
 		if err = uplock.do(lom); err != nil {
 			lom.Unlock(false)
-			return "", nil, err
+			return "", 0, err
 		}
 		goto do
 	}
-	return t._blobdl(params, oa, rsphdr)
+	xid, _, err = t._blobdl(params, oa, resp)
+	return xid, 0, err
+}
+
+// a conditional GET must pin every range to the revision checked by HEAD
+func canPinBlob(provider string, oa *cmn.ObjAttrs) bool {
+	var pin core.ObjPin
+	pin.Init(provider, oa)
+	switch provider {
+	case apc.AWS:
+		return pin.ETag != "" || pin.Version != ""
+	case apc.GCP:
+		return pin.Version != ""
+	case apc.AIS:
+		return oa.Version() != "" // see AISbp.GetObjReader
+	case apc.Azure, apc.OCI:
+		return pin.ETag != ""
+	default:
+		return false
+	}
 }
 
 // returns an empty xid ("") if nothing to do

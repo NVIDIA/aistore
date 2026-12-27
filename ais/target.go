@@ -938,10 +938,6 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		}
 	}
 
-	var (
-		blobDownload = cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload))
-		thresholdStr = r.Header.Get(apc.HdrBlobThreshold)
-	)
 	if dpq.get(apc.QparamETLName) != "" {
 		if versionID := dpq.get(apc.QparamVersionID); versionID != "" {
 			return lom, http.StatusNotImplemented, errVersionNA(versionID)
@@ -950,10 +946,14 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		return lom, 0, nil
 	}
 
-	hasS3Conds := dpq.s3conds(r.Header)
-	if (blobDownload || thresholdStr != "") && !dpq.has(apc.QparamVersionID) && !hasS3Conds {
-		// regular GET handles S3 preconditions and version selection
-		if done, ecode, err := t.getBlob(w, r, dpq, lom, blobDownload, thresholdStr); done {
+	var (
+		blob    = cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload))
+		thresh  = r.Header.Get(apc.HdrBlobThreshold)
+		s3conds = dpq.s3conds(r.Header)
+	)
+	// regular GET handles version selection
+	if (blob || thresh != "") && !dpq.has(apc.QparamVersionID) {
+		if done, ecode, err := t.getBlob(w, r, dpq, lom, thresh, blob, s3conds); done {
 			return lom, ecode, err
 		}
 	}
@@ -974,7 +974,7 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		goi.t = t
 		goi.lom = lom
 		goi.dpq = dpq
-		goi.hasS3Conds = hasS3Conds
+		goi.hasS3Conds = s3conds
 		goi.req = r
 		goi.w = w
 		goi.ctx = context.Background()
