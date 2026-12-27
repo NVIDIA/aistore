@@ -53,6 +53,7 @@ const (
 	lsoCtxPageError            // fail the second call once
 	lsoCtxPageTimeout          // return the first page, then block
 	lsoCtxLastPage             // empty final page
+	lsoCtxHeadFailure          // empty list, object HEAD returns 503
 	lsoCtxFinalPages           // empty pages, then an empty final page
 	lsoCtxListFailure          // empty first page, then fail
 	lsoCtxSlowPrefetch         // repeated pages, object GETs block until canceled
@@ -541,11 +542,15 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(&remote.smap)
 		return
 	}
+	b := remote.lookup(r)
 	if r.Method == http.MethodHead {
+		if b != nil && b.mode == lsoCtxHeadFailure && strings.HasPrefix(r.URL.Path, apc.URLPathObjects.S+"/") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set(apc.HdrBucketProps, "{}")
 		return
 	}
-	b := remote.lookup(r)
 	if b == nil {
 		http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
 		return
@@ -566,7 +571,7 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	n := b.calls.Add(1)
 	switch b.mode {
-	case lsoCtxLastPage, lsoCtxFinalPages:
+	case lsoCtxLastPage, lsoCtxFinalPages, lsoCtxHeadFailure:
 		w.Header().Set(cos.HdrContentType, cos.ContentMsgPack)
 		page := &cmn.LsoRes{}
 		if b.mode == lsoCtxFinalPages && n <= lsoCtxStress {
