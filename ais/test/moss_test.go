@@ -124,6 +124,27 @@ func getDefaultBucket(m *ioContext, test *mossConfig) cmn.Bck {
 	return m.bck // Use the existing bucket
 }
 
+func TestMossDefaultNamespace(t *testing.T) {
+	bp := tools.BaseAPIParams(tools.GetPrimaryURL())
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS, Ns: cmn.Ns{Name: "blue"}}
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+
+	const data = "blue-data"
+	_, err := api.PutObject(&api.PutArgs{
+		BaseParams: bp, Bck: bck, ObjName: "sample", Reader: readers.NewBytes([]byte(data)),
+	})
+	tassert.CheckFatal(t, err)
+
+	req := &apc.MossReq{In: []apc.MossIn{{ObjName: "sample"}}}
+	var buf bytes.Buffer
+	resp, err := api.GetBatch(bp, bck, req, &buf)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(resp.Out) == 1 && resp.Out[0].Provider == bck.Provider, "unexpected response: %+v", resp.Out)
+	entries := _rngEntries(t, "", buf.Bytes())
+	tassert.Fatalf(t, len(entries) == 1, "expected one entry, got %d", len(entries))
+	tassert.Fatalf(t, string(entries[0].data) == data, "got %q, expected %q", entries[0].data, data)
+}
+
 func TestMoss(t *testing.T) {
 	var (
 		numPlainObjs = 300 // plain objects to create

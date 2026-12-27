@@ -73,6 +73,15 @@ func GetBatch(bp BaseParams, bck cmn.Bck, req *apc.MossReq, w io.Writer) (resp a
 		}
 	} else {
 		_, err = rp.readMultipart(&resp, w)
+		// Forwarded objects echo the input provider even when the default bucket applies.
+		if err == nil && bck.Provider != "" && len(resp.Out) == len(req.In) {
+			for i := range resp.Out {
+				in := &req.In[i]
+				if in.Bucket == "" && in.Uname == "" {
+					resp.Out[i].Provider = bck.Provider
+				}
+			}
+		}
 	}
 	FreeRp(rp)
 	if q != nil {
@@ -133,9 +142,6 @@ func _checkMossResp(hdr http.Header) error {
 func _makeMossReq(bp BaseParams, bck cmn.Bck, req *apc.MossReq) (*ReqParams, url.Values, error) {
 	bp.Method = http.MethodGet
 
-	// - set path with the specified default `bck` unless empty
-	// - make sure every entry in the request has bucket defined explicitly
-	// - see related  _bucket() in x-moss
 	q, path, err := _bucket(&bck, req)
 	if err != nil {
 		return nil, nil, err
@@ -155,24 +161,17 @@ func _makeMossReq(bp BaseParams, bck cmn.Bck, req *apc.MossReq) (*ReqParams, url
 }
 
 func _bucket(bck *cmn.Bck, req *apc.MossReq) (q url.Values, path string, err error) {
-	nodflt := bck.IsEmpty()
-
-	// _may_ mutate user's apc.MossReq
-	for i := range req.In {
-		in := &req.In[i]
-		if in.Uname == "" && in.Bucket == "" {
-			if nodflt {
+	if bck.IsEmpty() {
+		for i := range req.In {
+			in := &req.In[i]
+			if in.Uname == "" && in.Bucket == "" {
 				return nil, "", fmt.Errorf("missing bucket specification for (name:%s idx:%d)", in.ObjName, i)
 			}
-			in.Bucket = bck.Name
-			in.Provider = bck.Provider
 		}
+		return nil, apc.URLPathML.Join(apc.Moss), nil
 	}
 
-	if nodflt {
-		path = apc.URLPathML.Join(apc.Moss)
-		return nil, path, nil
-	}
+	// Keep the default bucket in the URL: per-entry bucket names omit the namespace.
 	q = qalloc()
 	bck.SetQuery(q)
 	path = apc.URLPathML.Join(apc.Moss, bck.Name)
