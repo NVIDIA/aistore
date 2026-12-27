@@ -503,6 +503,35 @@ func TestPodDerivedID(t *testing.T) {
 // query parsing -----------------------------------------------------------------------
 //
 
+func TestS3BucketWriteQuery(t *testing.T) {
+	check := func(method, raw string, want bool) {
+		t.Helper()
+		q, err := url.ParseQuery(raw)
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, _validWriteQ(method, q) == want, "%s %q: expected valid=%t", method, raw, want)
+	}
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		check(method, "", true)
+		check(method, "AWSAccessKeyId=id&Expires=1&Signature=sig", true)
+		check(method, "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=sig", true)
+		check(method, "tagging", false)
+		check(method, "X-Amz-Signature=sig&%63ors", false)
+	}
+	check(http.MethodDelete, "x-id=DeleteBucket", true)
+	check(http.MethodDelete, "delete", true)
+	check(http.MethodDelete, "delete=&x-id=DeleteObjects", true)
+	check(http.MethodDelete, "x-id=DeleteBucketTagging", false)
+	check(http.MethodDelete, "x-id=DeleteBucket&x-id=DeleteObjects", false)
+	check(http.MethodDelete, "delete&policy", false)
+	check(http.MethodDelete, "delete&x-id=DeleteBucket", false)
+	check(http.MethodDelete, "versioning", false)
+	check(http.MethodPut, "x-id=CreateBucket", true)
+	check(http.MethodPut, "versioning&x-id=PutBucketVersioning", true)
+	check(http.MethodPut, "versioning&policy", false)
+	check(http.MethodPut, "x-id=PutBucketPolicy", false)
+	check(http.MethodPut, "delete", false)
+}
+
 func TestDpqETLTransformArgs(t *testing.T) {
 	for _, args := range []string{
 		`{"value":"a+b%20&c"}`,

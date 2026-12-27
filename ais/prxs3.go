@@ -126,9 +126,11 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(apiItems) == 1 {
-			q := r.URL.Query()
-			_, versioning := q[s3.QparamVersioning]
-			if versioning {
+			q := p._parseBckWriteQuery(w, r, apiItems[0])
+			if q == nil {
+				return
+			}
+			if q.Has(s3.QparamVersioning) {
 				p.putBckVersioningS3(w, r, apiItems[0])
 				return
 			}
@@ -160,13 +162,12 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(apiItems) == 1 {
-			q := r.URL.Query()
-			if q.Has(s3.QparamMultiDelete) {
-				p.delMultipleObjs(w, r, apiItems[0])
+			q := p._parseBckWriteQuery(w, r, apiItems[0])
+			if q == nil {
 				return
 			}
-			if q.Has(s3.QparamCORS) || q.Has(s3.QparamPolicy) || q.Has(s3.QparamLifecycle) {
-				p.unsupported(w, r, apiItems[0])
+			if q.Has(s3.QparamMultiDelete) {
+				p.delMultipleObjs(w, r, apiItems[0])
 				return
 			}
 			// perms: apc.AceDestroyBucket
@@ -198,6 +199,46 @@ func (p *proxy) bckNamesFromBMD(w http.ResponseWriter) {
 	w.Header().Set(cos.HdrContentType, cos.ContentXML)
 	sgl.WriteTo2(w)
 	sgl.Free()
+}
+
+// methods (PUT, DELETE): check query params
+func (p *proxy) _parseBckWriteQuery(w http.ResponseWriter, r *http.Request, bucket string) url.Values {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument, Status: http.StatusBadRequest})
+		return nil
+	}
+	if !_validWriteQ(r.Method, q) {
+		p.unsupported(w, r, bucket)
+		return nil
+	}
+	return q
+}
+
+func _validWriteQ(method string, q url.Values) bool {
+	var sub, op string
+	if method == http.MethodPut {
+		sub = s3.QparamVersioning
+		op = cos.Ternary(q.Has(sub), "PutBucketVersioning", "CreateBucket")
+	} else {
+		debug.Assert(method == http.MethodDelete)
+		sub = s3.QparamMultiDelete
+		op = cos.Ternary(q.Has(sub), "DeleteObjects", "DeleteBucket")
+	}
+	for key, vals := range q {
+		switch key {
+		case sub, s3.QparamAccessKeyID, s3.QparamExpires, s3.QparamSignature:
+		case s3.QparamXID:
+			if len(vals) != 1 || vals[0] != op {
+				return false
+			}
+		default:
+			if !strings.HasPrefix(key, s3.HeaderPrefix) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // +gen:endpoint PUT /s3/{bucket-name}
@@ -847,7 +888,7 @@ func (p *proxy) getBckVersioningS3(w http.ResponseWriter, r *http.Request, bucke
 }
 
 // GET /s3/<bucket-name>?lifecycle|cors|policy|acl
-// DELETE /s3/<bucket-name>?lifecycle|cors|policy
+// PUT, DELETE /s3/<bucket-name>?<unsupported-subresource>
 func (p *proxy) unsupported(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, ecode, err := meta.InitByNameOnly(bucket, p.owner.bmd); err != nil {
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})

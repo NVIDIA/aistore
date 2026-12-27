@@ -257,28 +257,44 @@ func TestS3TargetEmptyBucket(t *testing.T) {
 	tassert.CheckFatal(t, api.Health(bp))
 }
 
-func TestS3DeleteBucketSubresources(t *testing.T) {
+func TestS3BucketSubresources(t *testing.T) {
 	proxyURL := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(proxyURL)
-	for _, query := range []string{"cors", "policy=", "lifecycle"} {
-		t.Run(query, func(t *testing.T) {
-			bck := cmn.Bck{Name: "test-s3-delete-" + trand.String(6), Provider: apc.AIS}
-			tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
-
+	bck := cmn.Bck{Name: "test-s3-sub-" + trand.String(6), Provider: apc.AIS}
+	const objName = "keep"
+	data := []byte("original")
+	check := func(method, query string, want int) {
+		t.Run(method+"/"+query, func(t *testing.T) {
 			reqURL := proxyURL + apc.URLPathS3.Join(bck.Name) + "?" + query
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, reqURL, http.NoBody)
+			req, err := http.NewRequestWithContext(t.Context(), method, reqURL, http.NoBody)
 			tassert.CheckFatal(t, err)
 			api.SetAuxHeaders(req, &bp)
 			resp, err := bp.Client.Do(req)
 			tassert.CheckFatal(t, err)
 			resp.Body.Close()
-			tassert.Errorf(t, resp.StatusCode == http.StatusNotImplemented,
-				"expected status %d, got %d", http.StatusNotImplemented, resp.StatusCode)
+			tassert.Errorf(t, resp.StatusCode == want, "expected status %d, got %d", want, resp.StatusCode)
 
-			_, err = api.HeadBucket(bp, bck, false)
-			tassert.CheckFatal(t, err)
+			if want != http.StatusNotFound {
+				var got bytes.Buffer
+				_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &got})
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, bytes.Equal(got.Bytes(), data), "unexpected object data %q", got.Bytes())
+			}
 		})
 	}
+	check(http.MethodPut, "policy", http.StatusNotFound)
+	// must still be able to create the bucket
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	tools.PutObject(t, bck, objName, readers.NewBytes(data), uint64(len(data)))
+
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		for _, query := range []string{"cors", "policy=", "lifecycle", "tagging", "encryption", "replication", "unknown"} {
+			check(method, query, http.StatusNotImplemented)
+		}
+		check(method, "cors=%zz", http.StatusBadRequest)
+	}
+	check(http.MethodPut, "versioning&policy", http.StatusNotImplemented)
+	check(http.MethodDelete, "delete&policy", http.StatusNotImplemented)
 }
 
 func TestS3RejectsOversizedXMLBody(t *testing.T) {
