@@ -179,11 +179,13 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 		_, ecode, err = core.T.HeadCold(rp.r.BackendCtx(), src, nil /*origReq*/)
 	}
 
-	if (err == nil && ecode == 0) || !cos.IsNotExist(err, ecode) /*not complaining*/ {
-		return nil
+	if err != nil {
+		if cos.IsNotExist(err, ecode) {
+			rp.remove(dst, nil)
+		} else {
+			rp.r.AddErr(err, 4, cos.ModXs) // (bad status => non-nil err)
+		}
 	}
-
-	rp.remove(dst, nil)
 	return nil
 }
 
