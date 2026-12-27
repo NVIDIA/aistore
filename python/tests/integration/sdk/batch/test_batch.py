@@ -11,6 +11,7 @@ from unittest.mock import patch
 from aistore.sdk.batch.errors import BatchTruncatedError
 from aistore.sdk.errors import AISError
 from aistore.sdk.const import GB_IN, GB_MISSING_FILES_DIR
+from aistore.sdk.namespace import Namespace
 
 from tests.integration import REMOTE_SET
 from tests.integration.sdk.parallel_test_base import ParallelTestBase
@@ -390,6 +391,28 @@ class TestBatch(ParallelTestBase):  # pylint: disable=too-many-public-methods
         self.assertIn("Batch", repr_str, "Repr should contain 'Batch'")
         self.assertIn("1", repr_str, "Repr should show number of objects")
         self.assertIn(".tar.gz", repr_str, "Repr should show output format")
+
+    def test_batch_default_namespace(self):
+        """Only an explicit bucket override should select the same-named global bucket."""
+        global_bucket = self._create_bucket()
+        blue = self.client.bucket(global_bucket.name, namespace=Namespace(name="blue"))
+        blue.create()
+        self.addCleanup(blue.delete)
+        name = self.obj_prefix
+        blue.object(name).get_writer().put_content(b"blue-data")
+        global_bucket.object(name).get_writer().put_content(b"global-data")
+
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                batch = self.client.batch([name], bucket=blue, streaming_get=streaming)
+                batch.add(name, bck=global_bucket.name, provider="ais")
+                batch.add(f"{name}-missing")
+                results = list(batch.get())
+                self.assertEqual(
+                    [data for _, data in results], [b"blue-data", b"global-data", b""]
+                )
+                self.assertEqual(results[0][0].provider, "ais")
+                self.assertTrue(results[2][0].err_msg)
 
     def test_batch_multiple_buckets(self):
         """

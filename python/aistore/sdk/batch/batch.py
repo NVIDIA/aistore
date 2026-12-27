@@ -17,11 +17,12 @@ from aistore.sdk.batch.types import MossIn, MossOut, MossReq, MossResp
 from aistore.sdk.bucket import Bucket
 from aistore.sdk.const import (
     EXT_TAR,
+    GB_BCK,
+    GB_IN,
     HEADER_CONTENT_TYPE,
     HTTP_METHOD_GET,
     JSON_CONTENT_TYPE,
     QPARAM_COLOC,
-    QPARAM_PROVIDER,
     URL_PATH_GB,
 )
 from aistore.sdk.enums import Colocation
@@ -255,6 +256,7 @@ class Batch:
                     raise ValueError(_BUCKET_REQUIRED_MSG)
                 bck = self.bucket.name
                 provider = self.bucket.provider.value
+                extra["inherits_bucket"] = True
             moss_in = MossIn(
                 obj_name=obj,
                 bck=bck,
@@ -295,6 +297,16 @@ class Batch:
         """
         self.request.moss_in = []
         return self
+
+    def _request_payload(self) -> dict:
+        payload = self.request.dict()
+        if self.bucket and self.bucket.namespace:
+            # Only the bucket name overrides the namespace. Forwarded multipart
+            # responses copy the provider from the entry (xs/moss.go).
+            for entry, item in zip(self.requests_list, payload[GB_IN]):
+                if entry.inherits_bucket:
+                    del item[GB_BCK]
+        return payload
 
     def get(
         self,
@@ -377,7 +389,7 @@ class Batch:
 
         if self.bucket:
             url_path = f"{URL_PATH_GB}/{self.bucket.name}"
-            params[QPARAM_PROVIDER] = self.bucket.provider.value
+            params = self.bucket.qparam.copy()
 
         if self.request.colocation and self.request.colocation > Colocation.NONE:
             params[QPARAM_COLOC] = str(self.request.colocation)
@@ -389,7 +401,7 @@ class Batch:
             params=params,
             headers={HEADER_CONTENT_TYPE: JSON_CONTENT_TYPE},
             stream=True,
-            json=self.request.dict(),
+            json=self._request_payload(),
         )
 
         if raw:

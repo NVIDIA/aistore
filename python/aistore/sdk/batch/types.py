@@ -36,6 +36,7 @@ class MossIn(BaseModel):
     """Matches apc.MossIn in Go."""
 
     obj_name: str = Field(alias=GB_OBJNAME)  # name of the object
+    inherits_bucket: bool = Field(default=False, exclude=True, repr=False)
     # Optional fields
     bck: Optional[str] = Field(
         default=None, alias=GB_BCK

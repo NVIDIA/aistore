@@ -19,7 +19,6 @@ from aistore.sdk.batch.extractor.archive_stream_extractor import ArchiveStreamEx
 from aistore.sdk.batch.multipart.multipart_decoder import MultipartDecoder
 from aistore.sdk.batch.types import MossIn, MossOut, MossResp
 from aistore.sdk.bucket import Bucket
-from aistore.sdk.provider import Provider
 from aistore.sdk.const import QPARAM_COLOC
 from aistore.sdk.enums import Colocation
 from aistore.sdk.errors import AISError, ErrBckNotFound
@@ -40,10 +39,7 @@ class TestBatch(unittest.TestCase):
         """Set up test fixtures before each test method."""
         self.mock_request_client = Mock(spec=RequestClient)
 
-        # Setup mock bucket
-        self.mock_bucket = Mock(spec=Bucket)
-        self.mock_bucket.name = "test-bucket"
-        self.mock_bucket.provider = Provider.AIS
+        self.mock_bucket = Bucket("test-bucket", self.mock_request_client)
 
     def test_batch_init_empty(self):
         """Test Batch initialization with no objects."""
