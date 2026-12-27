@@ -18,7 +18,6 @@ const (
 	QparamLifecycle         = "lifecycle"
 	QparamCORS              = "cors"
 	QparamPolicy            = "policy"
-	QparamTagging           = "tagging"
 	QparamACL               = "acl"
 	QparamMultiDelete       = "delete"             // delete multiple objects in a single request
 	QparamMaxKeys           = "max-keys"           // maximum number of objects to return in listing
@@ -36,6 +35,17 @@ const (
 	QparamMptMaxUploads     = "max-uploads"
 	QparamMptKeyMarker      = "key-marker"
 	QparamMptUploadIDMarker = "upload-id-marker"
+
+	// object subresources (not supported; see also QparamACL)
+	QparamAnnotation = "annotation"
+	QparamAttributes = "attributes"
+	QparamEncryption = "encryption"
+	QparamLegalHold  = "legal-hold"
+	QparamPart       = "part" // GetPart, distinct from partNumber (GetObject)
+	QparamRename     = "renameObject"
+	QparamRetention  = "retention"
+	QparamTagging    = "tagging"
+	QparamTorrent    = "torrent"
 
 	QparamAccessKeyID = "AWSAccessKeyId"
 	QparamExpires     = "Expires"

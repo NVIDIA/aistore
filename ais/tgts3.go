@@ -60,8 +60,13 @@ func (t *target) s3Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(apiItems) > 1 && rejectObjTaggingS3(w, r) {
-		return
+	// [backward compatibility] pre-5.3 proxies may redirect unsupported object subresources
+	if len(apiItems) > 1 {
+		for key := range dpq.m {
+			if s3.RejectObjSub(w, r, apiItems, key) {
+				return
+			}
+		}
 	}
 
 	switch r.Method {

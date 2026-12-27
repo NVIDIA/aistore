@@ -1280,13 +1280,10 @@ func TestS3SpecialObjectKeys(t *testing.T) {
 	})
 }
 
-func TestS3ObjectTagging(t *testing.T) {
-	const (
-		data = "data-original"
-		tags = "<Tagging><TagSet><Tag><Key>dataset</Key><Value>v1</Value></Tag></TagSet></Tagging>"
-	)
+func TestS3ObjectSubresources(t *testing.T) {
+	const data = "data-original"
 	bp := tools.BaseAPIParams()
-	bck := cmn.Bck{Name: "test-s3-tagging-" + trand.String(6), Provider: apc.AIS}
+	bck := cmn.Bck{Name: "test-s3-objsub-" + trand.String(6), Provider: apc.AIS}
 	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
 
 	request := func(t *testing.T, method, key, body string, status int) (string, []byte) {
@@ -1300,37 +1297,59 @@ func TestS3ObjectTagging(t *testing.T) {
 		buf, err := io.ReadAll(resp.Body)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, resp.StatusCode == status, "%s %s: expected %d, got %d: %s", method, key, status, resp.StatusCode, buf)
-		if status == http.StatusNotImplemented {
-			tassert.Errorf(t, resp.Request.Response == nil, "unexpected redirect for object tagging")
+		if status == http.StatusNotImplemented || status == http.StatusBadRequest {
+			tassert.Errorf(t, resp.Request.Response == nil, "unexpected redirect for %s %s", method, key)
 		}
 		return resp.Header.Get(cos.HdrETag), buf
 	}
 
-	for _, method := range []string{http.MethodPut, http.MethodGet, http.MethodDelete} {
-		var body string
-		if method == http.MethodPut {
-			body = tags
-		}
-		for _, state := range []string{"existing", "missing"} {
-			key := state + "/" + method
-			t.Run(key, func(t *testing.T) {
-				var etag string
-				if state == "existing" {
-					etag, _ = request(t, http.MethodPut, key, data, http.StatusOK)
-					tassert.Fatal(t, etag != "", "missing ETag")
-				}
-				_, buf := request(t, method, key+"?tagging", body, http.StatusNotImplemented)
-				var s3Err aiss3.Error
-				tassert.CheckFatal(t, xml.Unmarshal(buf, &s3Err))
-				tassert.Errorf(t, s3Err.Code == aiss3.ErrCodeNotImplemented, "unexpected error: %s", buf)
+	t.Run("malformed-key", func(t *testing.T) {
+		const key = "malformed"
+		request(t, http.MethodPut, key, data, http.StatusOK)
+		_, buf := request(t, http.MethodDelete, key+"?x-id=DeleteObject&%zz", "", http.StatusBadRequest)
+		var s3Err aiss3.Error
+		tassert.CheckFatal(t, xml.Unmarshal(buf, &s3Err))
+		tassert.Errorf(t, s3Err.Code == aiss3.ErrCodeInvalidArgument, "unexpected error: %s", buf)
+		_, buf = request(t, http.MethodGet, key, "", http.StatusOK)
+		tassert.Errorf(t, string(buf) == data, "unexpected object: %q", buf)
+	})
 
-				if state == "missing" {
-					request(t, http.MethodGet, key, "", http.StatusNotFound)
-					return
+	for _, tc := range []struct {
+		method  string
+		queries []string
+	}{
+		{http.MethodPut, []string{"tagging", "%74agging", "acl", "annotation", "encryption", "legal-hold", "renameObject", "retention"}},
+		{http.MethodGet, []string{
+			"tagging", "acl", "annotation", "attributes", "legal-hold", "retention", "torrent",
+			"part&partNumber=1&uploadId=test",
+		}},
+		{http.MethodDelete, []string{"tagging", "annotation"}},
+	} {
+		for _, query := range tc.queries {
+			t.Run(tc.method+"/"+query, func(t *testing.T) {
+				var (
+					body      string
+					sub, _, _ = strings.Cut(query, "&")
+					key       = tc.method + "/" + strings.TrimPrefix(sub, "%")
+					missing   = key + "-missing"
+				)
+				if tc.method == http.MethodPut {
+					body = "<Subresource/>"
 				}
+				etag, _ := request(t, http.MethodPut, key, data, http.StatusOK)
+				tassert.Fatal(t, etag != "", "missing ETag")
+
+				for _, name := range []string{key, missing} {
+					_, buf := request(t, tc.method, name+"?"+query, body, http.StatusNotImplemented)
+					var s3Err aiss3.Error
+					tassert.CheckFatal(t, xml.Unmarshal(buf, &s3Err))
+					tassert.Errorf(t, s3Err.Code == aiss3.ErrCodeNotImplemented, "unexpected error: %s", buf)
+				}
+
 				gotETag, buf := request(t, http.MethodGet, key, "", http.StatusOK)
 				tassert.Errorf(t, string(buf) == data, "unexpected object: %q", buf)
 				tassert.Errorf(t, gotETag == etag, "ETag changed")
+				request(t, http.MethodGet, missing, "", http.StatusNotFound)
 			})
 		}
 	}

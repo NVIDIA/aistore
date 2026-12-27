@@ -121,6 +121,26 @@ func JoinValidateOname(w http.ResponseWriter, r *http.Request, items []string) (
 	return
 }
 
+// reject unsupported object subresources and malformed query keys
+// (POST ?restore and ?select are rejected by proxy)
+func RejectObjSub(w http.ResponseWriter, r *http.Request, items []string, key string) bool {
+	sub, err := url.QueryUnescape(key)
+	if err != nil {
+		WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
+		return true
+	}
+	switch sub {
+	case QparamACL, QparamAnnotation, QparamAttributes, QparamEncryption, QparamLegalHold,
+		QparamPart, QparamRename, QparamRetention, QparamTagging, QparamTorrent:
+		if _, err := JoinValidateOname(w, r, items); err == nil {
+			err = cmn.NewErrUnsupp(r.Method, "object "+sub)
+			WriteErr(w, r, ErrInfo{Err: err, Status: http.StatusNotImplemented})
+		}
+		return true
+	}
+	return false
+}
+
 // parse S3 `x-amz-copy-source` header => (bucket, object name, version ID)
 // - format: [/]bucket/object[?versionId=ID], URL-encoded
 // - split off the query at the first literal '?' before unescaping (escaped "%3F" belongs to the name)
