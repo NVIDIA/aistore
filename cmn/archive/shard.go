@@ -146,23 +146,20 @@ func BuildShardIndex(r io.ReaderAt, srcSize int64, srcCksum *cos.Cksum) (*ShardI
 			return nil, _emitErr("tar reader failure: %w", err)
 		}
 		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeRegA:
-			if isPAXSparse(hdr) {
-				sparse[hdr.Name] = struct{}{} // same as tar.TypeGNUSparse below
-				continue
-			}
-			// regular file - index below
-		case tar.TypeGNUSparse:
-			sparse[hdr.Name] = struct{}{}
-			continue // not indexed: logical size != physical; caller falls back to sequential scan
+		case tar.TypeReg, tar.TypeRegA, tar.TypeGNUSparse:
+			// regular or sparse file - handle below
 		default:
 			continue // skip directories, symlinks, devices, etc.
 		}
+		if len(ents)+len(sparse) >= shardIdxMaxEntries {
+			return nil, _emitErr("too many entries (max %d)", shardIdxMaxEntries)
+		}
+		if hdr.Typeflag == tar.TypeGNUSparse || isPAXSparse(hdr) {
+			sparse[hdr.Name] = struct{}{}
+			continue // not indexed: logical size != physical; caller falls back to sequential scan
+		}
 		if _, ok := sparse[hdr.Name]; ok {
 			continue
-		}
-		if len(ents) >= shardIdxMaxEntries {
-			return nil, _emitErr("too many entries (max %d)", shardIdxMaxEntries)
 		}
 		dataOffset, _ := sr.Seek(0, io.SeekCurrent)
 		debug.Func(func() { debug.Assert(dataOffset&(TarBlockSize-1) == 0, dataOffset) })
