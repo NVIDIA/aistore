@@ -14,6 +14,10 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
   `ListObjectFlag.NBI`). Both require AIStore v5.3 or later. Catch `AISError`
   instead of `NotImplementedError` for unsupported providers. Iterator errors are
   raised when the first page is requested.
+- **BREAKING**: `Bucket.write_dataset()` now stores a sample whose label function returns `0`
+  or `""`. Return `None` to mark the label as missing: the sample is skipped by default, and
+  written without that label with `skip_missing=False`. Integer labels need an attribute name
+  that WebDataset can encode them under, such as `cls`. Under `label` the write fails.
 
 ### Added
 
@@ -30,6 +34,8 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 
 ### Fixed
 
+- `Bucket.write_dataset()` no longer treats empty secondary files and falsy labels (such as
+  class `0`) as missing attributes.
 - `Object.props` and `ObjectReader.attributes` preserve commas in custom metadata values.
 - `MultipartUpload.create()` clears the previous session's parts when starting a new upload.
 - Build `Object.uname` with slash separators for object copies and direct reads.
