@@ -349,6 +349,11 @@ func TestCopyRegularChunkPreservesMetadata(t *testing.T) {
 	defer restoreTestChunks(src.Bprops(), chunks)
 	src.Bprops().Chunks.MaxMonolithicSize = cos.SizeIEC(len(data) + 1) // monolithic source
 
+	ckconf := src.CksumConf()
+	saved := *ckconf
+	defer func() { *ckconf = saved }()
+	ckconf.Type, ckconf.ValidateObjMove = cos.ChecksumCesXxh, true
+
 	src.SetCustomKey(mdKey, mdVal)
 	poi := &putOI{
 		t:       mockTarget,
@@ -380,7 +385,7 @@ func TestCopyRegularChunkPreservesMetadata(t *testing.T) {
 	err = dst.InitBck(&meta.Bck{Name: testBucket, Provider: apc.AIS, Ns: cmn.NsGlobal})
 	tassert.CheckFatal(t, err)
 
-	coi := &coi{Buf: make([]byte, cos.KiB), Config: cmn.GCO.Get()}
+	coi := &coi{Buf: make([]byte, cos.KiB), Config: cmn.GCO.Get(), OWT: cmn.OwtCopy}
 	res := coi._regular(mockTarget, src, dst, false /*lcopy*/)
 	tassert.CheckFatal(t, res.Err)
 
@@ -396,6 +401,12 @@ func TestCopyRegularChunkPreservesMetadata(t *testing.T) {
 	v, ok = check.GetCustomKey(mdKey)
 	tassert.Fatalf(t, ok && v == mdVal, "destination: expected %s=%s, got %q", mdKey, mdVal, v)
 	tassert.Fatalf(t, check.Version() == srcVer, "destination version %q vs source %q", check.Version(), srcVer)
+
+	// corrupt the source and retry the same-target copy
+	data[0] ^= 1
+	tassert.CheckFatal(t, os.WriteFile(src.FQN, data, cos.PermRWR))
+	res = coi._regular(mockTarget, src, dst, false /*lcopy*/)
+	tassert.Fatalf(t, cos.IsErrBadCksum(res.Err), "expected bad checksum, got %v", res.Err)
 }
 
 func TestCopyReaderChunkReleasesSourceLock(t *testing.T) {
