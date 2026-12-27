@@ -122,7 +122,7 @@ func JoinValidateOname(w http.ResponseWriter, r *http.Request, items []string) (
 // - format: [/]bucket/object[?versionId=ID], URL-encoded
 // - split off the query at the first literal '?' before unescaping (escaped "%3F" belongs to the name)
 // - path-unescape ('+' is a literal plus); upon malformed escape sequence use the raw value
-// - reject consecutive slashes (compare with s3Handler) and empty bucket or object
+// - reject consecutive or trailing slashes and empty bucket or object
 //
 // NOTE:
 // clients that re-escape the header **when following the redirect** make the target
@@ -154,8 +154,11 @@ func ParseCopyObjSrc(src string) (bucket, object, versionID string, err error) {
 	if strings.Contains(src, "//") {
 		return "", "", "", fmt.Errorf("invalid %s %q: consecutive slashes (\"//\") are not supported", cos.S3HdrObjSrc, src)
 	}
+	if strings.HasSuffix(src, "/") {
+		return "", "", "", fmt.Errorf("invalid %s %q: object names cannot end with a slash", cos.S3HdrObjSrc, src)
+	}
 	var found bool
-	bucket, object, found = strings.Cut(strings.Trim(src, "/"), "/") // in AWS examples the source starts with "/"
+	bucket, object, found = strings.Cut(strings.TrimPrefix(src, "/"), "/")
 	if !found || bucket == "" || object == "" {
 		return "", "", "", fmt.Errorf("invalid %s %q: expecting bucket/object", cos.S3HdrObjSrc, src)
 	}

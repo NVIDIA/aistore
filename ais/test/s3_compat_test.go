@@ -1101,7 +1101,9 @@ func TestS3SpecialObjectKeys(t *testing.T) {
 
 	proxyURL := tools.GetPrimaryURL()
 	bck := cmn.Bck{Name: "test-s3-special-" + trand.String(6), Provider: apc.AIS}
-	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Versioning: &cmn.VersionConfToSet{Enabled: apc.Ptr(true)},
+	}, true /*cleanup*/)
 
 	cfg, err := config.LoadDefaultConfig(t.Context(),
 		config.WithCredentialsProvider(getS3Credentials(t)),
@@ -1133,6 +1135,40 @@ func TestS3SpecialObjectKeys(t *testing.T) {
 		})
 		tassert.CheckFatal(t, err)
 	}
+	t.Run("trailing-slash", func(t *testing.T) {
+		version := func(key string) string {
+			op, err := api.HeadObjectV2(baseParams, bck, key, apc.GetPropsVersion, api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			return op.Version()
+		}
+		srcVer, dstVer := version("a"), version("a+")
+		tassert.Fatalf(t, srcVer != "" && dstVer != "", "missing object versions")
+
+		// Use wire paths so %2F reaches the server as an escaped slash, not literal %2F.
+		reject := func(method, key, src string) {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), method, *cfg.BaseEndpoint+"/"+bck.Name+"/"+key, http.NoBody)
+			tassert.CheckFatal(t, err)
+			api.SetAuxHeaders(req, &baseParams)
+			if src != "" {
+				req.Header.Set(cos.S3HdrObjSrc, bck.Name+"/"+src)
+			}
+			resp, err := cfg.HTTPClient.Do(req)
+			tassert.CheckFatal(t, err)
+			tassert.CheckFatal(t, resp.Body.Close())
+			tassert.Errorf(t, resp.StatusCode == http.StatusBadRequest, "%s %q (source %q): got %s", method, key, src, resp.Status)
+		}
+		for _, suffix := range []string{"/", "%2F"} {
+			reject(http.MethodPut, "a+", "a"+suffix)
+			reject(http.MethodPut, "a+"+suffix, "a")
+		}
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete} {
+			reject(method, "a/", "")
+			reject(method, "a%2F", "")
+		}
+		tassert.Errorf(t, version("a") == srcVer, "source version changed")
+		tassert.Errorf(t, version("a+") == dstVer, "destination version changed")
+	})
 	for _, obj := range objects {
 		head, err := client.HeadObject(t.Context(), &s3.HeadObjectInput{
 			Bucket: aws.String(bck.Name), Key: aws.String(obj.key),
