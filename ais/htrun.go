@@ -82,7 +82,7 @@ type htrun struct {
 
 	keepalive keepaliver
 	statsT    stats.Tracker
-	si        *meta.Snode
+	si        *meta.Snode  // immutable after init; membership flags live in the Smap
 	gmm       *memsys.MMSA // system pagesize-based memory manager and slab allocator
 	smm       *memsys.MMSA // small-size allocator (up to 4K)
 	ratelim   ratelim
@@ -116,9 +116,27 @@ func (h *htrun) errStopping() error {
 	return errors.New(h.si.Name() + " is stopping")
 }
 
-// NOTE: currently, only 'resume' (see also: kaSuspendMsg)
-func (h *htrun) smapUpdatedCB(_, _ *smapX, nfl, ofl cos.BitFlags) {
-	if ofl.IsAnySet(meta.SnodeMaintDecomm) && !nfl.IsAnySet(meta.SnodeMaintDecomm) {
+func (h *htrun) smapUpdatedCB(newSmap, oldSmap *smapX) {
+	if oldSmap == nil {
+		return
+	}
+	prev, self := oldSmap.GetNode(h.SID()), newSmap.GetNode(h.SID())
+	if self == nil {
+		return
+	}
+	if prev != nil {
+		if prev.Flags == self.Flags {
+			return
+		}
+		nlog.Infoln(h.si.String(), "flags: from", prev.Fl2S(), "to", self.Fl2S())
+		if !prev.InMaintOrDecomm() {
+			return
+		}
+	} else if !cos.NodeStateFlags(h.statsT.Get(cos.NodeAlerts)).IsSet(cos.MaintenanceMode) {
+		// force-join: the destination Smap may initially omit self
+		return
+	}
+	if !self.InMaintOrDecomm() {
 		h.statsT.ClrFlag(cos.NodeAlerts, cos.MaintenanceMode)
 		h.keepalive.ctrl(kaResumeMsg)
 	}
@@ -162,8 +180,22 @@ func (h *htrun) parseReqNoQuery(w http.ResponseWriter, r *http.Request, apireq *
 	return err
 }
 
+// report current endpoints and verifying key even when the Smap predates this process
+// (but not its flags: the primary may have since removed this node)
+func (h *htrun) siWithFlags(smap *smapX) *meta.Snode {
+	if smap != nil && h.ClusterStarted() {
+		if self := smap.GetNode(h.SID()); self != nil && self.Flags != 0 {
+			debug.Assert(h.si.Flags == 0)
+			si := h.si.Clone()
+			si.Flags = self.Flags
+			return si
+		}
+	}
+	return h.si
+}
+
 func (h *htrun) cluMeta(opts cmetaFillOpt) (*cluMeta, error) {
-	cm := &cluMeta{SI: h.si}
+	cm := &cluMeta{}
 	if voteInProgress() != nil {
 		cm.Flags = cm.Flags.Set(cos.VoteInProgress)
 	}
@@ -177,8 +209,9 @@ func (h *htrun) cluMeta(opts cmetaFillOpt) (*cluMeta, error) {
 			return nil, err
 		}
 	}
-	// don't send Smap when it is undergoing changes (and is about to get metasync-ed)
 	smap := h.owner.smap.get()
+	cm.SI = h.siWithFlags(smap)
+	// don't send Smap when it is undergoing changes (and is about to get metasync-ed)
 	if !opts.skipSmap {
 		cm.Smap = smap
 	}
@@ -590,9 +623,7 @@ func (h *htrun) loadSmap() (smap *smapX, reliable bool) {
 		return nil, false
 	}
 
-	//
-	// NOTE: not enforcing Snode's immutability - in particular, IPs that may change upon restart in K8s
-	//
+	// endpoints may change on restart (e.g., in K8s)
 	if _, err := smap.IsDupNet(h.si); err != nil {
 		nlog.Warningln(err, "- proceeding with the loaded", smap.String(), "anyway...")
 	}
@@ -1511,7 +1542,7 @@ func (h *htrun) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Val
 			w.Header().Set(apc.HdrNodeVersion, cmn.VersionAIStore)
 		}
 	case apc.WhatSnode:
-		body = h.si
+		body = h.siWithFlags(h.owner.smap.get())
 	case apc.WhatLog:
 		if cos.IsParseBool(query.Get(apc.QparamAllLogs)) {
 			tempdir := h.sendAllLogs(w, r, query)
@@ -1525,7 +1556,7 @@ func (h *htrun) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Val
 		return
 	case apc.WhatNodeStats:
 		statsNode := h.statsT.GetStats()
-		statsNode.Snode = h.si
+		statsNode.Snode = h.siWithFlags(h.owner.smap.get())
 		if cos.AcceptsMsgPack(r.Header) {
 			h.writeMsgPack(w, statsNode, "httpdaeget-"+what)
 			return
@@ -1554,7 +1585,7 @@ func (h *htrun) statsAndStatus() (ds *stats.NodeStatus) {
 	smap := h.owner.smap.get()
 	ds = &stats.NodeStatus{
 		Node: stats.Node{
-			Snode: h.si,
+			Snode: h.siWithFlags(smap),
 		},
 		Cluster: cos.NodeStateInfo{
 			Flags: cos.NodeStateFlags(h.statsT.Get(cos.NodeAlerts)),
@@ -1565,7 +1596,12 @@ func (h *htrun) statsAndStatus() (ds *stats.NodeStatus) {
 		Version:        daemon.version,
 		BuildTime:      daemon.buildTime,
 		K8sPodName:     os.Getenv(env.AisK8sPod),
-		Status:         h._status(smap),
+	}
+	switch {
+	case ds.Snode.InMaint():
+		ds.Status = apc.NodeMaintenance
+	case ds.Snode.Flags.IsSet(meta.SnodeDecomm):
+		ds.Status = apc.NodeDecommission
 	}
 	return ds
 }
@@ -2879,20 +2915,14 @@ func (h *htrun) rmSelf(smap *smapX, ignoreErr bool) error {
 // ready when node started, not in maint/decomm, and cluster started
 // primary is ready even if cluster has not yet started (targets not yet registered or reachable)
 func (h *htrun) isReady() bool {
-	if !h.NodeStarted() || h.si.Flags.IsAnySet(meta.SnodeMaintDecomm) {
+	if !h.NodeStarted() {
 		return false
 	}
-	if !h.ClusterStarted() {
-		if !h.si.IsProxy() {
-			return false
-		}
-		smap := h.owner.smap.get()
-		if smap == nil || !smap.isValid() {
-			return false
-		}
-		return smap.isPrimary(h.si)
+	smap := h.owner.smap.get()
+	if smap != nil && smap.InMaintOrDecomm(h.SID()) {
+		return false
 	}
-	return true
+	return h.ClusterStarted() || (h.si.IsProxy() && smap.isPrimary(h.si))
 }
 
 //
@@ -3191,18 +3221,6 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	return cmn.WriteErrJSON(w, r, out, err)
 }
 
-// (via apc.WhatNodeStatsAndStatus)
-func (h *htrun) _status(smap *smapX) (daeStatus string) {
-	self := smap.GetNode(h.si.ID()) // updated flags
-	switch {
-	case self.Flags.IsSet(meta.SnodeMaint):
-		daeStatus = apc.NodeMaintenance
-	case self.Flags.IsSet(meta.SnodeDecomm):
-		daeStatus = apc.NodeDecommission
-	}
-	return
-}
-
 //
 // common housekeeping for rate limiters ---------------------------------------
 //
@@ -3342,7 +3360,7 @@ func (c *startupPoll) primaryChanged(smap *smapX) *cos.NodeStateInfo {
 	return nsti
 }
 
-// update maintenance flags, check cluster ID (FATAL if different), and log
+// check cluster ID (FATAL if different), and log
 func (c *startupPoll) started(smap *smapX) {
 	h := c.h
 	s := fmt.Sprintf("%s via primary health: cluster startup Ok, %s", h.si, smap.StringEx())
@@ -3352,7 +3370,6 @@ func (c *startupPoll) started(smap *smapX) {
 		return
 	}
 	if self.Flags.IsSet(meta.SnodeMaint) {
-		h.si.Flags = self.Flags
 		nlog.Warningln(s + "; NOTE: starting in maintenance mode")
 		return
 	}

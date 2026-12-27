@@ -380,6 +380,9 @@ func (y *metasyncer) do(pairs []revsPair, reqT int, selected meta.Nodes) (failed
 		}
 		sname := res.si.StringEx()
 		err := res.unwrap()
+
+		// TODO: a target restarting in maintenance can still owe a rebalance notification
+		// (see rmdModifier.listen). retry its RMD here and in handlePending while expected.
 		// failing to sync - not retrying, ignoring
 		if res.si.InMaintOrDecomm() {
 			nlog.Infof("%s: %s %s (flags %s): %v(%d)", y.p, failsync, sname, res.si.Fl2S(), err, res.status)
@@ -483,6 +486,9 @@ func (y *metasyncer) syncDone(si *meta.Snode, pairs []revsPair) {
 	}
 }
 
+// TODO: a target restarting in maintenance can still owe a rebalance notification
+// (see rmdModifier.listen). retry its RMD here and in handlePending while expected.
+// (beware: newTIDs may be stale - RMD keeps TargetIDs until the next rebalance)
 func (y *metasyncer) handleRefused(method, urlPath string, body io.ReadCloser, refused meta.NodeMap, pairs []revsPair, smap *smapX) (ok bool) {
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: method, Path: urlPath, BodyR: body}

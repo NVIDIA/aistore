@@ -463,7 +463,7 @@ func (t *target) Run() error {
 	smap, reliable := t.loadSmap()
 	if !reliable {
 		smap = newSmap()
-		smap.Tmap[t.SID()] = t.si // add self to initial temp smap
+		smap.Tmap[t.SID()] = t.si.Clone() // add self to initial temp smap
 	} else {
 		nlog.Infoln(t.String(), "loaded", smap.StringEx())
 	}

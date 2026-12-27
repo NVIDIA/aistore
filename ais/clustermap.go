@@ -104,7 +104,7 @@ type (
 		gfn         bool         // sent start-gfn notification
 	}
 
-	smapUpdatedCB func(newSmap, oldSmap *smapX, nfl, ofl cos.BitFlags)
+	smapUpdatedCB func(newSmap, oldSmap *smapX)
 )
 
 // interface guard
@@ -636,20 +636,11 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 		return err
 	}
 
-	var (
-		ofl, nfl cos.BitFlags
-		ofs, nfs string
-	)
 	r.mu.Lock()
 	smap := r.get()
 	if smap != nil && smap.UUID == newSmap.UUID && newSmap.Version >= smap.Version && smap.higherSoftVersion(newSmap) {
 		r.mu.Unlock()
 		return fmt.Errorf("%s: cannot lower cluster software version from %q to %q", si, smap.SoftVersion, newSmap.SoftVersion)
-	}
-	if nsi := newSmap.GetNode(si.ID()); nsi != nil && si.Flags != nsi.Flags {
-		ofl, nfl = si.Flags, nsi.Flags
-		ofs, nfs = si.Fl2S(), nsi.Fl2S()
-		si.Flags = nsi.Flags
 	}
 	if smap != nil {
 		curVer, newVer := smap.Version, newSmap.version()
@@ -677,10 +668,7 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 
 	r.mu.Unlock()
 
-	if ofl != nfl {
-		nlog.Infof("%s flags: from %s to %s", si, ofs, nfs)
-	}
-	cb(newSmap, smap, nfl, ofl)
+	cb(newSmap, smap)
 
 	return nil
 }

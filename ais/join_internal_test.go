@@ -35,6 +35,48 @@ import (
 // join and keepalive
 //
 
+func TestSelfSmapFlags(t *testing.T) {
+	config := cmn.GCO.Clone()
+	config.ConfigDir = t.TempDir()
+	h := &htrun{si: &meta.Snode{}}
+	h.si.Init(plT1, apc.Target, bytes.Repeat([]byte{1}, cos.NodeSigningPublicKeySize))
+	h.si.PubNet.Init("http", "127.0.0.1", "8080")
+	h.owner.smap = newSmapOwner(config, false)
+	smap := placementTestSmap()
+	h.owner.smap.put(smap)
+	h.startup.node.Store(1)
+	h.startup.cluster.Store(1)
+
+	next := smap.clone()
+	next.Version++
+	next.GetTarget(plT1).Flags = meta.SnodeMaint
+	tassert.CheckFatal(t, h.owner.smap.synchronize(h.si, next, nil, h.smapUpdatedCB))
+	if h.si.Flags != 0 || h.isReady() {
+		t.Fatal("maintenance must affect readiness without modifying self")
+	}
+	for _, skip := range []bool{false, true} { // self-join and slow keepalive
+		opts := cmetaFillOpt{skipSmap: skip, skipBMD: true, skipRMD: true, skipConfig: true, skipEtlMD: true}
+		cm, err := h.cluMeta(opts)
+		tassert.CheckFatal(t, err)
+		if !cm.SI.InMaint() || !cm.SI.EqNetID(h.si) || !cm.SI.SameIncarnation(h.si) {
+			t.Fatalf("skipSmap=%t: expected current identity with maintenance flag", skip)
+		}
+	}
+
+	// restarted with a saved Smap: not ready but don't report saved flags
+	h.startup.cluster.Store(0)
+	cm, err := h.cluMeta(cmetaFillOpt{skipBMD: true, skipRMD: true, skipConfig: true, skipEtlMD: true})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, cm.SI.Flags == 0 && !h.isReady(), "startup: flags %s, ready %t", cm.SI.Fl2S(), h.isReady())
+	h.startup.cluster.Store(1)
+
+	// a rejected revision cannot change readiness
+	err = h.owner.smap.synchronize(h.si, smap, nil, h.smapUpdatedCB)
+	if !isErrDowngrade(err) || h.isReady() {
+		t.Fatalf("downgrade: err %v, ready %t", err, h.isReady())
+	}
+}
+
 func TestSelfJoinConfirmation(t *testing.T) {
 	for _, test := range []struct {
 		name         string

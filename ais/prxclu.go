@@ -307,7 +307,7 @@ func (p *proxy) qcluStats(w http.ResponseWriter, r *http.Request, what string, q
 	out := &stats.ClusterRaw{}
 	out.Target = targetStats
 	out.Proxy = p.statsT.GetStats()
-	out.Proxy.Snode = p.si
+	out.Proxy.Snode = p.siWithFlags(p.owner.smap.get())
 	p.writeJSON(w, r, out, what)
 }
 

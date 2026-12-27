@@ -3246,7 +3246,7 @@ func (p *proxy) receiveRMD(newRMD *rebMD, msg *actMsgExt, sender string) error {
 	return nil
 }
 
-func (p *proxy) smapOnUpdate(newSmap, oldSmap *smapX, nfl, ofl cos.BitFlags) {
+func (p *proxy) smapOnUpdate(newSmap, oldSmap *smapX) {
 	// upon node's removal cleanup associated reverse-proxy state
 	p.rproxy.nodes.Range(func(key, _ any) bool {
 		nodeID := key.(string)
@@ -3257,7 +3257,7 @@ func (p *proxy) smapOnUpdate(newSmap, oldSmap *smapX, nfl, ofl cos.BitFlags) {
 	})
 	p.syncNewICOwners(oldSmap, newSmap)
 
-	p.htrun.smapUpdatedCB(newSmap, oldSmap, nfl, ofl)
+	p.htrun.smapUpdatedCB(newSmap, oldSmap)
 }
 
 func (p *proxy) receiveBMD(newBMD *bucketMD, msg *actMsgExt, payload msPayload, sender string) (err error) {
