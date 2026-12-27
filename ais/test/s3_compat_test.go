@@ -257,6 +257,30 @@ func TestS3TargetEmptyBucket(t *testing.T) {
 	tassert.CheckFatal(t, api.Health(bp))
 }
 
+func TestS3DeleteBucketSubresources(t *testing.T) {
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	for _, query := range []string{"cors", "policy=", "lifecycle"} {
+		t.Run(query, func(t *testing.T) {
+			bck := cmn.Bck{Name: "test-s3-delete-" + trand.String(6), Provider: apc.AIS}
+			tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+			reqURL := proxyURL + apc.URLPathS3.Join(bck.Name) + "?" + query
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, reqURL, http.NoBody)
+			tassert.CheckFatal(t, err)
+			api.SetAuxHeaders(req, &bp)
+			resp, err := bp.Client.Do(req)
+			tassert.CheckFatal(t, err)
+			resp.Body.Close()
+			tassert.Errorf(t, resp.StatusCode == http.StatusNotImplemented,
+				"expected status %d, got %d", http.StatusNotImplemented, resp.StatusCode)
+
+			_, err = api.HeadBucket(bp, bck, false)
+			tassert.CheckFatal(t, err)
+		})
+	}
+}
+
 func TestS3RejectsOversizedXMLBody(t *testing.T) {
 	proxyURL := tools.RandomProxyURL(t)
 	bck := cmn.Bck{Name: "test-s3-xml-limit-" + trand.String(6), Provider: apc.AIS}
