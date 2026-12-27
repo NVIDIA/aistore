@@ -40,6 +40,23 @@ var (
 	errS3BckObj = errors.New("missing or empty bucket and/or object name")
 )
 
+func rejectObjTaggingS3(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPut && r.Method != http.MethodGet && r.Method != http.MethodDelete {
+		return false
+	}
+	// Avoid parsing ordinary redirect queries; query keys may be URL-escaped.
+	raw := r.URL.RawQuery
+	if !strings.Contains(raw, s3.QparamTagging) && !strings.Contains(raw, "%") {
+		return false
+	}
+	if !r.URL.Query().Has(s3.QparamTagging) {
+		return false
+	}
+	err := cmn.NewErrUnsupp(r.Method, "object tagging")
+	s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusNotImplemented})
+	return true
+}
+
 // [METHOD] /s3
 func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	if !p.cluStartedWithRetry() {
@@ -65,6 +82,10 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.URL.Path, "//") {
 		err := fmt.Errorf("invalid URL %q: consecutive slashes (\"//\") are not supported", r.URL.Path)
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+		return
+	}
+
+	if len(apiItems) > 1 && rejectObjTaggingS3(w, r) {
 		return
 	}
 

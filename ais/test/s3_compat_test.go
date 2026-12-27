@@ -1187,6 +1187,62 @@ func TestS3SpecialObjectKeys(t *testing.T) {
 	})
 }
 
+func TestS3ObjectTagging(t *testing.T) {
+	const (
+		data = "data-original"
+		tags = "<Tagging><TagSet><Tag><Key>dataset</Key><Value>v1</Value></Tag></TagSet></Tagging>"
+	)
+	bp := tools.BaseAPIParams()
+	bck := cmn.Bck{Name: "test-s3-tagging-" + trand.String(6), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+
+	request := func(t *testing.T, method, key, body string, status int) (string, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, bp.URL+apc.URLPathS3.Join(bck.Name, key), strings.NewReader(body))
+		tassert.CheckFatal(t, err)
+		api.SetAuxHeaders(req, &bp)
+		resp, err := bp.Client.Do(req)
+		tassert.CheckFatal(t, err)
+		defer resp.Body.Close()
+		buf, err := io.ReadAll(resp.Body)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, resp.StatusCode == status, "%s %s: expected %d, got %d: %s", method, key, status, resp.StatusCode, buf)
+		if status == http.StatusNotImplemented {
+			tassert.Errorf(t, resp.Request.Response == nil, "unexpected redirect for object tagging")
+		}
+		return resp.Header.Get(cos.HdrETag), buf
+	}
+
+	for _, method := range []string{http.MethodPut, http.MethodGet, http.MethodDelete} {
+		var body string
+		if method == http.MethodPut {
+			body = tags
+		}
+		for _, state := range []string{"existing", "missing"} {
+			key := state + "/" + method
+			t.Run(key, func(t *testing.T) {
+				var etag string
+				if state == "existing" {
+					etag, _ = request(t, http.MethodPut, key, data, http.StatusOK)
+					tassert.Fatal(t, etag != "", "missing ETag")
+				}
+				_, buf := request(t, method, key+"?tagging", body, http.StatusNotImplemented)
+				var s3Err aiss3.Error
+				tassert.CheckFatal(t, xml.Unmarshal(buf, &s3Err))
+				tassert.Errorf(t, s3Err.Code == aiss3.ErrCodeNotImplemented, "unexpected error: %s", buf)
+
+				if state == "missing" {
+					request(t, http.MethodGet, key, "", http.StatusNotFound)
+					return
+				}
+				gotETag, buf := request(t, http.MethodGet, key, "", http.StatusOK)
+				tassert.Errorf(t, string(buf) == data, "unexpected object: %q", buf)
+				tassert.Errorf(t, gotETag == etag, "ETag changed")
+			})
+		}
+	}
+}
+
 func TestS3ObjMetadataLocal(t *testing.T) {
 	var (
 		proxyURL = tools.GetPrimaryURL()
