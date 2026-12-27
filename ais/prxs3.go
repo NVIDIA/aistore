@@ -40,6 +40,16 @@ var (
 	errS3BckObj = errors.New("missing or empty bucket and/or object name")
 )
 
+// parseURL drops empty components. Check the decoded path, allowing /bucket/.
+func rejectS3TrailingSlash(w http.ResponseWriter, r *http.Request, items []string) bool {
+	if len(items) < 2 || !strings.HasSuffix(r.URL.Path, "/") {
+		return false
+	}
+	err := fmt.Errorf("invalid URL %q: object names cannot end with a slash", r.URL.Path)
+	s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+	return true
+}
+
 // [METHOD] /s3
 func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	if !p.cluStartedWithRetry() {
@@ -65,6 +75,9 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.URL.Path, "//") {
 		err := fmt.Errorf("invalid URL %q: consecutive slashes (\"//\") are not supported", r.URL.Path)
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+		return
+	}
+	if rejectS3TrailingSlash(w, r, apiItems) {
 		return
 	}
 
