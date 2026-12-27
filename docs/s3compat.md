@@ -375,7 +375,7 @@ GET and HEAD evaluate `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-
 | `If-Match` does not match, or (without `If-Match`) the object was modified after `If-Unmodified-Since` | 412 `PreconditionFailed` |
 | `If-None-Match` matches, or (without `If-None-Match`) the object was not modified after `If-Modified-Since` | 304 Not Modified |
 
-The same applies to GET by `partNumber`: the conditions refer to the whole object, not the part. A GET that carries conditions does not use [blob download](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients); it falls back to a regular GET. Conditions are not evaluated for a GET that requests an inline [ETL](/docs/etl.md) transformation (`etl_name`): the transformed content has no stored `ETag` or `Last-Modified` to compare against. A cold HEAD uses the validators available from the backend. Without an `ETag`, an `If-Match` list fails and an `If-None-Match` list cannot match. Wildcards still check existence. Without `Last-Modified`, date conditions are ignored.
+The same applies to GET by `partNumber`: the conditions refer to the whole object, not the part. Conditions are not evaluated for a GET that requests an inline [ETL](/docs/etl.md) transformation (`etl_name`): the transformed content has no stored `ETag` or `Last-Modified` to compare against. A cold HEAD uses the validators available from the backend. Without an `ETag`, an `If-Match` list fails and an `If-None-Match` list cannot match. Wildcards still check existence. Without `Last-Modified`, date conditions are ignored.
 
 The object to evaluate:
 
@@ -384,6 +384,8 @@ The object to evaluate:
   - when backend metadata suffices to evaluate the conditions, cold GET returns 304 or 412 without downloading the object;
   - when a condition needs a validator that the backend did not return, cold GET downloads the object first and evaluates against the in-cluster copy;
 - with `versioning.validate_warm_get` or `versioning.synchronize` in the bucket (or the native `--latest` option), GET checks the remote object first: if it has changed, GET proceeds as cold GET (above); otherwise, the in-cluster copy is current.
+
+A cold GET that requests [blob download](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients) evaluates the conditions against backend HEAD metadata before downloading; when a condition needs a validator that the backend did not return, it falls back to a regular GET. As with any blob download, the request fails with HTTP 409 when the object is being written, and the response is cut short when the remote object changes during the download.
 
 Without these, GET does not consult the remote backend for an object in the cluster: a remote object updated out of band is not seen until the in-cluster copy is updated - see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates).
 

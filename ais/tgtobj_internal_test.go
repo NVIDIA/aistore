@@ -1169,6 +1169,83 @@ func TestS3ColdGetPreconditions(t *testing.T) {
 	}
 }
 
+type blobCondBackend struct {
+	coldCondBackend
+	heads int
+}
+
+func (bp *blobCondBackend) HeadObj(_ context.Context, lom *core.LOM, _ *http.Request) (*cmn.ObjAttrs, int, error) {
+	bp.heads++
+	switch lom.ObjName {
+	case "missing":
+		return nil, http.StatusNotFound, errors.New("missing object")
+	case "forbidden":
+		return nil, http.StatusForbidden, errors.New("access denied")
+	}
+	oa := &cmn.ObjAttrs{Size: 4 * cos.MiB}
+	oa.SetCustomKey(cos.HdrLastModified, coldCondModified)
+	if lom.ObjName == "unpinned" {
+		oa.SetCustomKey(cos.HdrLastModified, "Tue, 02 Jun 2026 12:00:00 GMT")
+	}
+	return oa, 0, nil
+}
+
+func TestS3BlobGetPreconditions(t *testing.T) {
+	bp := &blobCondBackend{}
+	bp.oldBMD, bp.oldBackends = mockTarget.owner.bmd.get(), mockTarget.bps
+	t.Cleanup(bp.restore)
+	mockTarget.bps = backends{apc.AIS: bp}
+	bmd := bp.oldBMD.clone()
+	bck := meta.NewBck("blob-conditions", apc.AIS, cmn.Ns{UUID: "remote"})
+	disabled := meta.NewBck("blob-disabled", apc.AIS, bck.Ns)
+	bmd.add(bck, &cmn.Bprops{Cksum: cmn.CksumConf{Type: cos.ChecksumNone}})
+	bmd.add(disabled, &cmn.Bprops{Features: feat.DisableColdGET})
+	mockTarget.owner.bmd.put(bmd)
+	for _, err := range fs.CreateBucket(bck.Bucket(), false /*nilbmd*/) {
+		tassert.CheckFatal(t, err)
+	}
+
+	for _, tc := range []struct {
+		name                string
+		bck                 *meta.Bck
+		header, value       string
+		status, heads, gets int
+	}{
+		{"busy", bck, cos.HdrIfMatch, "*", http.StatusConflict, 0, 0},
+		{"missing", bck, cos.HdrIfMatch, "*", http.StatusNotFound, 1, 0},
+		{"forbidden", bck, cos.HdrIfMatch, "*", http.StatusForbidden, 1, 0},
+		{"disabled", disabled, cos.HdrIfNoneMatch, "*", http.StatusNotFound, 0, 0},
+		{"not-modified", bck, cos.HdrIfModifiedSince, coldCondModified, http.StatusNotModified, 1, 0},
+		// HEAD has no ETag or version: regular GET evaluates its own metadata
+		{"missing-etag", bck, cos.HdrIfMatch, "other", http.StatusPreconditionFailed, 1, 1},
+		{"unpinned", bck, cos.HdrIfModifiedSince, coldCondModified, http.StatusNotModified, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bp.objName, bp.etag, bp.heads, bp.calls = tc.name, "backend-etag", 0, 0
+			bp.r = &coldCondReader{Reader: strings.NewReader(coldGetResetContent)}
+			lom := &core.LOM{ObjName: tc.name}
+			tassert.CheckFatal(t, lom.InitBck(tc.bck))
+			if tc.name == "busy" {
+				lom.Lock(true)
+				defer lom.Unlock(true)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			req.Header.Set(apc.HdrBlobDownload, "true")
+			req.Header.Set(tc.header, tc.value)
+			w := httptest.NewRecorder()
+			mockTarget.getObjS3(w, req, []string{tc.bck.Name, tc.name}, &dpq{isS3: true, latestVer: tc.name == "forbidden"})
+			tassert.Errorf(t, w.Code == tc.status, "status %d, want %d: %s", w.Code, tc.status, w.Body)
+			tassert.Errorf(t, bp.heads == tc.heads && bp.calls == tc.gets, "backend HEADs %d, GETs %d", bp.heads, bp.calls)
+			if tc.status == http.StatusNotFound {
+				tassert.Errorf(t, strings.Contains(w.Body.String(), "<Code>NoSuchKey</Code>"), "expected NoSuchKey, got %s", w.Body)
+			}
+			if tc.name != "busy" {
+				tassert.Errorf(t, lom.IsLocked() == apc.LockNone, "leaked object lock")
+			}
+		})
+	}
+}
+
 //
 // GET transmit error classification
 //

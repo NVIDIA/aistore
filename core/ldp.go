@@ -211,30 +211,33 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 	return CRMD{ObjAttrs: oa, ErrCode: ecode, Err: err}
 }
 
-// NOTE: Sync is false (ie., not deleting)
 func (lom *LOM) LoadLatest(latest bool) (oa *cmn.ObjAttrs, deleted bool, err error) {
+	oa, ecode, err := lom.LoadLatestWithStatus(latest)
+	return oa, ecode == http.StatusNotFound, err
+}
+
+// return the backend status on error (zero for a local miss)
+func (lom *LOM) LoadLatestWithStatus(latest bool) (oa *cmn.ObjAttrs, ecode int, err error) {
 	debug.Func(func() { debug.Assert(lom.IsLocked() > apc.LockNone, "must be locked: ", lom.Cname()) })
 
 	err = lom.Load(true /*cache it*/, true /*locked*/)
-	if err != nil {
-		if !cmn.IsErrObjNought(err) || !latest {
-			return nil, false, err
-		}
+	if !latest || (err != nil && !cmn.IsErrObjNought(err)) {
+		return nil, 0, err
 	}
-	if latest {
-		res := lom.CheckRemoteMD(true /*locked*/, false /*synchronize*/, nil /*origReq*/)
-		if res.Eq {
-			debug.AssertNoErr(res.Err)
-			return nil, false, err // no versioning metadata => return load err as is
-		}
-		if err == nil { // undo lom.Load
-			lom.UncacheDel()
-		}
-		if res.Err != nil {
-			deleted = cos.IsNotExist(res.Err, res.ErrCode)
-			return nil, deleted, res.Err
-		}
-		oa = res.ObjAttrs
+
+	res := lom.CheckRemoteMD(true /*locked*/, false /*synchronize*/, nil /*origReq*/)
+	if res.Eq {
+		debug.AssertNoErr(res.Err)
+		return nil, 0, err // no versioning metadata => return load err as is
 	}
-	return oa, false, nil
+	if err == nil { // undo lom.Load
+		lom.UncacheDel()
+	}
+	if res.Err != nil {
+		if cos.IsNotExist(res.Err, res.ErrCode) {
+			return nil, http.StatusNotFound, res.Err
+		}
+		return nil, res.ErrCode, res.Err
+	}
+	return res.ObjAttrs, 0, nil
 }

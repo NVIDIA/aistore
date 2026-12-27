@@ -324,7 +324,7 @@ func (t *target) getObjS3(w http.ResponseWriter, r *http.Request, items []string
 
 	if err != nil {
 		ei := s3.ErrInfo{Err: err, Status: ecode}
-		if cos.IsNotExist(err) {
+		if cos.IsNotExist(err, ecode) {
 			ei.Code = s3.NoSuchKey
 		}
 		s3.WriteErr(w, r, ei)
