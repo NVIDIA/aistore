@@ -1,5 +1,5 @@
 // RUN k8s
-curl https://raw.githubusercontent.com/NVIDIA/ais-etl/main/transformers/hello_world/etl_spec.yaml -o /tmp/e2e.hello_world_init_spec.yaml -s // IGNORE
+curl -fsS --retry 5 https://raw.githubusercontent.com/NVIDIA/ais-etl/main/transformers/hello_world/etl_spec.yaml -o /tmp/e2e.hello_world_init_spec.yaml // IGNORE
 ais etl init --spec="/tmp/e2e.hello_world_init_spec.yaml" --comm-type="hpush://" --name=$ETL_NAME-1 // IGNORE
 ais etl show | grep $ETL_NAME-1 | awk '{print $2}'
 ais etl init --spec="/tmp/e2e.hello_world_init_spec.yaml" --comm-type="hpush://" --name=$ETL_NAME-2 // IGNORE
@@ -11,7 +11,7 @@ ais etl show | grep $ETL_NAME-main | awk '{print $2}'
 ais etl init --spec="https://raw.githubusercontent.com/NVIDIA/ais-etl/main/transformers/hash_with_args/etl_spec.yaml" --comm-type="hpush://" --name=$ETL_NAME-url // IGNORE
 ais etl show | grep $ETL_NAME-url | awk '{print $2}'
 
-curl https://raw.githubusercontent.com/NVIDIA/ais-etl/main/transformers/hash_with_args/etl_spec.yaml -o /tmp/e2e.hash_with_args_init_spec.yaml -s // IGNORE
+curl -fsS --retry 5 https://raw.githubusercontent.com/NVIDIA/ais-etl/main/transformers/hash_with_args/etl_spec.yaml -o /tmp/e2e.hash_with_args_init_spec.yaml // IGNORE
 ais etl init -f="/tmp/e2e.hash_with_args_init_spec.yaml" --comm-type="hpush://" --name=$ETL_NAME-3 // IGNORE
 ais etl show | grep $ETL_NAME-3 | awk '{print $2}'
 rm -f /tmp/e2e.hash_with_args_init_spec.yaml // IGNORE
