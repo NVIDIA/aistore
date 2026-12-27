@@ -52,8 +52,14 @@ import (
 // locking:
 // - each manifest has its own mutex
 // - acquire the LOM lock before the manifest mutex when both are needed
-//
-// TODO: add stats counters; (eventually) remove debug.AssertFunc, (try-lock + err-busy)
+
+// TODO:
+// - discard streaming checksum when a part fails or is still in progress (e.g., complete without the last part)
+// - add internal stats counters
+// - remove debug.AssertFunc (try-lock + err-busy)
+// - part replacement:
+//   - preserve the previous part if checkpointing the replacement fails
+//   - prevent resuming with stale part metadata after replacement between checkpoints
 
 const (
 	umetaver = 1
@@ -338,37 +344,115 @@ func (u *Ufest) newChunk2N(num int, lom *LOM) (*Uchunk, error) {
 
 // add or replace a chunk and checkpoint the partial manifest as configured
 func (u *Ufest) Add(c *Uchunk, size, num int64) error {
+	if err := u._initChunk(c, size, num); err != nil {
+		return err
+	}
+	u.mu.Lock()
+	err := u._addStore(c)
+	u.mu.Unlock()
+	return err
+}
+
+// multipart upload: same as Add, except that the same part can be uploaded more than once, including concurrently
+// - `wfqn` is empty: first attempt, written in place (see CreatePartExcl)
+// - otherwise: another attempt with its own work file; rename and add under the same lock
+func (u *Ufest) AddPart(c *Uchunk, fh *os.File, wfqn string, size, num int64) error {
+	if err := u._initChunk(c, size, num); err != nil {
+		return err
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if err := u._errCompleted(u.lom); err != nil {
+		return err
+	}
+	if wfqn != "" {
+		if err := cos.Rename(wfqn, c.path); err != nil {
+			return err
+		}
+	} else if replaced, err := u._replaced(c, fh); err != nil || replaced {
+		return err
+	}
+	return u._addStore(c)
+}
+
+// cleanup failed first attempt - unless its file is already replaced
+func (u *Ufest) RemovePart(c *Uchunk, fh *os.File) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if replaced, err := u._replaced(c, fh); err != nil || replaced {
+		return err
+	}
+	return cos.RemoveFile(c.path)
+}
+
+// generate unique work file name on the chunk's mountpath
+func (u *Ufest) GenWorkFQN(c *Uchunk) (string, error) {
+	mi, _, err := fs.FQN2Mpath(c.path)
+	if err != nil {
+		return "", err
+	}
+	return newChunkCT(u.lom, mi).GenFQN(fs.WorkCT, fs.WorkfilePart), nil
+}
+
+// a resumed manifest may still list a missing part. If we recreated it in place,
+// only a different file at the same path means another writer won.
+func (u *Ufest) _replaced(c *Uchunk, fh *os.File) (bool, error) {
+	l := len(u.chunks)
+	if l == 0 || u.chunks[l-1].num < c.num {
+		return false, nil
+	}
+	idx := sort.Search(l, func(i int) bool { return u.chunks[i].num >= c.num })
+	prev := &u.chunks[idx]
+	if prev.num != c.num || prev.path != c.path {
+		return false, nil
+	}
+	// each attempt has its own CRC32C instance
+	// (checkpoint failure after _add() => different checksum)
+	if c.cksum != nil && prev.cksum == c.cksum {
+		return true, nil
+	}
+	fi, err := fh.Stat()
+	if err != nil {
+		return false, err
+	}
+	cur, err := os.Stat(c.path)
+	if err != nil {
+		return false, err
+	}
+	return !os.SameFile(fi, cur), nil
+}
+
+func (u *Ufest) _initChunk(c *Uchunk, size, num int64) error {
 	// validate
 	if err := _nolom(u.lom); err != nil {
 		return err
 	}
-	lom := u.lom
 	if c == nil || c.num == 0 || c.path == "" {
-		return fmt.Errorf("%s: nil chunk", u._utag(lom.Cname()))
+		return fmt.Errorf("%s: nil chunk", u._utag(u.lom.Cname()))
 	}
 	if num != int64(c.num) {
-		return fmt.Errorf("%s: invalid chunk number %d (expecting %d)", u._utag(lom.Cname()), num, c.num)
+		return fmt.Errorf("%s: invalid chunk number %d (expecting %d)", u._utag(u.lom.Cname()), num, c.num)
 	}
 
 	c.size = size
 	c.num = uint16(num)
+	return nil
+}
 
-	u.mu.Lock()
-
-	// add
-	err := u._add(c)
-	if err != nil {
-		u.mu.Unlock()
+// under lock
+func (u *Ufest) _addStore(c *Uchunk) error {
+	if err := u._add(c); err != nil {
 		return err
 	}
-	// store
+	lom := u.lom
 	if n := lom.Bprops().Chunks.CheckpointEvery; n > 0 {
 		if int(u.count)%n == 0 {
-			err = u.StorePartial(lom, true)
+			return u.StorePartial(lom, true)
 		}
 	}
-	u.mu.Unlock()
-	return err
+	return nil
 }
 
 func (u *Ufest) _add(c *Uchunk) error {

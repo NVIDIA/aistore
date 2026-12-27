@@ -162,6 +162,59 @@ func TestResumeLongNameMPU(t *testing.T) {
 	tassert.Fatalf(t, cos.IsNotExist(err), "checkpoint survived completion: %v", err)
 }
 
+func TestMultipartRetryPart(t *testing.T) {
+	const replacement = "replacement"
+	lom := &core.LOM{ObjName: t.Name()}
+	tassert.CheckFatal(t, lom.InitBck(meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)))
+	uploads := ups{t: mockTarget}
+	tassert.CheckFatal(t, uploads.init(t.Name(), lom))
+	u, _ := uploads.get(t.Name(), lom)
+	defer u.Abort(lom)
+
+	for num := 1; num <= 2; num++ {
+		put := func(r io.Reader, size int64) error {
+			_, _, err := uploads.putPart(&partArgs{lom: lom, uploadID: t.Name(), partNum: num,
+				reader: io.NopCloser(r), size: size})
+			return err
+		}
+
+		// pause the first writer until the retry wins, then finish it (part 1) or fail it (part 2)
+		pr, pw := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- put(pr, 3)
+			pr.Close()
+		}()
+		_, err := io.WriteString(pw, "ab")
+		tassert.CheckFatal(t, err)
+		err = put(strings.NewReader(replacement), int64(len(replacement)))
+		if num == 1 {
+			_, _ = io.WriteString(pw, "c")
+		}
+		pw.Close()
+		first := <-done
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, (first == nil) == (num == 1), "part %d: unexpected first result %v", num, first)
+
+		// a short replacement must leave the winner intact
+		tassert.Fatal(t, put(strings.NewReader("x"), 2) != nil, "expected short write")
+		c, err := u.GetChunk(num)
+		tassert.CheckFatal(t, err)
+		data, err := os.ReadFile(c.Path())
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, string(data) == replacement && c.Size() == int64(len(data)), "part %d: got %q, size %d", num, data, c.Size())
+
+		// stale manifest entry: the part file is missing
+		tassert.CheckFatal(t, os.Remove(c.Path()))
+		tassert.Fatal(t, put(strings.NewReader("x"), 2) != nil, "expected short write")
+		tassert.Fatal(t, cos.IsNotExist(cos.Stat(c.Path())), "failed retry left a short file")
+		tassert.CheckFatal(t, put(strings.NewReader("new"), 3))
+		c, err = u.GetChunk(num)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, c.Size() == 3, "stale part %d size %d", num, c.Size())
+	}
+}
+
 func TestCopyRegularSameUnameAboveHardLimit(t *testing.T) {
 	const objName = "copy-regular-same-uname"
 	data := []byte("oversized")

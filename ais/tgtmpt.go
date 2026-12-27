@@ -15,6 +15,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,8 +58,9 @@ type (
 		lom         *core.LOM
 		manifest    *core.Ufest
 		chunk       *core.Uchunk
-		fh          io.WriteCloser
+		fh          *os.File // (need write, close, and fstat)
 		uploadID    string
+		wfqn        string // work file; empty when writing chunk in place (see putPart)
 		partNum     int
 		size        int64 // take precedence over req.ContentLength
 		isS3        bool
@@ -374,20 +376,30 @@ func (ups *ups) putPart(args *partArgs) (etag string, ecode int, err error) {
 		return "", http.StatusInternalServerError, err
 	}
 
-	path := args.chunk.Path()
-	if args.fh, err = lom.CreatePart(path); err != nil {
+	args.fh, err = lom.CreatePartExcl(args.chunk.Path())
+	if os.IsExist(err) {
+		// rare: same part again, with the previous attempt done or still in progress (e.g., retry upon timeout)
+		if args.wfqn, err = manifest.GenWorkFQN(args.chunk); err == nil {
+			args.fh, err = lom.CreatePart(args.wfqn)
+		}
+	}
+	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
 
 	etag, ecode, err = ups._put(args)
-	cos.Close(args.fh)
-
 	if err != nil {
-		if nerr := cos.RemoveFile(path); nerr != nil && !cos.IsNotExist(nerr) {
-			nlog.Errorf(fmtNested, ups.t, err, "remove", path, nerr)
+		var nerr error
+		if args.wfqn != "" {
+			nerr = cos.RemoveFile(args.wfqn)
+		} else {
+			nerr = manifest.RemovePart(args.chunk, args.fh)
 		}
-		return "", ecode, err
+		if nerr != nil && !cos.IsNotExist(nerr) {
+			nlog.Errorf(fmtNested, ups.t, err, "remove", cos.Left(args.wfqn, args.chunk.Path()), nerr)
+		}
 	}
+	cos.Close(args.fh)
 	return etag, ecode, err
 }
 
@@ -504,7 +516,7 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 	}
 	chunk.SetETag(etag)
 
-	if err := args.manifest.Add(chunk, size, int64(args.partNum)); err != nil {
+	if err := args.manifest.AddPart(chunk, args.fh, args.wfqn, size, int64(args.partNum)); err != nil {
 		return "", http.StatusInternalServerError, err
 	}
 

@@ -113,15 +113,20 @@ func (lom *LOM) Open() (lh cos.LomReader, err error) {
 
 func (lom *LOM) Create() (cos.LomWriter, error) {
 	debug.Func(func() { debug.Assert(lom.IsLocked() == apc.LockWrite, "must be wlocked: ", lom.Cname()) })
-	return lom._cf(lom.FQN)
+	return lom._cf(lom.FQN, _openFlags)
 }
 
-func (lom *LOM) CreateWork(wfqn string) (cos.LomWriter, error) { return lom._cf(wfqn) } // -> lom
-func (lom *LOM) CreatePart(wfqn string) (*os.File, error)      { return lom._cf(wfqn) } // centralized, w/ no special semantics yet
-func (lom *LOM) CreateSlice(wfqn string) (*os.File, error)     { return lom._cf(wfqn) } // --/--
+func (lom *LOM) CreateWork(wfqn string) (cos.LomWriter, error) { return lom._cf(wfqn, _openFlags) } // -> lom
+func (lom *LOM) CreatePart(wfqn string) (*os.File, error)      { return lom._cf(wfqn, _openFlags) } // centralized, w/ no special semantics yet
+func (lom *LOM) CreateSlice(wfqn string) (*os.File, error)     { return lom._cf(wfqn, _openFlags) } // --/--
 
-func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
-	fh, err = os.OpenFile(fqn, _openFlags, cos.PermRWR)
+// same as CreatePart; fail with os.ErrExist if already exists
+func (lom *LOM) CreatePartExcl(fqn string) (*os.File, error) {
+	return lom._cf(fqn, _openFlags|os.O_EXCL)
+}
+
+func (lom *LOM) _cf(fqn string, flags int) (fh *os.File, err error) {
+	fh, err = os.OpenFile(fqn, flags, cos.PermRWR)
 	if err == nil {
 		return fh, nil
 	}
@@ -130,6 +135,8 @@ func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
 	case cos.IsErrFntl(err):
 		debug.Assert(fqn != lom.FQN, lom.Cname()) // the main FQN is shortened at init
 		return nil, err                           // work, chunk, or slice
+	case os.IsExist(err): // O_EXCL
+		return nil, err
 	case !cos.IsNotExist(err):
 		T.FSHC(err, lom.Mountpath(), fqn)
 		return nil, err
@@ -143,7 +150,7 @@ func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
 	if err := cos.CreateDir(fdir); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(fqn, _openFlags, cos.PermRWR)
+	return os.OpenFile(fqn, flags, cos.PermRWR)
 }
 
 func (lom *LOM) _checkBdir() (err error) {

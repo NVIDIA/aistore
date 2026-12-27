@@ -35,6 +35,7 @@ const (
 	WorkfileTransform    = "transform"      // ETL offline transform
 	WorkfileCopy         = "copy"           // copy object
 	WorkfileAppend       = "append"         // APPEND to object (as file)
+	WorkfilePart         = "part"           // multipart upload: part (chunk)
 	WorkfileAppendToArch = "append-to-arch" // APPEND to existing archive
 	WorkfileCreateArch   = "create-arch"    // CREATE multi-object archive
 	WorkfileShardIdx     = "shardidx"       // write shard index to ais://.sys-shardidx
