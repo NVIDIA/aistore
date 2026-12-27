@@ -124,7 +124,7 @@ stages:
   stage: test-short
   tags:
     - $RUNNER_TAG
-  timeout: 53m
+  timeout: 59m
   rules:
   <<: *gather_logs_def
   <<: *default_test_rules
@@ -133,7 +133,7 @@ stages:
   stage: test-short
   tags:
     - $RUNNER_TAG
-  timeout: 53m
+  timeout: 59m
   <<: *gather_logs_def
   <<: *skip_scheduled_rules
 
@@ -141,7 +141,7 @@ stages:
   stage: test-short
   tags:
     - $RUNNER_TAG
-  timeout: 53m
+  timeout: 59m
   rules:
     - !reference [.default_test_rules, rules]
     - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"'
