@@ -1221,16 +1221,17 @@ func IsErrObjNought(err error) bool {
 	return cos.IsNotExist(err) || IsStatusNotFound(err) || IsErrObjDefunct(err) || IsErrLmetaNotFound(err)
 }
 
-// remote object lookup only: a bare 404 may also mean a missing bucket
+// confirm that remote object does not exist, given failed HEAD or GET and its status
+// - return false when it is something else that's missing (bucket, remote cluster) or not clear what is
+// - slow path only (err != nil)
+// NOTE:
+// - S3 HEAD(object) returns the same 404 (no body, no error code) for a missing object and a missing bucket
+// - not making an extra call to tell one from the other: S3 bucket must be empty to be deleted
 func IsErrRemoteObjNotFound(err error, ecode int) bool {
-	if err == nil || (ecode != 0 && ecode != http.StatusNotFound) || IsErrBucketNought(err) {
-		return false
-	}
-	if herr := AsErrHTTP(err); herr != nil {
+	if herr := AsErrHTTP(err); herr != nil { // remote AIS or peer
 		return herr.Status == http.StatusNotFound && herr.TypeCode == "ErrNotFound"
 	}
-	_, ok := errors.AsType[*cos.ErrNotFound](err)
-	return ok
+	return ecode == http.StatusNotFound && !IsErrBucketNought(err)
 }
 
 // used internally to report http.StatusNotFound _iff_ status is not set (is zero)

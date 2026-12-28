@@ -284,7 +284,9 @@ func TestHdbBatcherFallback(t *testing.T) {
 		"same":     {props(10, nil), apc.HdbSame},
 		"diverged": {props(20, nil), apc.HdbDiverged},
 		"crc32c":   {props(10, cos.StrKVs{cmn.CRC32CObjMD: "bb"}), apc.HdbDiverged}, // only a custom key differs
-		"missing":  {hdbHead{err: cmn.NewErrHTTP(nil, errors.New("not found"), http.StatusNotFound)}, apc.HdbMissing},
+		"missing":  {hdbHead{err: cmn.NewErrHTTP(nil, cos.NewErrNotFound(nil, "object"), http.StatusNotFound)}, apc.HdbMissing},
+		"bucket":   {hdbHead{err: &cmn.ErrHTTP{Status: http.StatusNotFound, TypeCode: "ErrBckNotFound"}}, apc.HdbFailed},
+		"untyped":  {hdbHead{err: &cmn.ErrHTTP{Status: http.StatusNotFound}}, apc.HdbFailed},
 		"failed":   {hdbHead{err: errors.New("broken pipe")}, apc.HdbFailed},
 		"noprops":  {hdbHead{}, apc.HdbFailed},
 	}
@@ -306,7 +308,7 @@ func TestHdbBatcherFallback(t *testing.T) {
 
 // AddAs: the peer checks the name in the other bucket
 func TestHdbBatcherAddAs(t *testing.T) {
-	notFound := hdbHead{err: cmn.NewErrHTTP(nil, errors.New("not found"), http.StatusNotFound)}
+	notFound := hdbHead{err: cmn.NewErrHTTP(nil, cos.NewErrNotFound(nil, "object"), http.StatusNotFound)}
 	for name, batchErr := range map[string]error{"batch": nil, "fallback": fmt.Errorf("t1: %w", cmn.ErrHdbUnsupported)} {
 		t.Run(name, func(t *testing.T) {
 			tt := &hdbTarget{

@@ -173,6 +173,7 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 		return CRMD{Eq: true}
 	}
 
+	var deleted bool // confirmed
 	oa, ecode, err := T.HeadCold(context.Background(), lom, origReq)
 	if err == nil {
 		e := lom.CheckEq(oa)
@@ -180,12 +181,12 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 			debug.Assert(ecode == 0, ecode)
 			return CRMD{ObjAttrs: oa, Eq: e == nil, ErrCode: ecode}
 		}
-		// Cold Get disabled and metadata doesn't match, so we must treat
-		// it as if the object doesn't really exist.
+		// cannot serve the stale copy, but HEAD confirmed the object exists
 		err = cmn.NewErrRemoteMetadataMismatch(e)
 		ecode = http.StatusNotFound
-	} else if ecode == http.StatusNotFound {
+	} else if cmn.IsErrRemoteObjNotFound(err, ecode) {
 		err = cos.NewErrNotFound(T, lom.Cname())
+		deleted = true
 	}
 
 	if !locked {
@@ -194,7 +195,7 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 	}
 
 	// rm remotely-deleted
-	if cos.IsNotExist(err, ecode) && (lom.VersionConf().Sync || sync) {
+	if deleted && (lom.VersionConf().Sync || sync) {
 		errDel := lom.RemoveObj(locked /*force through rlock*/)
 		if errDel != nil {
 			ecode, err = 0, errDel

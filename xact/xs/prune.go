@@ -145,8 +145,9 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 	} else {
 		src = core.AllocLOM(dst.ObjName)
 		defer core.FreeLOM(src)
-		if src.InitBck(rp.bckFrom) != nil {
-			return nil
+		if err := src.InitBck(rp.bckFrom); err != nil {
+			rp.r.Abort(err) // source bucket removed or evicted; no mountpaths
+			return err
 		}
 	}
 
@@ -160,8 +161,8 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 
 	// check whether src lom exists
 	var (
-		err   error
-		ecode int
+		err     error
+		missing bool // confirmed
 	)
 	if src.Bck().IsAIS() {
 		tsi, errV := rp.smap.HrwObjHash2T(src.Bck(), src.Digest())
@@ -176,17 +177,22 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 			}
 			return nil
 		}
-		err = src.Load(false, false)
+		if err = src.Load(false, false); err == nil {
+			return nil
+		}
+		missing = cos.IsNotExist(err)
 	} else {
-		_, ecode, err = core.T.HeadCold(rp.r.BackendCtx(), src, nil /*origReq*/)
+		var ecode int
+		if _, ecode, err = core.T.HeadCold(rp.r.BackendCtx(), src, nil /*origReq*/); err == nil {
+			return nil
+		}
+		missing = cmn.IsErrRemoteObjNotFound(err, ecode)
 	}
 
-	if err != nil {
-		if cos.IsNotExist(err, ecode) {
-			rp.remove(dst, nil)
-		} else {
-			rp.r.AddErr(err, 4, cos.ModXs) // (bad status => non-nil err)
-		}
+	if missing {
+		rp.remove(dst, nil)
+	} else {
+		rp.r.AddErr(err, 4, cos.ModXs)
 	}
 	return nil
 }

@@ -54,6 +54,9 @@ const (
 	lsoCtxPageTimeout          // return the first page, then block
 	lsoCtxLastPage             // empty final page
 	lsoCtxHeadFailure          // empty list, object HEAD returns 503
+	lsoCtxHeadBck404           // ditto, bucket 404
+	lsoCtxHeadObj404           // ditto, object 404
+	lsoCtxHeadBare404          // ditto, untyped 404
 	lsoCtxFinalPages           // empty pages, then an empty final page
 	lsoCtxListFailure          // empty first page, then fail
 	lsoCtxSlowPrefetch         // repeated pages, object GETs block until canceled
@@ -544,9 +547,21 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	b := remote.lookup(r)
 	if r.Method == http.MethodHead {
-		if b != nil && b.mode == lsoCtxHeadFailure && strings.HasPrefix(r.URL.Path, apc.URLPathObjects.S+"/") {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		if b != nil && strings.HasPrefix(r.URL.Path, apc.URLPathObjects.S+"/") {
+			switch b.mode {
+			case lsoCtxHeadFailure:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case lsoCtxHeadBck404:
+				cmn.WriteErr(w, r, cmn.NewErrAisBckNotFound(&b.bck), http.StatusNotFound, 1)
+				return
+			case lsoCtxHeadObj404:
+				cmn.WriteErr(w, r, cos.NewErrNotFound(nil, r.URL.Path), http.StatusNotFound, 1)
+				return
+			case lsoCtxHeadBare404:
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 		}
 		w.Header().Set(apc.HdrBucketProps, "{}")
 		return
@@ -571,7 +586,7 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	n := b.calls.Add(1)
 	switch b.mode {
-	case lsoCtxLastPage, lsoCtxFinalPages, lsoCtxHeadFailure:
+	case lsoCtxLastPage, lsoCtxFinalPages, lsoCtxHeadFailure, lsoCtxHeadBck404, lsoCtxHeadObj404, lsoCtxHeadBare404:
 		w.Header().Set(cos.HdrContentType, cos.ContentMsgPack)
 		page := &cmn.LsoRes{}
 		if b.mode == lsoCtxFinalPages && n <= lsoCtxStress {

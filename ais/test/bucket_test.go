@@ -2527,20 +2527,43 @@ func TestCopyBucketSyncSourceError(t *testing.T) {
 	bp := tools.BaseAPIParams()
 	nat := tools.GetClusterMap(t, tools.GetPrimaryURL()).CountActiveTs()
 	remote := attachLsoCtxRemote(t, bp, nat)
-	src := remote.addBck(t, bp, "sync", lsoCtxHeadFailure)
-	dst := cmn.Bck{Name: "dst-" + cos.GenTie(), Provider: apc.AIS}
-	tools.CreateBucket(t, proxyURL, dst, nil, true /*cleanup*/)
-	tassert.CheckFatal(t, tools.PutObjRR(bp, dst, "keep", 4, cos.ChecksumNone))
+	for _, tc := range []struct {
+		name string
+		mode int
+	}{
+		{"unavailable", lsoCtxHeadFailure},
+		{"bucket-404", lsoCtxHeadBck404},
+		{"object-404", lsoCtxHeadObj404},
+		{"bare-404", lsoCtxHeadBare404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := remote.addBck(t, bp, "sync", tc.mode)
+			dst := cmn.Bck{Name: "dst-" + cos.GenTie(), Provider: apc.AIS}
+			tools.CreateBucket(t, proxyURL, dst, nil, true /*cleanup*/)
+			tassert.CheckFatal(t, tools.PutObjRR(bp, dst, "obj", 4, cos.ChecksumNone))
 
-	xid, err := api.CopyBucket(bp, src.bck, dst, &apc.TCBMsg{CopyBckMsg: apc.CopyBckMsg{Sync: true}})
-	tassert.CheckFatal(t, err)
-	status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActCopyBck, Timeout: time.Minute})
-	tassert.CheckFatal(t, err)
-	tassert.Errorf(t, !status.IsAborted(), "sync aborted: %v", status)
-	tassert.Errorf(t, strings.Contains(status.ErrMsg, http.StatusText(http.StatusServiceUnavailable)),
-		"expected source HEAD error, got %q", status.ErrMsg)
-	_, err = api.GetObject(bp, dst, "keep", nil)
-	tassert.CheckFatal(t, err)
+			xid, err := api.CopyBucket(bp, src.bck, dst, &apc.TCBMsg{CopyBckMsg: apc.CopyBckMsg{Sync: true}})
+			tassert.CheckFatal(t, err)
+			status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActCopyBck, Timeout: time.Minute})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, !status.IsAborted(), "sync aborted: %v", status)
+			switch tc.mode {
+			case lsoCtxHeadFailure:
+				tassert.Errorf(t, strings.Contains(status.ErrMsg, http.StatusText(http.StatusServiceUnavailable)),
+					"expected source HEAD error, got %q", status.ErrMsg)
+			case lsoCtxHeadBck404, lsoCtxHeadBare404:
+				tassert.Errorf(t, status.ErrMsg != "", "expected source HEAD error")
+			case lsoCtxHeadObj404:
+				tassert.Errorf(t, status.ErrMsg == "", "unexpected sync error: %s", status.ErrMsg)
+			}
+			_, err = api.GetObject(bp, dst, "obj", nil)
+			if tc.mode == lsoCtxHeadObj404 {
+				tassert.Errorf(t, cmn.IsErrHTTPNotFound(err), "expected destination pruned, got %v", err)
+			} else {
+				tassert.CheckFatal(t, err)
+			}
+		})
+	}
 }
 
 func TestCopyBucketSync(t *testing.T) {

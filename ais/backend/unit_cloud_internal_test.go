@@ -46,12 +46,18 @@ import (
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/tools/tassert"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	s3manager "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	ocicmn "github.com/oracle/oci-go-sdk/v65/common"
 	ocios "github.com/oracle/oci-go-sdk/v65/objectstorage"
 	"google.golang.org/api/iterator"
@@ -1125,6 +1131,33 @@ func TestOCIClientCreatesRegionClientOnce(t *testing.T) {
 		if first != client {
 			t.Fatal("expected all goroutines to receive the same cached client instance")
 		}
+	}
+}
+
+// tell missing object from missing bucket
+func TestCloudObjNotFound(t *testing.T) {
+	awsErr := func(status int, err error) error {
+		resp := &smithyhttp.Response{Response: &http.Response{StatusCode: status}}
+		return &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{Response: resp, Err: err}}
+	}
+	bck := &cmn.Bck{Name: "bck", Provider: apc.AWS}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		notFound bool
+	}{
+		{"head", awsErr(http.StatusNotFound, &s3types.NotFound{}), true}, // same for a missing bucket (see NOTE in cmn/err.go)
+		{"get", awsErr(http.StatusNotFound, &s3types.NoSuchKey{}), true},
+		{"bucket", awsErr(http.StatusNotFound, &s3types.NoSuchBucket{}), false},
+		{"redirect", awsErr(http.StatusMovedPermanently, &smithy.GenericAPIError{Code: "PermanentRedirect"}), false},
+		{"forbidden", awsErr(http.StatusForbidden, &smithy.GenericAPIError{Code: "Forbidden"}), false},
+	} {
+		ecode, err := awsErrorToAISError(tc.err, bck, "obj")
+		tassert.Errorf(t, cmn.IsErrRemoteObjNotFound(err, ecode) == tc.notFound, "aws %s: %d, %v", tc.name, ecode, err)
+	}
+	for code, notFound := range map[bloberror.Code]bool{bloberror.BlobNotFound: true, bloberror.ContainerNotFound: false} {
+		ecode, err := azureErrorToAISError(&azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: string(code)}, bck, "obj")
+		tassert.Errorf(t, cmn.IsErrRemoteObjNotFound(err, ecode) == notFound, "azure %s: %d, %v", code, ecode, err)
 	}
 }
 

@@ -1331,6 +1331,79 @@ func TestS3BlobGetPreconditions(t *testing.T) {
 	}
 }
 
+type syncBackend struct {
+	coldGetResetBackend
+	ecode int
+	err   error
+}
+
+func (bp *syncBackend) HeadObj(context.Context, *core.LOM, *http.Request) (*cmn.ObjAttrs, int, error) {
+	if bp.err == nil {
+		return &cmn.ObjAttrs{Size: 5}, 0, nil // differs from the cached copy
+	}
+	return nil, bp.ecode, bp.err
+}
+
+// with versioning.synchronize: remove in-cluster object only when remote one is confirmed missing
+func TestCheckRemoteMDSync(t *testing.T) {
+	bp := &syncBackend{}
+	bp.oldBMD, bp.oldBackends = mockTarget.owner.bmd.get(), mockTarget.bps
+	t.Cleanup(bp.restore)
+	mockTarget.bps = backends{apc.AIS: bp}
+	bmd := bp.oldBMD.clone()
+	bck := meta.NewBck("check-remote-sync", apc.AIS, cmn.Ns{UUID: "remote"})
+	bmd.add(bck, &cmn.Bprops{Cksum: cmn.CksumConf{Type: cos.ChecksumNone}, Versioning: cmn.VersionConf{Sync: true}})
+	mockTarget.owner.bmd.put(bmd)
+	for _, err := range fs.CreateBucket(bck.Bucket(), false /*nilbmd*/) {
+		tassert.CheckFatal(t, err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		ecode   int
+		err     error
+		removed bool
+	}{
+		{"cloud-object", http.StatusNotFound, errors.New("aws-error[NotFound: Not Found]"), true},
+		{"cloud-bucket", http.StatusNotFound, cmn.NewErrRemBckNotFound(bck.Bucket()), false},
+		{"unavailable", http.StatusServiceUnavailable, errors.New("unavailable"), false},
+		{"remais-object", http.StatusNotFound, cmn.NewErrHTTP(nil, cos.NewErrNotFound(nil, "obj"), http.StatusNotFound), true},
+		{"remais-bucket", http.StatusNotFound, cmn.NewErrHTTP(nil, cmn.NewErrAisBckNotFound(bck.Bucket()), http.StatusNotFound), false},
+		{"remais-untyped", http.StatusNotFound, &cmn.ErrHTTP{Status: http.StatusNotFound}, false},
+		{"remais-detached", 0, cos.NewErrNotFound(nil, "remote cluster"), false},
+		{"mismatch-cold-get-disabled", 0, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bp.ecode, bp.err = tc.ecode, tc.err
+			lom := &core.LOM{ObjName: tc.name}
+			tassert.CheckFatal(t, lom.InitBck(bck))
+			if tc.err == nil {
+				props := *lom.Bprops()
+				props.Features |= feat.DisableColdGET
+				lom.Bck().Props = &props
+			}
+			tassert.CheckFatal(t, os.WriteFile(lom.FQN, []byte("data"), cos.PermRWR))
+			lom.SetSize(4)
+			lom.SetAtimeUnix(time.Now().UnixNano())
+			lom.Lock(true)
+			err := lom.PersistMain(false /*isChunked*/)
+			lom.Unlock(true)
+			tassert.CheckFatal(t, err)
+
+			lom.Lock(false)
+			res := lom.CheckRemoteMD(true /*locked*/, false /*sync*/, nil)
+			lom.Unlock(false)
+
+			tassert.Errorf(t, res.Err != nil && !res.Eq, "expected error, got %+v", res)
+			if tc.err == nil {
+				_, mismatch := errors.AsType[*cmn.ErrRemoteMetadataMismatch](res.Err)
+				tassert.Errorf(t, mismatch && res.ErrCode == http.StatusNotFound, "expected mismatch, got %+v", res)
+			}
+			tassert.Errorf(t, (cos.Stat(lom.FQN) != nil) == tc.removed, "expected removed=%t (%v)", tc.removed, res.Err)
+		})
+	}
+}
+
 //
 // GET transmit error classification
 //

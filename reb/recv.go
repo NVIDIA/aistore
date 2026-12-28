@@ -232,13 +232,12 @@ func (rargs *rargs) recvObjRegular(hdr *transport.ObjHdr, objReader io.Reader) e
 			}
 
 			// --sync to maybe delete
-			if cos.IsNotExist(err, ecode) && sync {
-				// try to delete in place (TODO: compare with lom.CheckRemoteMD; unify)
-				locked := lom.TryLock(true)
-				errDel := lom.RemoveObj(true)
-				if locked {
-					lom.Unlock(true)
+			if err != nil && sync && cmn.IsErrRemoteObjNotFound(err, ecode) {
+				if !lom.TryLock(true) {
+					goto drain // busy, keep the local copy
 				}
+				errDel := lom.RemoveObj()
+				lom.Unlock(true)
 				if errDel != nil {
 					nlog.Errorf("%s g[%d]: failed to sync-delete %s: %v", core.T, xreb.RebID(), lom, errDel)
 				} else {

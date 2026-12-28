@@ -460,7 +460,7 @@ func (ent *HdbEnt) head(tsi *meta.Snode) {
 		}
 	case err == nil:
 		ent.Status, ent.Cause = apc.HdbFailed, "peer returned no props"
-	case cmn.IsErrHTTPNotFound(err):
+	case cmn.IsErrRemoteObjNotFound(err, 0):
 		ent.Status = apc.HdbMissing
 	default:
 		ent.Status, ent.Cause = apc.HdbFailed, err.Error()

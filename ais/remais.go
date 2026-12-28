@@ -146,7 +146,6 @@ func (p *proxy) _remaisConf(ctx *configModifier, config *globalConfig) (bool, er
 		// rule #2: aliases and UUIDs are two distinct non-overlapping sets
 		p.remais.mu.RLock()
 		for _, remais := range p.remais.A {
-			debug.Assert(remais.Alias != alias)
 			if alias == remais.UUID {
 				p.remais.mu.RUnlock()
 				return false, fmt.Errorf("%s: alias %q cannot be equal UUID of an already attached cluster [%s => %s]",
