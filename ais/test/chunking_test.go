@@ -92,13 +92,20 @@ func TestPutObjectAutoChunksCksum(t *testing.T) {
 			tassert.CheckFatal(t, put(data, cksum))
 			checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
 
-			herr := cmn.AsErrHTTP(put([]byte(trand.String(size)), cksum))
+			// A matching stored checksum skips the write even if the body differs.
+			changed := []byte(trand.String(size))
+			if ty == cos.ChecksumCesXxh {
+				tassert.CheckFatal(t, put(changed, cksum))
+				// Still exercise validation with the bucket's type on an actual write.
+				cksum = cos.NewCksum(ty, cos.ChecksumB2S([]byte("neither payload"), ty))
+			}
+			herr := cmn.AsErrHTTP(put(changed, cksum))
 			tassert.Fatalf(t, herr != nil && herr.TypeCode == "ErrBadCksum", "expected bad checksum, got %v", herr)
 
 			var buf bytes.Buffer
 			_, err := api.GetObjectWithValidation(bp, bck, objName, &api.GetArgs{Writer: &buf})
 			tassert.CheckFatal(t, err)
-			tassert.Fatal(t, bytes.Equal(buf.Bytes(), data), "failed PUT must not affect existing object")
+			tassert.Fatal(t, bytes.Equal(buf.Bytes(), data), "skipped or failed PUT must not affect existing object")
 		})
 	}
 }

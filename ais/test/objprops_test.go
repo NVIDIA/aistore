@@ -901,6 +901,12 @@ func TestCopyObjectCustomMD(t *testing.T) {
 			checkCustomMD(t, bp, test.bck, dst, patched)
 			checkCustomMD(t, bp, mono, src, srcMD)
 			checkCustomMDObjectData(t, bp, mono, src, data)
+
+			// A cross-target COPY must replace metadata even when the bytes match.
+			if test.cross {
+				tassert.CheckFatal(t, api.CopyObject(bp, &api.CopyArgs{FromBck: mono, FromObjName: src, ToBck: test.bck, ToObjName: dst}))
+				checkCustomMD(t, bp, test.bck, dst, srcMD)
+			}
 		})
 	}
 }

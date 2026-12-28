@@ -371,7 +371,7 @@ A rejected condition leaves the in-cluster copy of the object as is. If that cop
 - per request: GET with the latest-version option - see [GET latest version](/docs/out_of_band.md#get-latest-version);
 - per batch: prefetch or copy with `--latest` - see [Lesser scope](/docs/out_of_band.md#lesser-scope).
 
-Conditional PUTs to S3 and OCI always reach the remote store. Any other PUT that supplies a checksum matching the in-cluster object is a no-op, unless the bucket's chunking policy applies to the object.
+Conditional PUTs to S3 and OCI always reach the remote store, even when a native AIS PUT supplies a checksum matching the in-cluster object.
 
 ### Conditional reads
 

@@ -366,6 +366,20 @@ func (poi *putOI) condWrite() bool {
 }
 
 func (poi *putOI) putObject() (ecode int, err error) {
+	poi.ltime = mono.NanoTime()
+
+	// Only regular PUTs can skip the write here. COPY may need to replace metadata.
+	// TODO: consider whether rebalance and other internal writes can safely use this no-op check
+	canSkip := poi.owt == cmn.OwtPut && !poi.skipVC && !poi.skipBackend
+	if canSkip && poi.lom.EqCksum(poi.cksumToUse) && !poi.condWrite() {
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Infoln(poi.lom.String(), "has identical", poi.cksumToUse.String(), "- PUT is a no-op")
+		}
+		cos.DrainReader(poi.r)
+		cmn.CloseRemote(poi.r, poi.lom, 4, cos.ModAIS)
+		return 0, nil
+	}
+
 	chunkSize := poi.lom.Bprops().Chunks.ChunkSizeFor(poi.size)
 	// NOTE: if `poi.size` is not set, don't trigger chunking
 	if chunkSize > 0 {
@@ -373,18 +387,6 @@ func (poi *putOI) putObject() (ecode int, err error) {
 			nlog.Infoln("PUT", poi.lom.Cname(), "size", poi.size, "requires chunking per bucket policy")
 		}
 		return poi.chunk(chunkSize)
-	}
-	poi.ltime = mono.NanoTime()
-
-	// if checksums match PUT is a no-op
-	// (unless the backend must evaluate write conditions)
-	if !poi.skipVC && !poi.skipBackend && poi.lom.EqCksum(poi.cksumToUse) && !poi.condWrite() {
-		if cmn.Rom.V(4, cos.ModAIS) {
-			nlog.Infoln(poi.lom.String(), "has identical", poi.cksumToUse.String(), "- PUT is a no-op")
-		}
-		cos.DrainReader(poi.r)
-		cmn.CloseRemote(poi.r, poi.lom, 4, cos.ModAIS)
-		return 0, nil
 	}
 
 	buf, slab, lmfh, erw := poi.write()
