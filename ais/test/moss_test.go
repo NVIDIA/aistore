@@ -57,6 +57,7 @@ type mossConfig struct {
 	nested             bool   // subdirs in archives
 	streaming          bool   // streaming GET (w/ no out-of-band apc.MossResp metadata)
 	emptyDefaultBucket bool   // use empty default bucket, specify bucket (or multiple different buckets) explicitly via `apc.MossIn` entries
+	uname              bool   // specify bucket via `apc.MossIn.Uname` (and nothing else)
 	// idx: shard-index state at moss-GET time (TAR input only; no-op otherwise)
 	//   "" / "none" — no index; sequential scan
 	//   "fresh"     — index built and matching; fast-path seek
@@ -83,6 +84,9 @@ func (c *mossConfig) name() (s string) {
 	}
 	if c.nested {
 		s += "/nested"
+	}
+	if c.uname {
+		s += "/uname"
 	}
 	if c.emptyDefaultBucket {
 		s += "/empty-default-bck"
@@ -122,6 +126,17 @@ func getDefaultBucket(m *ioContext, test *mossConfig) cmn.Bck {
 		return cmn.Bck{} // Empty bucket
 	}
 	return m.bck // Use the existing bucket
+}
+
+// specify bucket on a per-entry basis, if need be
+func (c *mossConfig) setBck(in *apc.MossIn, bck cmn.Bck) {
+	switch {
+	case c.uname:
+		in.Uname = string(bck.MakeUname(""))
+	case c.emptyDefaultBucket:
+		in.Bucket = bck.Name
+		in.Provider = bck.Provider
+	}
 }
 
 func TestMoss(t *testing.T) {
@@ -212,6 +227,14 @@ func TestMoss(t *testing.T) {
 		{inputFormat: "", continueOnErr: true, withMissing: true, streaming: true, emptyDefaultBucket: true},
 		{inputFormat: archive.ExtTar, streaming: true, emptyDefaultBucket: true},
 		{inputFormat: archive.ExtTar, continueOnErr: true, onlyObjName: false, withMissing: true, streaming: true, emptyDefaultBucket: true},
+
+		// Uname in each entry, with and without default bucket
+		{inputFormat: "", uname: true},
+		{inputFormat: "", continueOnErr: true, withMissing: true, uname: true, emptyDefaultBucket: true},
+		{inputFormat: "", continueOnErr: true, onlyObjName: true, uname: true, emptyDefaultBucket: true},
+		{inputFormat: archive.ExtTar, continueOnErr: true, withMissing: true, uname: true, emptyDefaultBucket: true},
+		{inputFormat: "", streaming: true, uname: true, emptyDefaultBucket: true},
+		{inputFormat: archive.ExtTar, streaming: true, uname: true},
 	}
 
 	t.Cleanup(stopMossJobs) // in re: ErrLimitedCoexistence
@@ -291,10 +314,7 @@ func testMossPlainObjects(t *testing.T, m *ioContext, test *mossConfig, numObjs 
 			Opaque:  []byte(cos.GenTie()),
 		}
 
-		if test.emptyDefaultBucket {
-			entry.Bucket = m.bck.Name
-			entry.Provider = m.bck.Provider
-		}
+		test.setBck(&entry, m.bck)
 
 		mossIn = append(mossIn, entry)
 	}
@@ -310,11 +330,7 @@ func testMossPlainObjects(t *testing.T, m *ioContext, test *mossConfig, numObjs 
 				missingEntry := apc.MossIn{
 					ObjName: mossMissingPrefix + trand.String(8),
 				}
-				// same as above
-				if test.emptyDefaultBucket {
-					missingEntry.Bucket = m.bck.Name
-					missingEntry.Provider = m.bck.Provider
-				}
+				test.setBck(&missingEntry, m.bck) // same as above
 				mossIn = append(mossIn, missingEntry)
 			}
 		}
@@ -402,10 +418,7 @@ func testMossArchives(t *testing.T, m *ioContext, test *mossConfig, numArchives,
 				Opaque:   []byte(cos.GenTie()),
 			}
 
-			if test.emptyDefaultBucket {
-				entry.Bucket = m.bck.Name
-				entry.Provider = m.bck.Provider
-			}
+			test.setBck(&entry, m.bck)
 
 			mossIn = append(mossIn, entry)
 		}
@@ -622,7 +635,7 @@ func testMossMultipart(t *testing.T, m *ioContext, test *mossConfig, mossIn []ap
 	}
 
 	// Always validate TAR contents for successful responses
-	validateTarMultipartWithArchive(t, req, firstSuccess.resp, bytes.NewReader(firstSuccess.tarData), len(firstSuccess.tarData))
+	validateTarMultipartWithArchive(t, m.bck, req, firstSuccess.resp, bytes.NewReader(firstSuccess.tarData), len(firstSuccess.tarData))
 
 	// Validate consistency across concurrent calls
 	for i := 1; i < len(results); i++ {
@@ -817,7 +830,7 @@ func (cb *tarValidationCallback) Call(filename string, reader cos.ReadCloseSizer
 }
 
 // Enhanced TAR validation for multipart
-func validateTarMultipartWithArchive(t *testing.T, req *apc.MossReq, resp apc.MossResp, tarReader io.Reader, tarSize int) {
+func validateTarMultipartWithArchive(t *testing.T, bck cmn.Bck, req *apc.MossReq, resp apc.MossResp, tarReader io.Reader, tarSize int) {
 	tlog.Logln("Validating TAR contents with archive package: " + cos.IEC(int64(tarSize), 2))
 
 	// Determine archive format - default to plain TAR if not specified
@@ -874,6 +887,10 @@ func validateTarMultipartWithArchive(t *testing.T, req *apc.MossReq, resp apc.Mo
 			mossIn    = &req.In[i]
 			isMissing = isMissingFile(mossIn)
 		)
+		tassert.Errorf(t, mossOut.ObjName == mossIn.ObjName && mossOut.ArchPath == mossIn.ArchPath,
+			"name mismatch at position %d: in %+v, out %+v", i, mossIn, mossOut)
+		tassert.Errorf(t, mossOut.Bucket == bck.Name && mossOut.Provider == bck.Provider,
+			"bucket mismatch at position %d: expected %s, out %+v", i, bck.Cname(""), mossOut)
 		if isMissing {
 			expectedName = apc.MossMissingDir + "/" + expectedName
 		}
@@ -1758,5 +1775,63 @@ func TestMossRedirectBody(t *testing.T) {
 			tassert.CheckFatal(t, err)
 			tassert.Fatalf(t, bytes.Equal(got, data), "stored data changed")
 		})
+	}
+}
+
+// bucket specified in MossIn is final: default bucket, including its namespace, applies only when there's none
+func TestMossNamespace(t *testing.T) {
+	var (
+		name = trand.String(10)
+		glob = ioContext{t: t, bck: cmn.Bck{Name: name, Provider: apc.AIS}, fileSize: cos.KiB}
+		ns   = ioContext{t: t, bck: cmn.Bck{Name: name, Provider: apc.AIS, Ns: cmn.Ns{Name: trand.String(6)}}, fileSize: 2 * cos.KiB}
+	)
+	// same bucket name, same object names, different sizes
+	for _, m := range []*ioContext{&glob, &ns} {
+		m.num, m.prefix, m.ordered, m.fixedSize = 30, "moss/", true, true
+		tools.CreateBucket(t, proxyURL, m.bck, nil, true /*cleanup*/)
+		m.init(true /*cleanup*/)
+		m.puts()
+	}
+	t.Cleanup(stopMossJobs)
+
+	for _, test := range []struct{ dflt, other *ioContext }{{&glob, &ns}, {&ns, &glob}} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("default=%s/streaming=%t", test.dflt.bck.Cname(""), streaming), func(t *testing.T) {
+				var (
+					req   = &apc.MossReq{StreamingGet: streaming}
+					sizes = make([]int64, 0, glob.num)
+				)
+				for i, objName := range glob.objNames {
+					in := apc.MossIn{ObjName: objName}
+					m := test.dflt
+					switch i % 3 {
+					case 1:
+						m = test.other
+						in.Uname = string(m.bck.MakeUname(""))
+					case 2:
+						m = &glob // (no namespace)
+						in.Bucket, in.Provider = m.bck.Name, m.bck.Provider
+					}
+					req.In = append(req.In, in)
+					sizes = append(sizes, int64(m.fileSize))
+				}
+
+				var buf bytes.Buffer
+				resp, err := api.GetBatch(tools.BaseAPIParams(), test.dflt.bck, req, &buf)
+				tassert.CheckFatal(t, err)
+
+				tr := tar.NewReader(&buf)
+				for i := range req.In {
+					hdr, err := tr.Next()
+					tassert.CheckFatal(t, err)
+					tassert.Errorf(t, hdr.Name == name+"/"+req.In[i].ObjName, "unexpected name %q at position %d", hdr.Name, i)
+					tassert.Errorf(t, hdr.Size == sizes[i], "wrong bucket at position %d: expected size %d, got %d (%+v)",
+						i, sizes[i], hdr.Size, req.In[i])
+				}
+				if !streaming {
+					tassert.Errorf(t, len(resp.Out) == len(req.In), "expected %d entries, got %d", len(req.In), len(resp.Out))
+				}
+			})
+		}
 	}
 }

@@ -145,12 +145,20 @@ Each entry in the `in` array can specify:
 |-------|------|-------------|
 | `objname` | string | **Required.** Object name to retrieve |
 | `bucket` | string | Override default bucket (enables cross-bucket requests) |
-| `provider` | string | Provider for this object (e.g., "s3", "ais", "gcp"). If omitted, defaults to the bucket's. |
+| `provider` | string | Provider of the `bucket` above (e.g., "s3", "ais", "gcp"). If omitted, defaults to "ais". |
 | `uname` | string | Fully-qualified bucket specification, including bucket name, provider and namespace. |
 | `archpath` | string | Path to file within **input** archive (for TAR/ZIP/TGZ/LZ4 shards) |
 | `opaque` | []byte | Opaque user identifier (passed through to response to implement client-side logic of any kind) |
 | `start` | int64 | Range read start offset. When `archpath` is empty, the range applies to the object bytes as stored (a raw byte range); when `archpath` is set, it applies to the extracted archived file. A non-zero `start` requires a `length`. |
 | `length` | int64 | Range read length: `L>0` reads exactly `L` bytes; `-1` reads from `start` to the end (open-ended); `(start=0, length=0)` is the whole object. For a fixed-length range, `MossOut.size` equals `length`. |
+
+**Bucket resolution:**
+- `uname`, if specified, takes precedence over `bucket` and `provider`
+- a bucket specified in the entry is final: nothing is inherited from the default bucket
+  - `bucket` + `provider` always means global namespace; to specify a namespace, use `uname` (e.g., `ais/@#ns1/abc/`)
+- otherwise, the entry uses the default bucket, including its namespace
+
+> Names in the resulting archive include bucket name but not provider or namespace. Requests that mix same-name buckets may produce duplicate names - use the order of entries to tell them apart.
 
 ### Response: [`apc.MossResp`](https://github.com/NVIDIA/aistore/blob/main/api/apc/ml.go)
 

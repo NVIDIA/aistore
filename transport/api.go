@@ -39,13 +39,16 @@ const sizeofh = int(unsafe.Sizeof(Obj{}))
 
 // ObjHdr represents the transport header passed to recv callbacks.
 //
-// NOTE: ObjHdr and all of its fields (especially []byte fields like Opaque and Demux)
-// alias a temporary buffer (`it.hbuf`) reused on the next iteration of RxAnyStream.
+// NOTE:
+//   - received *ObjHdr is part of the mem-pooled objReader (see FreeRecv)
+//   - ObjHdr.Opaque aliases a temporary buffer (`it.hbuf`) reused on the next iteration of RxAnyStream
+//   - string fields (ObjName, Bck.Name, etc.) do not alias any of the above - can be retained as is
+//
 // Therefore:
 //
-//   • DO NOT retain ObjHdr or its fields beyond the recv() call
-//   • DO NOT pass ObjHdr to goroutines
-//   • DO NOT store ObjHdr in long-lived structures
+//   • DO NOT retain *ObjHdr or its Opaque beyond the recv() call
+//   • DO NOT pass *ObjHdr to goroutines
+//   • DO NOT store *ObjHdr in long-lived structures
 //
 // Correct usage: consume ObjHdr synchronously and inline inside the recv() callback.
 

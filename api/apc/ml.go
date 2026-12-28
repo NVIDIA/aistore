@@ -91,7 +91,7 @@ type (
 		// optional fields
 		Bucket   string `json:"bucket,omitempty"`   // if present, overrides cmn.Bck from the GetBatch request
 		Provider string `json:"provider,omitempty"` // e.g. "s3", "ais", etc.
-		Uname    string `json:"uname,omitempty"`    // per-object, fully qualified - defines the entire (bucket, provider, objname) triplet, and more
+		Uname    string `json:"uname,omitempty"`    // fully qualified bucket (e.g. "aws/@#/abc/"); takes precedence over (Bucket, Provider)
 		ArchPath string `json:"archpath,omitempty"` // extract the specified file from an object ("shard") formatted as: .tar, .tgz or .tar.gz, .zip, .tar.lz4;
 		Opaque   []byte `json:"opaque,omitempty"`   // user-provided identifier - e.g., to maintain one-to-many
 		Start    int64  `json:"start,omitempty"`
@@ -121,19 +121,14 @@ type (
 )
 
 // in-archive naming [convention]:
-// bucket/object skipping provider, uuid, and/or namespace
+// - bucket/object skipping provider, uuid, and/or namespace
+// - `bucket` is the resolved bucket name: MossIn (Uname | Bucket) if specified, default otherwise
 func (in *MossIn) NameInRespArch(bucket string, onlyObjName bool) string {
-	switch {
-	case onlyObjName:
+	if onlyObjName {
 		return in.ObjName
-	case in.Uname != "":
-		debug.Assert(false, "Uname must be handled by the caller to produce cmn.Bck (and then call this method with it)")
-		return ""
-	case in.Bucket == "":
-		return bucket + "/" + in.ObjName
-	default:
-		return in.Bucket + "/" + in.ObjName
 	}
+	debug.Assert(bucket != "")
+	return bucket + "/" + in.ObjName
 }
 
 // validate ArchPath and ObjName

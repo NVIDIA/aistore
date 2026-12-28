@@ -169,9 +169,8 @@ func (xreb *Rebalance) CtlMsg() string {
 		}
 	}
 
-	// safe enough here: refresh is serialized and throttled, and callers
-	// consume CtlMsg immediately
-	s := xreb.ctl.sb.String()
+	// must clone: next refresh (including FinalCtlMsg) reuses the buffer
+	s := xreb.ctl.sb.CloneString()
 	xreb.ctl.mu.Unlock()
 	return s
 }

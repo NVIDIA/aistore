@@ -74,8 +74,6 @@ func Plural(num int) (s string) {
 	return
 }
 
-func StrDup(s string) string { return string([]byte(s)) }
-
 // Entropy calculates the Shannon entropy of the given string
 func Entropy(s string) float64 {
 	if s == "" {

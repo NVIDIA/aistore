@@ -21,7 +21,7 @@ from aistore.sdk.const import (
     HTTP_METHOD_GET,
     JSON_CONTENT_TYPE,
     QPARAM_COLOC,
-    QPARAM_PROVIDER,
+    QPARAM_NAMESPACE,
     URL_PATH_GB,
 )
 from aistore.sdk.enums import Colocation
@@ -238,13 +238,10 @@ class Batch:
                 raise ValueError(
                     "bck/provider cannot be combined with an Object instance"
                 )
-            moss_in = MossIn(
-                obj_name=obj.name,
-                bck=obj.bucket_name,
-                provider=obj.bucket_provider.value,
-                **extra,
-            )
+            name, bck, provider = obj.name, obj.bucket_name, obj.bucket_provider.value
+            namespace = obj.query_params.get(QPARAM_NAMESPACE)
         else:
+            name, namespace = obj, None
             # Per-call bck/provider let callers with heterogeneous buckets skip building an
             # Object/BucketDetails wrapper (bucket.object(obj_name)) for every add() call
             if bck is None:
@@ -255,14 +252,13 @@ class Batch:
                     raise ValueError(_BUCKET_REQUIRED_MSG)
                 bck = self.bucket.name
                 provider = self.bucket.provider.value
-            moss_in = MossIn(
-                obj_name=obj,
-                bck=bck,
-                provider=provider,
-                **extra,
-            )
+                namespace = self.bucket.qparam.get(QPARAM_NAMESPACE)
 
-        self.request.add(moss_in)
+        # bck/provider alone always mean global namespace
+        if namespace:
+            extra["uname"] = f"{provider}/{namespace}/{bck}/"
+
+        self.request.add(MossIn(obj_name=name, bck=bck, provider=provider, **extra))
         return self  # Allow chaining
 
     @staticmethod
@@ -377,7 +373,7 @@ class Batch:
 
         if self.bucket:
             url_path = f"{URL_PATH_GB}/{self.bucket.name}"
-            params[QPARAM_PROVIDER] = self.bucket.provider.value
+            params.update(self.bucket.qparam)
 
         if self.request.colocation and self.request.colocation > Colocation.NONE:
             params[QPARAM_COLOC] = str(self.request.colocation)

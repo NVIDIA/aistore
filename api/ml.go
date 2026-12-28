@@ -134,7 +134,7 @@ func _makeMossReq(bp BaseParams, bck cmn.Bck, req *apc.MossReq) (*ReqParams, url
 	bp.Method = http.MethodGet
 
 	// - set path with the specified default `bck` unless empty
-	// - make sure every entry in the request has bucket defined explicitly
+	// - no default: make sure every entry in the request has bucket defined explicitly
 	// - see related  _bucket() in x-moss
 	q, path, err := _bucket(&bck, req)
 	if err != nil {
@@ -155,24 +155,17 @@ func _makeMossReq(bp BaseParams, bck cmn.Bck, req *apc.MossReq) (*ReqParams, url
 }
 
 func _bucket(bck *cmn.Bck, req *apc.MossReq) (q url.Values, path string, err error) {
-	nodflt := bck.IsEmpty()
-
-	// _may_ mutate user's apc.MossReq
-	for i := range req.In {
-		in := &req.In[i]
-		if in.Uname == "" && in.Bucket == "" {
-			if nodflt {
+	if bck.IsEmpty() {
+		for i := range req.In {
+			in := &req.In[i]
+			if in.Uname == "" && in.Bucket == "" {
 				return nil, "", fmt.Errorf("missing bucket specification for (name:%s idx:%d)", in.ObjName, i)
 			}
-			in.Bucket = bck.Name
-			in.Provider = bck.Provider
 		}
+		return nil, apc.URLPathML.Join(apc.Moss), nil
 	}
 
-	if nodflt {
-		path = apc.URLPathML.Join(apc.Moss)
-		return nil, path, nil
-	}
+	// do not copy default bucket => MossIn: (Bucket, Provider) cannot carry namespace
 	q = qalloc()
 	bck.SetQuery(q)
 	path = apc.URLPathML.Join(apc.Moss, bck.Name)

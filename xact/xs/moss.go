@@ -131,6 +131,7 @@ type (
 		sgl        *memsys.SGL
 		mopaque    *mossOpaque
 		bucket     string
+		provider   string
 		nameInArch string
 		local      bool
 	}
@@ -1468,8 +1469,9 @@ func (wi *basewi) _recvObj(index int, hdr *transport.ObjHdr, mopaque *mossOpaque
 
 	wi.recv.m[index] = rxentry{
 		sgl:        sgl,
-		bucket:     cos.StrDup(hdr.Bck.Name),
-		nameInArch: cos.StrDup(hdr.ObjName),
+		bucket:     hdr.Bck.Name,
+		provider:   hdr.Bck.Provider,
+		nameInArch: hdr.ObjName,
 		mopaque:    mopaque,
 	}
 	return true, false, nil
@@ -2095,8 +2097,9 @@ func (wi *basewi) flushRx() error {
 		if !wi.req.StreamingGet {
 			out := apc.MossOut{
 				Bucket:   entry.bucket,
-				Provider: in.Provider, // (just copying)
-				ObjName:  entry.mopaque.oname,
+				Provider: entry.provider,
+				ObjName:  in.ObjName,
+				ArchPath: in.ArchPath,
 				Size:     size,
 				Opaque:   in.Opaque, // as is (see apc/ml definition)
 				ErrMsg:   entry.mopaque.emsg,

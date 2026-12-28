@@ -45,7 +45,7 @@ class MossIn(BaseModel):
     )  # e.g. "s3", "ais", etc.
     uname: Optional[str] = Field(
         default=None, alias=GB_UNAME
-    )  # per-object, fully qualified - defines the entire (bucket, provider, objname) triplet, and more
+    )  # fully qualified bucket (e.g. "aws/@#/abc/"); takes precedence over (bck, provider)
     opaque: Optional[str] = Field(
         default=None, alias=GB_OPAQUE
     )  # user-provided identifier - e.g., to maintain one-to-many

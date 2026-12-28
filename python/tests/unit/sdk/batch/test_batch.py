@@ -44,6 +44,7 @@ class TestBatch(unittest.TestCase):
         self.mock_bucket = Mock(spec=Bucket)
         self.mock_bucket.name = "test-bucket"
         self.mock_bucket.provider = Provider.AIS
+        self.mock_bucket.qparam = {"provider": "ais"}
 
     def test_batch_init_empty(self):
         """Test Batch initialization with no objects."""
