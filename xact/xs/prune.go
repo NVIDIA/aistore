@@ -44,6 +44,8 @@ type prune struct {
 	same    bool
 }
 
+func shouldPrune(msg *apc.TCBMsg) bool { return msg.Sync && !msg.DryRun }
+
 func (rp *prune) init(config *cmn.Config) {
 	debug.Func(func() { debug.Assert(rp.bckFrom.IsAIS() || rp.bckFrom.HasVersioningMD(), rp.bckFrom.String()) })
 	rmopts := &mpather.JgroupOpts{

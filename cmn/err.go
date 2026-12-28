@@ -502,11 +502,6 @@ func (e *ErrRemoteBucketOffline) Error() string {
 	return fmt.Sprintf("bucket %q is currently unreachable", e.bck.String())
 }
 
-func isErrRemoteBucketOffline(err error) bool {
-	_, ok := err.(*ErrRemoteBucketOffline)
-	return ok
-}
-
 // ErrInvalidBackendProvider
 
 func (e *ErrInvalidBackendProvider) Error() string {
@@ -1203,12 +1198,39 @@ func IsErrNotEnoughTargets(err error) bool {
 
 // nought: not a thing
 func IsErrBucketNought(err error) bool {
-	return IsErrBckNotFound(err) || IsErrRemoteBckNotFound(err) || isErrRemoteBucketOffline(err)
+	if _, ok := errors.AsType[*ErrBckNotFound](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*ErrRemoteBckNotFound](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*ErrRemoteBucketOffline](err); ok {
+		return true
+	}
+	if herr := AsErrHTTP(err); herr != nil {
+		switch herr.TypeCode {
+		case "ErrBckNotFound", "ErrRemoteBckNotFound", "ErrRemoteBucketOffline":
+			return true
+		}
+	}
+	return false
 }
 
 // lom.Load
 func IsErrObjNought(err error) bool {
 	return cos.IsNotExist(err) || IsStatusNotFound(err) || IsErrObjDefunct(err) || IsErrLmetaNotFound(err)
+}
+
+// remote object lookup only: a bare 404 may also mean a missing bucket
+func IsErrRemoteObjNotFound(err error, ecode int) bool {
+	if err == nil || (ecode != 0 && ecode != http.StatusNotFound) || IsErrBucketNought(err) {
+		return false
+	}
+	if herr := AsErrHTTP(err); herr != nil {
+		return herr.Status == http.StatusNotFound && herr.TypeCode == "ErrNotFound"
+	}
+	_, ok := errors.AsType[*cos.ErrNotFound](err)
+	return ok
 }
 
 // used internally to report http.StatusNotFound _iff_ status is not set (is zero)

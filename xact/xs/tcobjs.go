@@ -308,7 +308,7 @@ func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
 
 	// run
 	var wg *sync.WaitGroup
-	if msg.Sync && lrit.lrp != lrpList {
+	if shouldPrune(&msg.TCBMsg) && lrit.lrp != lrpList {
 		// TODO -- FIXME: revisit stopCh and related
 		wg = &sync.WaitGroup{}
 		wg.Add(1)
@@ -545,14 +545,11 @@ func (r *XactTCO) StatusFlags() xact.StatusFlags { return r.sntl.statusFlags() }
 
 func (wi *tcowi) do(lom *core.LOM, lrit *lrit, buf []byte) {
 	r := wi.r
-	a, err := r.copier.prepare(lom, r.args.BckTo, &r.args.Msg.TCBMsg, r.config, buf, r.owt)
+	a, err := r.copier.prepare(lom, r.args.BckTo, &wi.msg.TCBMsg, r.config, buf, r.owt)
 	if err != nil {
 		r.Abort(err)
 		return
 	}
-
-	// multiple messages per x-tco (compare w/ x-tcb)
-	a.LatestVer, a.Sync = wi.msg.LatestVer, wi.msg.Sync
 
 	err = r.copier.do(a, lom, r.p.dm)
 	if cos.IsNotExist(err) && lrit.lrp == lrpList {

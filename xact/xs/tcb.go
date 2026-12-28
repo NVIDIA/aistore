@@ -225,7 +225,7 @@ func (r *XactTCB) init(uuid, kind string, config *cmn.Config, smap *meta.Smap, n
 
 	r.rate.init(args.BckFrom, args.BckTo, nat, r.ChanAbort())
 
-	if msg.Sync {
+	if shouldPrune(msg) {
 		debug.Assert(msg.Prepend == "", msg.Prepend) // validated (cli, P)
 		{
 			r.prune.r = r
@@ -273,7 +273,7 @@ func (r *XactTCB) run(wg *sync.WaitGroup) {
 
 	// BckJogRunner.Run() launches workers (if any) then starts mountpath joggers
 	r.BckJogRunner.Run()
-	if r.args.Msg.Sync {
+	if shouldPrune(r.args.Msg) {
 		r.prune.run() // the 2nd jgroup
 	}
 	nlog.Infoln(core.T.String(), "run:", r.Name())
@@ -298,7 +298,7 @@ func (r *XactTCB) run(wg *sync.WaitGroup) {
 		}
 		r.dm.UnregRecv()
 	}
-	if r.args.Msg.Sync {
+	if shouldPrune(r.args.Msg) {
 		// TODO -- FIXME: revisit stopCh and related
 		r.prune.wait()
 	}
@@ -338,7 +338,7 @@ func (r *XactTCB) do(lom *core.LOM, buf []byte) error {
 		r.copyErr.Inc()
 		return err
 	}
-	if args.Msg.Sync {
+	if shouldPrune(args.Msg) {
 		// Only successfully copied objects are added to the filter.
 		// Objects NOT in the filter will be checked against the source;
 		// if source doesn't exist, prune deletes them from the destination.

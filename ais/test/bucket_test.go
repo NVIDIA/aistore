@@ -2483,6 +2483,45 @@ func TestCopyBucketChecksumValidation(t *testing.T) {
 	}
 }
 
+func TestCopySyncDryRun(t *testing.T) {
+	bp := tools.BaseAPIParams()
+	for _, kind := range []string{apc.ActCopyBck, apc.ActCopyObjects} {
+		t.Run(kind, func(t *testing.T) {
+			src := cmn.Bck{Name: "src-" + cos.GenTie(), Provider: apc.AIS}
+			dst := cmn.Bck{Name: "dst-" + cos.GenTie(), Provider: apc.AIS}
+			tools.CreateBucket(t, bp.URL, src, nil, true /*cleanup*/)
+			tools.CreateBucket(t, bp.URL, dst, nil, true /*cleanup*/)
+			tassert.CheckFatal(t, tools.PutObjRR(bp, src, "obj-src", 128, cos.ChecksumNone))
+			tassert.CheckFatal(t, tools.PutObjRR(bp, dst, "obj-dst", 128, cos.ChecksumNone))
+
+			// follow the dry run with a real sync on the same bucket pair
+			for _, dryRun := range []bool{true, false} {
+				var (
+					msg = cmn.TCOMsg{ToBck: dst}
+					xid string
+					err error
+				)
+				msg.Sync, msg.DryRun = true, dryRun
+				if kind == apc.ActCopyBck {
+					xid, err = api.CopyBucket(bp, src, dst, &msg.TCBMsg)
+				} else {
+					msg.Template = "obj-"
+					xid, err = api.CopyMultiObj(bp, src, &msg)
+				}
+				tassert.CheckFatal(t, err)
+				err = api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: kind, Timeout: time.Minute})
+				tassert.CheckFatal(t, err)
+
+				lst, err := api.ListObjects(bp, dst, nil, api.ListArgs{})
+				tassert.CheckFatal(t, err)
+				want := cos.Ternary(dryRun, "obj-dst", "obj-src")
+				tassert.Fatalf(t, len(lst.Entries) == 1, "dry-run=%t: expected only %q, got %d objects", dryRun, want, len(lst.Entries))
+				tassert.Errorf(t, lst.Entries[0].Name == want, "dry-run=%t: expected %q, got %q", dryRun, want, lst.Entries[0].Name)
+			}
+		})
+	}
+}
+
 func TestCopyBucketSyncSourceError(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
 	bp := tools.BaseAPIParams()
