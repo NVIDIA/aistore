@@ -243,6 +243,31 @@ func TestLsoContext(t *testing.T) {
 
 const injectedListErr = "injected LIST error"
 
+func TestPrefetchHead404(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+	bp := tools.BaseAPIParams()
+	nat := tools.GetClusterMap(t, tools.GetPrimaryURL()).CountActiveTs()
+	remote := attachLsoCtxRemote(t, bp, nat)
+	for _, tc := range []struct {
+		name string
+		mode int
+	}{
+		{"bucket", lsoCtxHeadBck404},
+		{"object", lsoCtxHeadObj404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := remote.addBck(t, bp, "prefetch", tc.mode)
+			msg := &apc.PrefetchMsg{LatestVer: true}
+			msg.Template = "obj-{0..9}"
+			xid, err := api.Prefetch(bp, b.bck, msg)
+			tassert.CheckFatal(t, err)
+			status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: time.Minute})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, status.IsAborted() == (tc.mode == lsoCtxHeadBck404), "unexpected prefetch status: %v", status)
+		})
+	}
+}
+
 func TestPrefetchDT(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 1})
 	bp := tools.BaseAPIParams()

@@ -147,8 +147,13 @@ func (r *XactDirPromote) walk(fqn string, de fs.DirEntry) error {
 	}
 	// TODO: continue-on-error (unify w/ x-archive)
 	ecode, err := core.T.Promote(&params)
-	if cos.IsNotExist(err, ecode) {
-		err = nil
+	if err != nil {
+		if abortBckErr(r, err) {
+			return err
+		}
+		if cos.IsNotExist(err, ecode) {
+			err = nil
+		}
 	}
 	if cmn.Rom.V(5, cos.ModXs) {
 		nlog.Infof("%s: %s => %s (over=%t, del=%t, share=%t): %v", r.Base.Name(), fqn, bck.Cname(objName),

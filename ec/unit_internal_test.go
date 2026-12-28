@@ -7,6 +7,7 @@ package ec //nolint:testpackage // internal unit tests
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
+	"github.com/NVIDIA/aistore/cmn/prob"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
@@ -32,6 +34,7 @@ import (
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/transport"
+	"github.com/NVIDIA/aistore/xact"
 
 	"github.com/klauspost/reedsolomon"
 )
@@ -66,6 +69,61 @@ func initECFiles(t *testing.T) *meta.Bck {
 		cmn.GCO.CommitUpdate(config)
 	})
 	return bck
+}
+
+// ec-encode with recovery: upon abort (or finish) release idle joggers and blocked senders
+func TestBckEncodeRelease(t *testing.T) {
+	bck := initECFiles(t)
+	xact.Init(func() {})
+	newXact := func(size int) (*XactBckEncode, *rcvyJogger) {
+		r := &XactBckEncode{bck: bck, checkAndRecover: true, probFilter: prob.NewDefaultFilter()}
+		r.InitBase(context.Background(), cos.GenUUID(), apc.ActECEncode, bck)
+		mi := fs.GetAvail()
+		r.rcvyJG = make(map[string]*rcvyJogger, len(mi))
+		var j *rcvyJogger
+		for path := range mi {
+			j = &rcvyJogger{mi: mi[path], workCh: make(chan *core.LOM, size), r: r}
+			r.rcvyJG[path] = j
+		}
+		return r, j
+	}
+	wait := func(t *testing.T, ch chan struct{}, tag string) {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal(tag + " is still blocked")
+		}
+	}
+	abort := func(r *XactBckEncode) { r.Abort(errors.New("test")) }
+	for name, stop := range map[string]func(*XactBckEncode){"abort": abort, "finish": (*XactBckEncode).Finish} {
+		t.Run("idle-jogger/"+name, func(t *testing.T) {
+			r, j := newXact(1)
+			ch := make(chan struct{})
+			go func() { j.run(); close(ch) }()
+			stop(r)
+			wait(t, ch, "jogger")
+		})
+		t.Run("blocked-sender/"+name, func(t *testing.T) {
+			r, j := newXact(1)
+			ch := make(chan struct{})
+			go func() {
+				for i := range 2 {
+					lom := core.AllocLOM(fmt.Sprintf("%s-%d", name, i))
+					if err := lom.InitBck(bck); err != nil {
+						t.Error(err)
+					}
+					r.RecvRecover(lom)
+				}
+				close(ch)
+			}()
+			for len(j.workCh) == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(10 * time.Millisecond) // (the second one)
+			stop(r)
+			wait(t, ch, "sender")
+		})
+	}
 }
 
 func TestECCommit(t *testing.T) {

@@ -230,6 +230,9 @@ iterate:
 	case lrpPrefix:
 		err = r._prefix(wi, smap)
 	}
+	if err != nil {
+		abortBckErr(r.parent, err)
+	}
 	return err
 }
 

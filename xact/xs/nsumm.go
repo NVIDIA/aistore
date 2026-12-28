@@ -380,7 +380,9 @@ func (r *XactNsumm) runCloudBck(bck *meta.Bck, res *cmn.BsummResult) {
 
 		lst, err := npg.nextPageR(r.BackendCtx(), page)
 		if err != nil {
-			r.AddErr(err)
+			if !r.single || !abortBckErr(r, err) {
+				r.AddErr(err)
+			}
 			return
 		}
 		page = lst.Entries

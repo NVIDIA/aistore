@@ -144,7 +144,7 @@ func (r *xactRechunk) visit(lom *core.LOM, buf []byte) error {
 
 	r.stats.failed.Inc()
 	r.AddErr(err, 5, cos.ModXs)
-	if r.args.ContinueOnError && !cos.IsErrOOS(err) {
+	if r.args.ContinueOnError && !cos.IsErrOOS(err) && !cmn.IsErrBucketLevel(err) {
 		return nil
 	}
 	r.Abort(err)

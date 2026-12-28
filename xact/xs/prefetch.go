@@ -246,6 +246,10 @@ func (r *prefetch) do(lom *core.LOM, lrit *lrit, _ []byte) {
 
 	// handle assorted returns
 	switch {
+	case err != nil && cmn.IsErrBucketLevel(err):
+		r.errStats()
+		r.Abort(err)
+		return
 	case deleted: // remotely
 		debug.Assert(r.latestVer && err != nil)
 		if lrit.lrp != lrpList {
@@ -270,6 +274,11 @@ func (r *prefetch) do(lom *core.LOM, lrit *lrit, _ []byte) {
 	if blobOK && oa == nil {
 		oa, ecode, err = core.T.HeadCold(r.BackendCtx(), lom, nil /*origReq*/)
 		if err != nil {
+			if cmn.IsErrBucketLevel(err) {
+				r.errStats()
+				r.Abort(err)
+				return
+			}
 			// listed (not range or prefix) and not found remotely - an error
 			if !cos.IsNotExist(err, ecode) || lrit.lrp == lrpList {
 				r.AddErr(err, 5, cos.ModXs)
@@ -306,13 +315,13 @@ func (r *prefetch) do(lom *core.LOM, lrit *lrit, _ []byte) {
 
 	lom.UncacheDel()
 	switch {
+	case cmn.IsErrBucketLevel(err) || cos.IsErrOOS(err):
+		r.errStats()
+		r.Abort(err)
 	case cos.IsNotExist(err, ecode) || cmn.IsErrBusy(err) || err == cmn.ErrSkip:
 		if lrit.lrp == lrpList {
 			r.AddErr(err, 5, cos.ModXs)
 		}
-	case cos.IsErrOOS(err):
-		r.errStats()
-		r.Abort(err)
 	default:
 		r.AddErr(err, 5, cos.ModXs)
 		r.errStats()
@@ -531,8 +540,10 @@ func (pebl *pebl) complete(xblob *XactBlobDl, err error, aborted bool, n int32) 
 		}
 		nlog.Warningln(r.Name(), "::", xblob.String(), "[", err, "]")
 		if !r.IsAborted() { // (not adding parent's own abort cause N times)
-			r.AddErr(err)
 			r.errStats()
+			if !abortBckErr(r, err) {
+				r.AddErr(err)
+			}
 		}
 	} else {
 		r.ObjsAdd(1, xblob.Size())

@@ -1198,22 +1198,29 @@ func IsErrNotEnoughTargets(err error) bool {
 
 // nought: not a thing
 func IsErrBucketNought(err error) bool {
-	if _, ok := errors.AsType[*ErrBckNotFound](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*ErrRemoteBckNotFound](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*ErrRemoteBucketOffline](err); ok {
-		return true
-	}
+	_, cause := asBucketErr(err)
+	return cause != nil
+}
+
+func asBucketErr(err error) (status int, cause error) {
 	if herr := AsErrHTTP(err); herr != nil {
 		switch herr.TypeCode {
-		case "ErrBckNotFound", "ErrRemoteBckNotFound", "ErrRemoteBucketOffline":
-			return true
+		case "ErrBckNotFound", "ErrRemoteBckNotFound":
+			return http.StatusNotFound, herr
+		case "ErrRemoteBucketOffline":
+			return http.StatusGone, herr
 		}
 	}
-	return false
+	if e, ok := errors.AsType[*ErrBckNotFound](err); ok {
+		return http.StatusNotFound, e
+	}
+	if e, ok := errors.AsType[*ErrRemoteBckNotFound](err); ok {
+		return http.StatusNotFound, e
+	}
+	if e, ok := errors.AsType[*ErrRemoteBucketOffline](err); ok {
+		return http.StatusGone, e
+	}
+	return 0, nil
 }
 
 // lom.Load
@@ -1384,13 +1391,15 @@ func (e *ErrHTTP) StringEx() (s string) {
 	return s + " (" + string(e.trace) + ")"
 }
 
-func (e *ErrHTTP) _jsonError(buf *bytes.Buffer) {
+func (e *ErrHTTP) _jsonError() *bytes.Buffer {
+	buf := NewBuffer()
 	enc := jsoniter.NewEncoder(buf)
 	enc.SetEscapeHTML(false) // stop from escaping `<`, `>` and `&`.
 	if err := enc.Encode(e); err != nil {
 		buf.Reset()
 		buf.WriteString(err.Error())
 	}
+	return buf
 }
 
 func (e *ErrHTTP) write(w http.ResponseWriter, r *http.Request, silent bool) {
@@ -1425,8 +1434,7 @@ func (e *ErrHTTP) write(w http.ResponseWriter, r *http.Request, silent bool) {
 	hdr.Set(cos.HdrContentType, cos.ContentJSON)
 	hdr.Set(cos.HdrContentTypeOptions, "nosniff")
 
-	berr := NewBuffer()
-	e._jsonError(berr)
+	berr := e._jsonError()
 	if r.Method == http.MethodHead {
 		hdr.Set(apc.HdrError, berr.String())
 		w.WriteHeader(e.Status)

@@ -158,14 +158,15 @@ func (npg *npgCtx) filterAddLmeta(lst *cmn.LsoRes) error {
 
 		en.ClrFlag(apc.EntryIsCached) // always clear remote (ie, remais) 'is-cached' bit
 		lom := core.AllocLOM(en.Name)
-		if err := lom.InitBck(bck); err != nil {
-			if cmn.IsErrBucketNought(err) {
+		err = lom.InitBck(bck)
+		if err == nil {
+			err = lom.Load(true /*cache it*/, false /*locked*/)
+		}
+		if err != nil {
+			if cmn.IsErrBucketLevel(err) {
 				core.FreeLOM(lom)
 				return err
 			}
-			goto keep
-		}
-		if err := lom.Load(true /* cache it*/, false /*locked*/); err != nil {
 			goto keep
 		}
 		if msg.IsFlagSet(apc.LsNotCached) {

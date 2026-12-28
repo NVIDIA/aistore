@@ -10,12 +10,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -92,7 +94,7 @@ func TestArchiveAppendFinalizeFailure(t *testing.T) {
 	tassert.CheckFatal(t, wi.writer.Write("appended", &cmn.ObjAttrs{Size: int64(len(appended))}, bytes.NewReader(appended)))
 	wi.cnt.Inc()
 
-	ecode, err := r.publish(wi)
+	ecode, err := r.finalize(wi)
 	tassert.Fatalf(t, ecode == http.StatusInternalServerError && err == syscall.EIO, "expected failed finalization, got %d, %v", ecode, err)
 	tassert.Fatalf(t, tt.size > int64(orig.Len()), "expected an enlarged archive at finalization, got %d", tt.size)
 	got, err := os.ReadFile(mainFQN)
@@ -803,4 +805,38 @@ func TestLsoInflight(t *testing.T) {
 	tassert.Fatalf(t, vals == [2]int64{1, 3}, "unexpected %v", vals)
 	vals = l.snapshot()
 	tassert.Fatalf(t, vals == [2]int64{1, 1}, "peak not reset: %v", vals)
+}
+
+type bckErrXact struct{ xact.Base }
+
+func (*bckErrXact) Run(*sync.WaitGroup) {}
+func (*bckErrXact) CtlMsg() string      { return "" }
+func (*bckErrXact) Snap() *core.Snap    { return nil }
+
+func TestAbortBckErr(t *testing.T) {
+	bck := meta.NewBck("abc", apc.AIS, cmn.NsGlobal)
+	errBck := cmn.NewErrBckNotFound(bck.Bucket())
+	for _, tc := range []struct {
+		name             string
+		err              error
+		stopping         bool
+		handled, aborted bool
+		recorded         bool
+	}{
+		{"bucket", errBck, false, true, true, false},
+		{"bucket, wrapped", fmt.Errorf("failed to load: %w", errBck), false, true, true, false},
+		{"bucket, stopping", errBck, true, true, false, true},
+		{"object", cos.NewErrNotFound(nil, "obj"), false, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &bckErrXact{}
+			r.InitBase(context.Background(), cos.GenUUID(), apc.ActCopyObjects, bck)
+			if tc.stopping {
+				r.SetStopping()
+			}
+			handled := abortBckErr(r, tc.err)
+			tassert.Errorf(t, handled == tc.handled && r.IsAborted() == tc.aborted && (r.ErrCnt() > 0) == tc.recorded,
+				"handled %t, aborted %t, num errors %d", handled, r.IsAborted(), r.ErrCnt())
+		})
+	}
 }

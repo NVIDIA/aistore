@@ -185,7 +185,11 @@ func (r *XactBckEncode) Run(gowg *sync.WaitGroup) {
 	case <-jg.ListenFinished():
 		err := jg.Stop()
 		if err != nil {
-			r.AddErr(err)
+			if cmn.IsErrBucketLevel(err) {
+				r.Abort(err)
+			} else {
+				r.AddErr(err)
+			}
 		}
 	}
 	if r.checkAndRecover {
@@ -195,13 +199,7 @@ func (r *XactBckEncode) Run(gowg *sync.WaitGroup) {
 	r.done.Store(true)
 	r.wg.Wait() // wait for before/afterEncode
 
-	if !r.IsAborted() {
-		for _, j := range r.rcvyJG {
-			close(j.workCh)
-		}
-	}
-
-	r.Finish()
+	r.Finish() // releases recovery joggers, if any (see ChanAbort)
 
 	if a := r.chanFullTotal(); a > 0 {
 		nlog.Warningln(r.Name(), "work channel full (final)", a)
@@ -337,7 +335,11 @@ func (r *XactBckEncode) RecvRecover(lom *core.LOM) {
 		return
 	}
 
-	j.workCh <- lom
+	select {
+	case j.workCh <- lom:
+	case <-r.ChanAbort(): // aborted or finished
+		core.FreeLOM(lom)
+	}
 }
 
 func (r *XactBckEncode) setLast(lom *core.LOM, err error) {
@@ -359,15 +361,23 @@ func (r *XactBckEncode) setLast(lom *core.LOM, err error) {
 // rcvyJogger //
 ////////////////
 
+// run until xaction aborts or finishes
+// - never close workCh: peers may still be sending (see RecvRecover)
 func (j *rcvyJogger) run() {
 	var (
-		r = j.r
-		n int64
+		lom *core.LOM
+		r   = j.r
+		n   int64
 	)
 	for {
-		lom, ok := <-j.workCh
-		if !ok || r.done.Load() || r.IsAborted() || r.IsDone() {
-			break
+		select {
+		case lom = <-j.workCh:
+		case <-r.ChanAbort():
+			return
+		}
+		if r.done.Load() || r.IsAborted() || r.IsDone() {
+			core.FreeLOM(lom)
+			return
 		}
 
 		l, c := len(j.workCh), cap(j.workCh)

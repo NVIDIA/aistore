@@ -97,17 +97,13 @@ func (rp *prune) wait() {
 }
 
 func (rp *prune) _wait() {
-	stopCh := rp.r.ChanAbort()
-outer:
-	for {
-		select {
-		case <-stopCh:
-			break outer
-		case <-rp.joggers.ListenFinished():
-			break outer
-		}
+	select {
+	case <-rp.r.ChanAbort():
+	case <-rp.joggers.ListenFinished():
 	}
-	rp.joggers.Stop()
+	if err := rp.joggers.Stop(); err != nil && !abortBckErr(rp.r, err) {
+		rp.r.AddErr(err, 4, cos.ModXs)
+	}
 }
 
 func (rp *prune) visitCT(ct *core.CT, buf []byte) error {
@@ -172,6 +168,8 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 		if tsi.ID() != core.T.SID() {
 			if err := dst.Load(false, false); err == nil {
 				rp.hdb.AddAs(dst, src.Bucket(), tsi)
+			} else if abortBckErr(rp.r, err) {
+				return err
 			} else if !cmn.IsErrObjNought(err) {
 				rp.r.AddErr(err, 4, cos.ModXs)
 			}
@@ -189,9 +187,12 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 		missing = cmn.IsErrRemoteObjNotFound(err, ecode)
 	}
 
-	if missing {
+	switch {
+	case missing:
 		rp.remove(dst, nil)
-	} else {
+	case abortBckErr(rp.r, err):
+		return err
+	default:
 		rp.r.AddErr(err, 4, cos.ModXs)
 	}
 	return nil
@@ -210,11 +211,14 @@ func (rp *prune) peerReply(ent *core.HdbEnt) {
 		}
 		return
 	default: // existence unknown: keep the destination
-		rp.r.AddErr(errors.New(ent.Cause), 4, cos.ModXs)
+		if err := ent.FailedErr(); !abortBckErr(rp.r, err) {
+			rp.r.AddErr(err, 4, cos.ModXs)
+		}
 		return
 	}
 	dst, err := ent.LIF.LOM()
 	if err != nil {
+		abortBckErr(rp.r, err)
 		return
 	}
 	rp.remove(dst, ent)
@@ -241,7 +245,7 @@ func (rp *prune) remove(dst *core.LOM, ent *core.HdbEnt) {
 		if cmn.Rom.V(5, cos.ModXs) {
 			nlog.Infoln(rp.r.Name(), dst.Cname())
 		}
-	} else if !cmn.IsErrObjNought(err) && !cmn.IsErrBucketNought(err) {
+	} else if !abortBckErr(rp.r, err) && !cmn.IsErrObjNought(err) {
 		rp.r.AddErr(err, 4, cos.ModXs)
 	}
 }

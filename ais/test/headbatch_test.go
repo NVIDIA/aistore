@@ -83,6 +83,9 @@ func TestHeadBatchT2T(t *testing.T) {
 			req.Bcks[in.Bidx].Cname(in.Name), resp.Status[i], want[i], resp.Cause(i))
 	}
 
+	herr := cmn.Str2HTTPErr(resp.Cause(len(want) - 1))
+	tassert.Fatalf(t, herr != nil && cmn.IsErrBucketLevel(herr), "missing bucket error: %q", resp.Cause(len(want)-1))
+
 	// malformed bodies
 	packed := req.NewPack()
 	for _, bad := range []struct {

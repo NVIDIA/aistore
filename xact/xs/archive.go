@@ -578,7 +578,7 @@ func (r *XactArch) finishWI(wi *archwi) {
 		return
 	}
 
-	ecode, err := r.publish(wi)
+	ecode, err := r.finalize(wi)
 	if cmn.Rom.V(5, cos.ModXs) {
 		var s string
 		if err != nil {
@@ -589,10 +589,12 @@ func (r *XactArch) finishWI(wi *archwi) {
 	if err == nil || r.IsAborted() { // done ok (unless aborted)
 		return
 	}
-	r.AddErr(err, 5, cos.ModXs)
+	if !abortBckErr(r, err) {
+		r.AddErr(err, 5, cos.ModXs)
+	}
 }
 
-func (r *XactArch) publish(wi *archwi) (int, error) {
+func (r *XactArch) finalize(wi *archwi) (int, error) {
 	defer func() {
 		wi.cleanup() // no-op once published
 		core.FreeLOM(wi.archlom)
@@ -617,6 +619,14 @@ func (r *XactArch) publish(wi *archwi) (int, error) {
 	ecode, err := core.T.FinalizeObj(wi.archlom, wi.fqn, r, cmn.OwtArchive, false /*rm work*/)
 	if err != nil {
 		wi.archlom.SetSize(origSize) // (rollback truncates to the original size)
+		if cos.IsNotExist(err) {
+			// destination bucket may be gone, together with the work file
+			bck := *wi.archlom.Bck()
+			bck.Props = nil // check current BMD without reusing cached props
+			if errBck := bck.Init(core.T.Bowner()); errBck != nil {
+				err = errBck
+			}
+		}
 		return ecode, err
 	}
 	wi.fqn = "" // consumed
@@ -824,6 +834,9 @@ func (wi *archwi) openTarForAppend() (format tar.Format, err error) {
 func (wi *archwi) do(lom *core.LOM, lrit *lrit, _ []byte) {
 	var coldGet bool
 	if err := lom.Load(false /*cache it*/, false /*locked*/); err != nil {
+		if abortBckErr(wi.r, err) {
+			return
+		}
 		if !cos.IsNotExist(err) {
 			wi.r.AddErr(err, 5, cos.ModXs)
 			return
@@ -845,6 +858,9 @@ func (wi *archwi) do(lom *core.LOM, lrit *lrit, _ []byte) {
 		// cold
 		// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 		if ecode, err := core.T.GetCold(context.Background(), lom, wi.r.Kind(), cmn.OwtGetLock); err != nil {
+			if abortBckErr(wi.r, err) {
+				return
+			}
 			if lrit.lrp != lrpList && cos.IsNotExist(err, ecode) {
 				return // range or prefix, not found
 			}

@@ -103,8 +103,8 @@ func archAfter(archName, token string) bool {
 }
 
 // new entry to be added to the listed page (note: slow path)
-func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
-	en = &cmn.LsoEnt{Name: lom.ObjName, Flags: status | apc.EntryIsCached}
+func (wi *walkInfo) ls(lom *core.LOM, status uint16) (*cmn.LsoEnt, error) {
+	en := &cmn.LsoEnt{Name: lom.ObjName, Flags: status | apc.EntryIsCached}
 
 	if lom.IsChunked(true /*allow not loaded*/) {
 		en.SetFlag(apc.EntryIsChunked)
@@ -112,10 +112,12 @@ func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
 
 	if wi.msg.IsFlagSet(apc.LsDiff) {
 		// may set en.custom and en.version
-		checkRemoteMD(lom, en)
+		if err := checkRemoteMD(lom, en); err != nil {
+			return nil, err
+		}
 	}
 	if wi.msg.IsFlagSet(apc.LsNameOnly) {
-		return en
+		return en, nil
 	}
 
 	// fill out even more of `en`
@@ -124,18 +126,16 @@ func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
 	if wi.lomVisitedCb != nil {
 		wi.lomVisitedCb(lom)
 	}
-	return en
+	return en, nil
 }
 
 // NOTE: slow path if lom.Bck is remote
-func checkRemoteMD(lom *core.LOM, en *cmn.LsoEnt) {
+func checkRemoteMD(lom *core.LOM, en *cmn.LsoEnt) error {
 	res := lom.CheckRemoteMD(false /*locked*/, false /*sync*/, nil /*origReq*/)
 
 	switch {
 	case res.Eq:
 		debug.AssertNoErr(res.Err)
-	case cos.IsNotExist(res.Err, res.ErrCode):
-		en.SetFlag(apc.EntryVerRemoved)
 	case res.Err == nil:
 		en.SetFlag(apc.EntryVerChanged)
 
@@ -144,9 +144,14 @@ func checkRemoteMD(lom *core.LOM, en *cmn.LsoEnt) {
 		en.Custom = cmn.CustomMD2S(res.ObjAttrs.CustomMD)
 		debug.Assert(res.ObjAttrs.Ver != nil)
 		en.Version = *res.ObjAttrs.Ver
+	case cmn.IsErrBucketLevel(res.Err):
+		return res.Err
+	case cos.IsNotExist(res.Err, res.ErrCode):
+		en.SetFlag(apc.EntryVerRemoved)
 	default:
 		en.SetFlag(apc.EntryHeadFail)
 	}
+	return nil
 }
 
 // Performs a number of syscalls to load object metadata.
@@ -195,11 +200,14 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 		if !isOK(status) {
 			return nil, nil
 		}
-		return wi.ls(lom, status), nil
+		return wi.ls(lom, status)
 	}
 
 	// load
 	if err := lom.Load(isOK(status) /*cache it*/, false /*locked*/); err != nil {
+		if cmn.IsErrBucketLevel(err) {
+			return nil, err
+		}
 		if cmn.IsErrObjNought(err) || !isOK(status) {
 			return nil, nil
 		}
@@ -219,7 +227,7 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 		status = apc.LocIsCopy
 	}
 	if isOK(status) {
-		return wi.ls(lom, status), nil
+		return wi.ls(lom, status)
 	}
 
 	if !wi.msg.IsFlagSet(apc.LsMissing) {
@@ -234,11 +242,15 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 			return nil, err
 		}
 		debug.Assert(hlom.FQN != lom.FQN)
-		if err := hlom.Load(true /*cache it*/, false /*locked*/); err != nil {
+		err := hlom.Load(true /*cache it*/, false /*locked*/)
+		core.FreeLOM(hlom)
+		if err != nil {
+			if cmn.IsErrBucketLevel(err) {
+				return nil, err
+			}
 			status = apc.LocIsCopyMissingObj
 		}
-		core.FreeLOM(hlom)
 	}
 
-	return wi.ls(lom, status), nil
+	return wi.ls(lom, status)
 }

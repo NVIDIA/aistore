@@ -372,7 +372,9 @@ func (r *XactTCB) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) er
 // (note: ObjHdr and its fields must be consumed synchronously)
 func (r *XactTCB) _recv(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LOM) error {
 	if err := lom.InitCmnBck(&hdr.Bck); err != nil {
-		r.AddErr(err, 0)
+		if !abortBckErr(r, err) {
+			r.AddErr(err, 0)
+		}
 		return err
 	}
 	lom.CopyAttrs(&hdr.ObjAttrs, true /*skip cksum*/)
@@ -394,6 +396,9 @@ func (r *XactTCB) _recv(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LO
 	erp := core.T.PutObject(lom, params)
 	core.FreePutParams(params)
 	if erp != nil {
+		if abortBckErr(r, erp) {
+			return erp
+		}
 		if cmn.IsErrSlowSendingPeer(erp) {
 			r.AddErr(erp, 5, cos.ModXs) // logged (sparsely) by transport
 		} else {

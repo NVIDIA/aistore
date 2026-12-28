@@ -221,6 +221,7 @@ func (j *jogger) run() error {
 }
 
 // run selected buckets, one at a time
+// TODO: report accumulated errors on normal completion without stopping the other joggers
 func (j *jogger) runSelected() error {
 	errs := cos.NewErrs()
 	for i := range j.opts.Buckets {

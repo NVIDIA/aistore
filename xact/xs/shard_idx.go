@@ -291,6 +291,8 @@ func (r *xactShardIndex) cacheSavedIdx(lom *core.LOM) error {
 
 func (r *xactShardIndex) addIndexErr(err error, status core.ShardIndexStatus) {
 	switch {
+	case cmn.IsErrBucketLevel(err):
+		r.Abort(err)
 	case status == core.ShardIndexLoadFailed:
 		r.AddErr(err, 4)
 	case cmn.IsErrBusy(err):

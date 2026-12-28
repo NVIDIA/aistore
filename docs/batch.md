@@ -93,6 +93,10 @@ AIStore provides APIs to operate on *batches* of objects:
 | `apc.ActPrefetchObjects` | prefetch --/-- |
 | `apc.ActArchive`         | archive --/-- |
 
+By default, and depending on the operation, a job may stop at the first failure. Use `--cont-on-err` (API: `coer`), where supported, to continue processing after individual object failures.
+
+> A missing or offline bucket is different: the job aborts when its source or destination bucket does not exist (destroyed, evicted, or removed from the remote backend), or is offline (the target runs without the respective backend) - with or without `--cont-on-err`.
+
 For CLI documentation and examples, please see [Operations on Lists and Ranges (and entire buckets)](cli/object.md#operations-on-lists-and-ranges-and-entire-buckets).
 
 There are two distinct ways to specify the objects: **list** them (ie., the names) explicitly, or specify a **template**.

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
@@ -18,6 +19,19 @@ import (
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/xact"
 )
+
+// check before treating a 404 as a missing object (err != nil)
+// - too late to abort (stopping): record the error
+// - see "Bucket-level errors" in xact/README.md
+func abortBckErr(r core.Xact, err error) bool {
+	if !cmn.IsErrBucketLevel(err) {
+		return false
+	}
+	if !r.Abort(err) {
+		r.AddErr(err) // no-op if already aborted
+	}
+	return true
+}
 
 // watch the abort channel independently of the data path
 // (normal Finish() closes `abort.ch` as well)

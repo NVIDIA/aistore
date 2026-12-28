@@ -387,6 +387,43 @@ polling, or (rebalance) the abort-stage notification.
 SDM (x-moss) reconnects instead; EC streams opt out of the Rx timeout (see
 [xs/TODO.md](xs/TODO.md#ec-enable-stream-receive-deadlines)).
 
+### Bucket-level errors
+
+A job that depends on a given bucket aborts when this bucket - source or
+destination - is gone or offline. Continue-on-error (`--cont-on-err`) does not
+apply: it is only for errors that affect individual objects.
+
+Bucket-level error is any error that satisfies `cmn.IsErrBucketLevel`:
+
+- the bucket is not present in the BMD: destroyed or evicted;
+- remote backend, or remote AIS cluster, reports that the bucket does not exist;
+- remote bucket is offline (`ErrRemoteBucketOffline`): present in the BMD, but
+  the target runs without the respective backend.
+
+Connection errors and timeouts are _not_ bucket-level.
+
+| Scope | Upon bucket-level error |
+|---|---|
+| one bucket, or one source and one destination | abort |
+| multiple buckets (e.g. summary of all buckets) | record the error, keep going with the rest |
+| GetBatch (x-moss) | per request: one shared xaction serves unrelated requests |
+| cluster-level (e.g. global rebalance) | record the error, keep going with the rest |
+
+When writing a new job:
+
+- Check for a bucket-level error _before_ checking for "not found": a missing
+  bucket is also a 404, and must not be handled as a missing object - in
+  particular, not when the next step is to delete the in-cluster copy.
+- Use `abortBckErr` (`xact/xs`). It aborts the job, or - when the job is already
+  stopping and can no longer be aborted - records the error.
+- `BckJog` and `BckJogRunner` do it for the errors returned by their callbacks:
+  return the original error, or wrap it with `%w`.
+- Check in the error path only.
+
+Not every missing bucket can be recognized. S3 `HEAD(object)` returns the same
+404 for a missing object and a missing bucket - see the note at
+`cmn.IsErrRemoteObjNotFound`.
+
 ### Known gaps
 
 - `Abort` checks the state and sets `abort.done` in separate steps: a concurrent
@@ -580,6 +617,9 @@ Avoid using `Abort` for an owner-detected failure after `DemandBase.Stop`: the
 base call is rejected. Use `AbortByOwner` and leave `Finish` to the owner.
 
 Avoid calling `AbortByOwner` from outside the owner path.
+
+Avoid treating any 404 as a missing object: check for
+[bucket-level errors](#bucket-level-errors) first.
 
 Avoid teardown in an `Abort` override unless `Base.Abort` (or
 `DemandBase.Abort`) returned true for that call. A stopping callback may

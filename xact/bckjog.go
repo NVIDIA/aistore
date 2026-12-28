@@ -51,6 +51,10 @@ func (r *BckJog) Wait() error {
 		}
 		return cmn.NewErrAborted(r.Name(), "x-bck-jog", errCause)
 	case <-r.joggers.ListenFinished():
-		return r.joggers.Stop()
+		err := r.joggers.Stop()
+		if err != nil && !r.Bck().IsQuery() && cmn.IsErrBucketLevel(err) {
+			r.Abort(err)
+		}
+		return err
 	}
 }

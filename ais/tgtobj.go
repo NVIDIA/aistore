@@ -2297,21 +2297,22 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 	if err := dst.InitBck(coi.BckTo); err != nil {
 		return xs.CoiRes{Err: err}
 	}
+	nop, err := coi.isNOP(lom, dst, dm)
 	switch {
-	// no-op
-	case coi.isNOP(lom, dst, dm):
+	case err != nil && coi.Xact != nil && cmn.IsErrBucketLevel(err):
+		return xs.CoiRes{Err: err}
+	case nop:
 		if cmn.Rom.V(5, cos.ModAIS) {
 			nlog.Infoln("copying", lom.String(), "=>", dst.String(), "is a no-op: destination exists and is identical")
 		}
-	case coi.PutWOC != nil: // take precedence over GetROC, if any
-		res = coi._writer(t, lom, dst, coi.ETLArgs)
-		if res.Ecode == http.StatusNotFound && !cos.IsNotExist(err) {
-			res.Err = cos.NewErrNotFound(t, res.Err.Error())
+	case coi.PutWOC != nil || coi.GetROC != nil:
+		if coi.PutWOC != nil {
+			res = coi._writer(t, lom, dst, coi.ETLArgs)
+		} else {
+			res = coi._reader(t, dm, lom, dst, coi.ETLArgs)
 		}
-	case coi.GetROC != nil:
-		res = coi._reader(t, dm, lom, dst, coi.ETLArgs)
-		if res.Ecode == http.StatusNotFound && !cos.IsNotExist(err) {
-			// to keep not-found
+		// preserve bucket errors for the caller
+		if res.Ecode == http.StatusNotFound && res.Err != nil && !cos.IsNotExist(res.Err) && !cmn.IsErrBucketLevel(res.Err) {
 			res.Err = cos.NewErrNotFound(t, res.Err.Error())
 		}
 	case lom.FQN == dst.FQN:
@@ -2328,34 +2329,34 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 	return res
 }
 
-func (coi *coi) isNOP(lom, dst *core.LOM, dm *bundle.DM) bool {
+func (coi *coi) isNOP(lom, dst *core.LOM, dm *bundle.DM) (bool, error) {
 	if coi.LatestVer || coi.Sync {
-		return false
+		return false, nil
 	}
 	owt := coi.OWT
 	if dm != nil {
 		owt = dm.OWT()
 	}
 	if owt != cmn.OwtCopy {
-		return false
+		return false, nil
 	}
 	lom.Lock(false)
 	err := lom.Load(true, true /*locked*/)
 	lom.Unlock(false)
 	if err != nil {
-		return false
+		return false, err
 	}
 	dst.Lock(false)
 	err = dst.Load(true, true /*locked*/)
 	dst.Unlock(false)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if lom.CheckEq(dst) != nil {
-		return false
+		return false, nil
 	}
 	res := dst.CheckRemoteMD(false /*locked*/, false, nil /*origReq*/)
-	return res.Eq
+	return res.Eq, res.Err
 }
 
 func (coi *coi) _dryRun(lom *core.LOM, objnameTo string, args *core.ETLArgs) (res xs.CoiRes) {

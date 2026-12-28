@@ -211,7 +211,9 @@ func (r *BckJogRunner) runWorker(buf []byte, slab *memsys.Slab) {
 				return
 			}
 			if err := r.cb(lom, buf); err != nil {
-				if !cos.IsNotExist(err) {
+				if cmn.IsErrBucketLevel(err) {
+					r.Abort(err)
+				} else if !cos.IsNotExist(err) {
 					r.AddErr(err, 0)
 				}
 				if r.AbortErr() != nil {

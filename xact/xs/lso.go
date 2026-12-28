@@ -364,6 +364,9 @@ loop:
 			r.IncPending()
 			resp := r.doPage(req.pageBytes)
 			r.DecPending()
+			if resp.Err != nil {
+				abortBckErr(r, resp.Err)
+			}
 			if r.IsAborted() {
 				// Do() waits on respCh
 				if resp.Err == nil {

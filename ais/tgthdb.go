@@ -64,6 +64,9 @@ func (l *hdbLoad) busy() bool {
 func (b *hdbBck) init(bck *cmn.Bck, bowner meta.Bowner) {
 	b.bck = meta.Bck(*bck)
 	b.err = b.bck.Init(bowner)
+	if b.err != nil {
+		b.err = cmn.HdbError(b.err)
+	}
 }
 
 // a bucket that failed to init fails its items
@@ -168,7 +171,7 @@ func hdbOne(bck *meta.Bck, in *cmn.HdbIn, resp *apc.HdbResp, i int) bool {
 	defer core.FreeLOM(lom)
 
 	if err := lom.InitBck(bck); err != nil {
-		resp.Set(i, apc.HdbFailed, err)
+		resp.Set(i, apc.HdbFailed, cmn.HdbError(err))
 		return false
 	}
 	// a locked object should not block the batch
@@ -179,9 +182,12 @@ func hdbOne(bck *meta.Bck, in *cmn.HdbIn, resp *apc.HdbResp, i int) bool {
 	defer lom.Unlock(false)
 
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
-		if cos.IsNotExist(err) || cmn.IsErrObjNought(err) {
+		switch {
+		case cmn.IsErrBucketLevel(err):
+			resp.Set(i, apc.HdbFailed, cmn.HdbError(err))
+		case cmn.IsErrObjNought(err):
 			resp.Set(i, apc.HdbMissing, nil)
-		} else {
+		default:
 			resp.Set(i, apc.HdbFailed, err)
 		}
 		return false

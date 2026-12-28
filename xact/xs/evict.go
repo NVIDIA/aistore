@@ -119,6 +119,9 @@ func (r *evictDelete) do(lom *core.LOM, lrit *lrit, _ []byte) {
 		r.ObjsAdd(1, lom.Lsize(true))
 		return
 	}
+	if abortBckErr(r, err) {
+		return
+	}
 	if cos.IsNotExist(err, ecode) || cmn.IsErrObjNought(err) {
 		if lrit.lrp == lrpList {
 			goto eret // unlike range and prefix

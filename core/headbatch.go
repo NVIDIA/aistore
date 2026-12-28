@@ -6,6 +6,7 @@
 package core
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -445,7 +446,7 @@ func (ent *HdbEnt) head(tsi *meta.Snode) {
 	lom := AllocLOM(ent.name)
 	defer FreeLOM(lom)
 	if err := lom.InitCmnBck(&ent.bck); err != nil {
-		ent.Status, ent.Cause = apc.HdbFailed, err.Error()
+		ent.Status, ent.Cause = apc.HdbFailed, cmn.HdbError(err).Error()
 		return
 	}
 	op, err := T.HeadObjT2T(lom, tsi, hdbProps...)
@@ -463,8 +464,18 @@ func (ent *HdbEnt) head(tsi *meta.Snode) {
 	case cmn.IsErrRemoteObjNotFound(err, 0):
 		ent.Status = apc.HdbMissing
 	default:
-		ent.Status, ent.Cause = apc.HdbFailed, err.Error()
+		ent.Status, ent.Cause = apc.HdbFailed, cmn.HdbError(err).Error()
 	}
+}
+
+// recover a typed bucket error, otherwise keep the peer's original message
+func (ent *HdbEnt) FailedErr() error {
+	if ent.Status == apc.HdbFailed && ent.Cause != "" && ent.Cause[0] == '{' {
+		if herr := cmn.Str2HTTPErr(ent.Cause); herr != nil {
+			return herr
+		}
+	}
+	return errors.New(ent.Cause)
 }
 
 // the LOM has the same attributes that the peer compared

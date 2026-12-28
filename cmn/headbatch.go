@@ -9,6 +9,7 @@ package cmn
 import (
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/binpack"
@@ -43,6 +44,28 @@ type (
 		In   []HdbIn // 1 <= len <= apc.HdbSizeMax
 	}
 )
+
+func HdbError(err error) error {
+	status, cause := asBucketErr(err)
+	if cause == nil {
+		return err
+	}
+	var herr ErrHTTP
+	if e, ok := cause.(*ErrHTTP); ok {
+		herr = *e
+		if herr.Status < http.StatusBadRequest {
+			herr.Status = status
+		}
+	} else {
+		herr.init(nil, cause, status)
+	}
+	if err != cause {
+		herr.Message = err.Error()
+	}
+	buf := herr._jsonError()
+	defer FreeBuffer(buf)
+	return errors.New(buf.String())
+}
 
 // interface guard
 var _ cos.OAH = (*HdbIn)(nil)

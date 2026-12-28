@@ -2546,7 +2546,7 @@ func TestCopyBucketSyncSourceError(t *testing.T) {
 			tassert.CheckFatal(t, err)
 			status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActCopyBck, Timeout: time.Minute})
 			tassert.CheckFatal(t, err)
-			tassert.Errorf(t, !status.IsAborted(), "sync aborted: %v", status)
+			tassert.Errorf(t, status.IsAborted() == (tc.mode == lsoCtxHeadBck404), "unexpected sync status: %v", status)
 			switch tc.mode {
 			case lsoCtxHeadFailure:
 				tassert.Errorf(t, strings.Contains(status.ErrMsg, http.StatusText(http.StatusServiceUnavailable)),

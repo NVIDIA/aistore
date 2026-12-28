@@ -434,7 +434,9 @@ func (r *XactTCO) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
 
 func (r *XactTCO) _put(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LOM) (err error) {
 	if err = lom.InitCmnBck(&hdr.Bck); err != nil {
-		r.AddErr(err, 0)
+		if !abortBckErr(r, err) {
+			r.AddErr(err, 0)
+		}
 		return err
 	}
 	lom.CopyAttrs(&hdr.ObjAttrs, true /*skip cksum*/)
@@ -456,7 +458,9 @@ func (r *XactTCO) _put(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LOM
 	core.FreePutParams(params)
 
 	if err != nil {
-		r.AddErr(err, 5, cos.ModXs)
+		if !abortBckErr(r, err) {
+			r.AddErr(err, 5, cos.ModXs)
+		}
 	} else if cmn.Rom.V(5, cos.ModXs) {
 		nlog.Infof("%s: tco-Rx %s, size=%d", r.Base.Name(), lom.Cname(), hdr.ObjAttrs.Size)
 	}
@@ -552,7 +556,7 @@ func (wi *tcowi) do(lom *core.LOM, lrit *lrit, buf []byte) {
 	}
 
 	err = r.copier.do(a, lom, r.p.dm)
-	if cos.IsNotExist(err) && lrit.lrp == lrpList {
+	if err != nil && lrit.lrp == lrpList && cos.IsNotExist(err) {
 		r.AddErr(err, 5, cos.ModXs)
 	}
 }

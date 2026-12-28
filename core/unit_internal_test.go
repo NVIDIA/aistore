@@ -302,6 +302,9 @@ func TestHdbBatcherFallback(t *testing.T) {
 	for name, test := range tests {
 		ent := done["a/"+name]
 		tassert.Errorf(t, ent.Status == test.status, "%s: got %s, expected %s", name, ent.Status, test.status)
+		if ent.Status == apc.HdbFailed {
+			tassert.Errorf(t, cmn.IsErrBucketLevel(ent.FailedErr()) == (name == "bucket"), "%s: unexpected failure %q", name, ent.Cause)
+		}
 	}
 	hdbCheckStats(t, st, HdbStats{Batches: 1, Fellback: int64(len(tests)), Partial: 1})
 }
