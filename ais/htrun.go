@@ -180,18 +180,12 @@ func (h *htrun) parseReqNoQuery(w http.ResponseWriter, r *http.Request, apireq *
 	return err
 }
 
-// report current endpoints and verifying key even when the Smap predates this process
-// (but not its flags: the primary may have since removed this node)
+// nil-safe
 func (h *htrun) siWithFlags(smap *smapX) *meta.Snode {
-	if smap != nil && h.ClusterStarted() {
-		if self := smap.GetNode(h.SID()); self != nil && self.Flags != 0 {
-			debug.Assert(h.si.Flags == 0)
-			si := h.si.Clone()
-			si.Flags = self.Flags
-			return si
-		}
+	if smap == nil || !h.ClusterStarted() {
+		return h.si
 	}
-	return h.si
+	return smap.WithFlags(h.si)
 }
 
 func (h *htrun) cluMeta(opts cmetaFillOpt) (*cluMeta, error) {

@@ -29,6 +29,8 @@ import (
 	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/tools/tassert"
+
+	jsoniter "github.com/json-iterator/go"
 )
 
 //
@@ -42,6 +44,7 @@ func TestSelfSmapFlags(t *testing.T) {
 	h.si.Init(plT1, apc.Target, bytes.Repeat([]byte{1}, cos.NodeSigningPublicKeySize))
 	h.si.PubNet.Init("http", "127.0.0.1", "8080")
 	h.owner.smap = newSmapOwner(config, false)
+	tassert.Fatalf(t, h.owner.smap.Get().WithFlags(h.si) == h.si, "no Smap: expected self as is")
 	smap := placementTestSmap()
 	h.owner.smap.put(smap)
 	h.startup.node.Store(1)
@@ -63,8 +66,21 @@ func TestSelfSmapFlags(t *testing.T) {
 		}
 	}
 
+	// admin-join obtains the node's identity via GET(what=snode)
+	checkSnode := func(flags cos.BitFlags) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+apc.QparamWhat+"="+apc.WhatSnode, http.NoBody)
+		h.httpdaeget(w, r, r.URL.Query(), nil)
+		var si meta.Snode
+		tassert.CheckFatal(t, jsoniter.Unmarshal(w.Body.Bytes(), &si))
+		tassert.Fatalf(t, si.Flags == flags, "what=snode: got flags %s, expected %d", si.Fl2S(), flags)
+	}
+	checkSnode(meta.SnodeMaint)
+
 	// restarted with a saved Smap: not ready but don't report saved flags
 	h.startup.cluster.Store(0)
+	checkSnode(0)
 	cm, err := h.cluMeta(cmetaFillOpt{skipBMD: true, skipRMD: true, skipConfig: true, skipEtlMD: true})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, cm.SI.Flags == 0 && !h.isReady(), "startup: flags %s, ready %t", cm.SI.Fl2S(), h.isReady())

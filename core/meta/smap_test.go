@@ -114,6 +114,28 @@ func TestCompareTargets(t *testing.T) {
 	}
 }
 
+func TestSmapWithFlags(t *testing.T) {
+	smap := cmpSmap(1)
+	self := smap.GetNode(cmpSelfID).Clone()
+	unknown := cmpSnode("unknown", 1)
+
+	for _, m := range []*meta.Smap{nil, {}, smap} { // no Smap, not present, no flags
+		if m.WithFlags(self) != self || m.WithFlags(unknown) != unknown {
+			t.Fatalf("%s: expected self as is", m)
+		}
+	}
+
+	smap.GetNode(cmpSelfID).Flags = meta.SnodeMaint
+	self.PubNet.Hostname = "current"
+	si := smap.WithFlags(self)
+	if !si.InMaint() || !si.EqNetID(self) || !si.SameIncarnation(self) {
+		t.Fatal("expected current self with flags")
+	}
+	if self.Flags != 0 {
+		t.Fatal("self must remain immutable")
+	}
+}
+
 func cmpSmap(version int64) *meta.Smap {
 	self, peer := cmpSnode(cmpSelfID, 1), cmpSnode(cmpPeerID, 1)
 	return &meta.Smap{

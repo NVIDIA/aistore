@@ -598,7 +598,13 @@ func _loadSmap(fpath string) (*smapX, error) {
 	return smap, nil
 }
 
-func (r *smapOwner) Get() *meta.Smap               { return &r.get().Smap }
+func (r *smapOwner) Get() *meta.Smap {
+	if smap := r.get(); smap != nil {
+		return &smap.Smap
+	}
+	return nil // starting up
+}
+
 func (r *smapOwner) Listeners() meta.SmapListeners { return r.sls }
 
 //

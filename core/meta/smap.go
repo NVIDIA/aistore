@@ -630,6 +630,21 @@ func (m *Smap) GetNode(id string) *Snode {
 	return m.GetProxy(id)
 }
 
+// return self with its current flags, if any (never modify self - it is immutable)
+// - nil receiver: no Smap yet (starting up)
+func (m *Smap) WithFlags(self *Snode) *Snode {
+	if m == nil {
+		return self
+	}
+	si := m.GetNode(self.ID())
+	if si == nil || si.Flags == self.Flags {
+		return self
+	}
+	clone := self.Clone()
+	clone.Flags = si.Flags
+	return clone
+}
+
 // (convenient, slightly redundant)
 func (m *Smap) GetActiveNode(sid string) (si *Snode) {
 	si = m.GetNode(sid)
