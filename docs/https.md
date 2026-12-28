@@ -223,7 +223,7 @@ In particular, `RequireAnyClientCert` requires a client certificate but does not
 
 Node-to-node requests verify the peer's advertised hostname or IP address.
 Some of these requests use a peer's public URL.
-For example, non-primary proxies forward admin requests to the primary.
+For example, a node joining the cluster may contact the primary at its public URL.
 A public certificate that covers only external names, such as a load balancer name, fails that check.
 
 To accept such a certificate, set `net.http.alt_tls_dns_name` to a DNS name that the certificate covers.

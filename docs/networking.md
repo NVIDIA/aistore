@@ -21,6 +21,8 @@ These are **logical roles**. They may map to separate physical networks, or they
   - [Transport streams](#transport-streams)
 - [Public Network](#public-network)
 - [Intra-Cluster Control Network](#intra-cluster-control-network)
+  - [Forwarding client requests to the primary](#forwarding-client-requests-to-the-primary)
+  - [Who can send intra-control requests](#who-can-send-intra-control-requests)
 - [Intra-Cluster Data Network](#intra-cluster-data-network)
 - [Multi-Homing](#multi-homing)
 - [Node-to-Node TLS](#node-to-node-tls)
@@ -261,6 +263,7 @@ Examples:
 * membership changes
 * xaction control paths
 * internal API fanout
+* client requests that a non-primary proxy forwards to the primary (v5.3)
 
 Characteristics:
 
@@ -270,6 +273,37 @@ Characteristics:
 * should be isolated from bulk data traffic.
 
 The control plane does not require high throughput. Its critical requirement is predictable low latency. Even a relatively small dedicated path is often sufficient, provided it is not blocked behind data-plane queues.
+
+### Forwarding client requests to the primary
+
+Clients can use any proxy. Certain requests, however, can only be executed by the primary: creating a bucket, changing cluster configuration or bucket properties, starting a job, and more. A non-primary proxy forwards those to the primary.
+
+Starting with v5.3, this happens over intra-control. Previously, forwarded requests used the primary's public URL, which in production may mean leaving the server rack through an external switch and then coming back.
+
+```text
+  Client => (PubNet) => non-primary proxy (CtlNet) => primary proxy
+                                        /v1/forward/<original URL path>
+```
+
+* The primary first verifies that the sender is a proxy in the same cluster. Next, it handles the original request as **public**: with the client's own token, access permissions, and request-size limits. Forwarding by itself does not authorize anything.
+* A request goes through `/v1/forward` at most once. If the receiving proxy is no longer primary, it returns 503 and the client can retry.
+* Object data is never forwarded over intra-control. When a GET, PUT, or get-batch request first references a remote bucket, the non-primary proxy asks the primary to add the bucket to the cluster, then redirects the client to a target.
+
+A non-primary proxy still uses the primary's public URL in two cases.
+
+* A node joins the cluster through the proxy (self-join).
+* The primary's version is unknown during bootstrap or older than v5.3 during a rolling upgrade. In this case, the proxy forwards the original request, including any object body, when adding a remote bucket on first use. The primary then redirects the client to a target.
+
+### Who can send intra-control requests
+
+Starting with v5.3, proxies also require intra-cluster sender identification for:
+
+* all `/v1/cluster` requests over intra-control, except the requests to join and keepalive;
+* `/v1/daemon` updates (PUT and POST).
+
+Reverse proxying to a specified node (`/v1/reverse`) is only available via public network, and is subject to client access permissions.
+
+Sender identification alone does not prove who the sender is. To have nodes sign and verify intra-cluster requests, enable `auth.intra_cluster.request_auth` - see [Authentication](/docs/auth.md). In all cases, do not expose intra-cluster endpoints to clients.
 
 ## Intra-Cluster Data Network
 
@@ -334,9 +368,9 @@ Almost all node-to-node traffic dials intra-cluster addresses: keepalive, metasy
 
 A few node-to-node requests go to a node's **public** URL and, therefore, land on its public listener:
 
-* a non-primary proxy forwards admin and other control requests to the primary at the primary's public URL;
-* a node joining (or rejoining) the cluster may contact the primary at its public URL;
-* when a node does not respond on the intra-control network, some requests are retried once via its public URL.
+* A non-primary proxy [forwards client requests](#forwarding-client-requests-to-the-primary) when the primary's software version is unknown or older than v5.3.
+* A node joining (or rejoining) the cluster may contact the primary at its public URL.
+* When a node does not respond on the intra-control network, some requests are retried once via its public URL.
 
 Public certificates often cover only an external name, such as a load balancer, an ingress, or a wildcard domain, and not each node's individual public hostname. Verification of those requests then fails, even though the certificate is perfectly valid for the cluster.
 
@@ -356,7 +390,8 @@ The alternative name is confined to the control transport and same-cluster relay
 | Request | Destination | Certificate presented | Names accepted |
 |---|---|---|---|
 | Control-plane requests using the control transport | node's intra-control URL | default | advertised name or IP; also `alt_tls_dns_name` |
-| Proxy forwarding control requests to the primary | primary's public URL | public (else default) | advertised name or IP, or `alt_tls_dns_name` |
+| Proxy forwarding client requests to the primary | primary's intra-control URL | default | advertised name or IP, or `alt_tls_dns_name` |
+| Proxy forwarding when the primary's version is unknown or older than v5.3 | primary's public URL | public (else default) | advertised name or IP, or `alt_tls_dns_name` |
 | Other same-cluster proxy relays, including S3 | node's intra-control or intra-data URL | default | advertised name or IP, or `alt_tls_dns_name` |
 | Join and rejoin | primary's intra-control or public URL | default or public | advertised name or IP, or `alt_tls_dns_name` |
 | Fallback retry via public URL | node's public URL | public (else default) | advertised name or IP, or `alt_tls_dns_name` |

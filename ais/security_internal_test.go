@@ -31,6 +31,7 @@ import (
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -1662,4 +1663,267 @@ func TestPrimaryConflictPing(t *testing.T) {
 		p.healthHandler(w, r)
 		tassert.Fatalf(t, w.Code == http.StatusOK, "%+v: got %d", test, w.Code)
 	}
+}
+
+//
+// forwarding to the primary
+//
+
+func withReqNet(r *http.Request, net reqNet) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), keyReqNet, net))
+}
+
+func newForwardTest(t *testing.T) (*proxy, *meta.Snode, *smapX) {
+	t.Helper()
+	p, primary, smap := lsoTestNodes()
+	lsoTestSigner(t, p)
+	primary.PubNet.Init("http", "127.0.0.1", "8081")
+	primary.SoftVersion = cmn.Ver5_3
+	smap.Primary = primary
+	p.owner.smap = newSmapOwner(cmn.GCO.Get(), false /*isTarget*/)
+	p.owner.smap.put(smap)
+	return p, primary, smap
+}
+
+// client request => non-primary => primary: same request, handled as public
+func TestForwardToPrimary(t *testing.T) {
+	const token = "Bearer client-token"
+	p, primary, smap := newForwardTest(t)
+	dst := &proxy{}
+	dst.si, dst.owner.smap = primary, p.owner.smap
+
+	// primary's public handlers
+	var got *http.Request
+	var gotBody []byte
+	prev := g.netServ.pub
+	t.Cleanup(func() { g.netServ.pub = prev })
+	g.netServ.pub = &netServer{muxers: newMuxers(false), reqNet: reqNetPub}
+	handlePub("/", func(_ http.ResponseWriter, r *http.Request) {
+		got = r
+		gotBody, _ = io.ReadAll(r.Body)
+	})
+
+	u, err := url.Parse(primary.ControlNet.URL)
+	tassert.CheckFatal(t, err)
+	rp := httputil.NewSingleHostReverseProxy(u)
+	rp.Transport = lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Body == nil {
+			r.Body = http.NoBody // as http.Server would
+		}
+		w := httptest.NewRecorder()
+		dst.forwardHandler(w, withReqNet(r, reqNetCtrl))
+		return w.Result(), nil
+	})
+	p.rproxy.nodes.Store(primary.ID(), &singleRProxy{rp: rp, u: u.String()})
+
+	// pub-net: self-join and pre-5.3 primary
+	var viaPub int
+	p.rproxy.primary.url = primary.PubNet.URL
+	p.rproxy.primary.rp = &httputil.ReverseProxy{
+		Director: func(*http.Request) {},
+		Transport: lsoRoundTrip(func(*http.Request) (*http.Response, error) {
+			viaPub++
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		}),
+	}
+
+	for _, tc := range []struct{ method, uri, body string }{
+		{http.MethodPatch, "/v1/buckets/abc?provider=ais&namespace=%23ns", `{"action":"set-bprops"}`},
+		{http.MethodPut, "/s3/abc?versioning", "<xml/>"},
+		{http.MethodGet, "/v1/etl/a%2Fb/logs", ""},
+		{http.MethodDelete, "/v1/tokens", `{"tokens":["x"]}`},
+	} {
+		for _, chunked := range []bool{false, true} {
+			got = nil
+			r := withReqNet(httptest.NewRequest(tc.method, tc.uri, strings.NewReader(tc.body)), reqNetPub)
+			r.Header.Set(apc.HdrAuthorization, token)
+			if chunked {
+				r.ContentLength = -1
+			}
+			w := httptest.NewRecorder()
+			tassert.Fatal(t, p.forwardCP(w, r, nil, ""), "expected forwarded")
+			tassert.Fatalf(t, w.Code == http.StatusOK && got != nil, "%s %s: %d %s", tc.method, tc.uri, w.Code, w.Body)
+			tassert.Errorf(t, got.Method == tc.method && got.URL.RequestURI() == tc.uri && string(gotBody) == tc.body,
+				"request changed: %s %s %q, want %+v", got.Method, got.URL.RequestURI(), gotBody, tc)
+			tassert.Errorf(t, reqIsPub(got) && got.Header.Get(apc.HdrAuthorization) == token, "%s: must be public, with client's token", tc.uri)
+			tassert.Errorf(t, got.Header.Get(apc.HdrSenderID) == "" && got.Header.Get(apc.HdrSenderSig) == "", "%s: sender headers", tc.uri)
+		}
+	}
+
+	// missing bucket: forward the original download body after decoding it
+	t.Run("download", func(t *testing.T) {
+		const body = `{"type":"single", "bucket":{"name":"new-bucket","provider":"ais"}, "link":"https://example.com/obj"}`
+		p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+		p.owner.bmd.put(newBucketMD())
+		got = nil
+		r := withReqNet(httptest.NewRequest(http.MethodPost, apc.URLPathDownload.S, strings.NewReader(body)), reqNetPub)
+		r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
+		w := httptest.NewRecorder()
+		p.httpdlpost(w, r)
+		tassert.Fatalf(t, got != nil && string(gotBody) == body, "download: %d %s, forwarded %q", w.Code, w.Body, gotBody)
+		tassert.Errorf(t, got.ContentLength == int64(len(body)) && len(got.TransferEncoding) == 0,
+			"content length %d, transfer encoding %v", got.ContentLength, got.TransferEncoding)
+	})
+
+	// chunked action message: decoded and re-sent with its exact (signed) length
+	r := withReqNet(httptest.NewRequest(http.MethodPut, apc.URLPathClu.S, http.NoBody), reqNetPub)
+	r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
+	msg := &apc.ActMsg{Action: apc.ActRotateLogs}
+	p.forwardCP(httptest.NewRecorder(), r, msg, "")
+	tassert.Errorf(t, got.ContentLength == int64(len(cos.MustMarshal(msg))) && len(got.TransferEncoding) == 0,
+		"content length %d, transfer encoding %v", got.ContentLength, got.TransferEncoding)
+	tassert.Errorf(t, viaPub == 0, "%d requests via pub-net", viaPub)
+
+	// ingress forwards to the old primary during handover
+	t.Run("primary-change", func(t *testing.T) {
+		t.Cleanup(func() { dst.owner.smap, viaPub = p.owner.smap, 0 })
+		forward := func() int {
+			got = nil
+			w := httptest.NewRecorder()
+			r := withReqNet(httptest.NewRequest(http.MethodGet, apc.URLPathClu.S, http.NoBody), reqNetPub)
+			p.forwardCP(w, r, nil, "")
+			return w.Code
+		}
+		tassert.Fatal(t, forward() == http.StatusOK && got != nil, "expected public dispatch")
+
+		next := smap.clone()
+		next.Primary = newSnode("next", apc.Proxy)
+		next.Primary.SoftVersion = "5.2" // even the pub-net fallback must not relay
+		next.Primary.PubNet.Init("http", "127.0.0.1", "8082")
+		next.addProxy(next.Primary)
+		dst.owner.smap = newSmapOwner(cmn.GCO.Get(), false /*isTarget*/)
+		dst.owner.smap.put(next)
+		dst.rproxy.primary.url = next.Primary.PubNet.URL
+		dst.rproxy.primary.rp = p.rproxy.primary.rp
+
+		// demoted after accepting the request, before forwardCP
+		w := httptest.NewRecorder()
+		dst.forwardCP(w, got, nil, "")
+		tassert.Errorf(t, w.Code == http.StatusServiceUnavailable && viaPub == 0, "after dispatch: %d, relayed %d", w.Code, viaPub)
+
+		// already demoted when the next request arrives
+		code := forward()
+		tassert.Errorf(t, code == http.StatusServiceUnavailable && got == nil, "before dispatch: %d", code)
+	})
+
+	// node-originated: never forwarded, except self-join
+	got = nil
+	w := httptest.NewRecorder()
+	p.forwardCP(w, withReqNet(httptest.NewRequest(http.MethodDelete, apc.URLPathCluDaemon.Join("t1"), http.NoBody), reqNetCtrl), nil, "")
+	tassert.Errorf(t, w.Code == http.StatusServiceUnavailable && got == nil && viaPub == 0, "self-remove: %d", w.Code)
+	p.forwardCP(httptest.NewRecorder(), withReqNet(httptest.NewRequest(http.MethodPost, apc.URLPathCluAutoReg.S, http.NoBody), reqNetCtrl), nil, "")
+	tassert.Errorf(t, viaPub == 1 && got == nil, "self-join: expected pub-net")
+
+	primary.SoftVersion = "5.2"
+	p.forwardCP(httptest.NewRecorder(), withReqNet(httptest.NewRequest(http.MethodGet, "/v1/etl", http.NoBody), reqNetPub), nil, "")
+	tassert.Errorf(t, viaPub == 2 && got == nil, "pre-5.3 primary: expected pub-net")
+
+	// not forwarded by a proxy
+	tsi := newSnode("t-sender", apc.Target)
+	smap.Tmap[tsi.ID()] = tsi
+	unknown := newSnode("p-unknown", apc.Proxy)
+	r = withReqNet(httptest.NewRequest(http.MethodPut, apc.URLPathForward.S+"/v1/cluster", http.NoBody), reqNetCtrl)
+	r.Header.Set(apc.HdrSenderID, unknown.ID())
+	w = httptest.NewRecorder()
+	dst.forwardHandler(w, r)
+	tassert.Errorf(t, w.Code == http.StatusServiceUnavailable && got == nil, "primary is starting up: %d", w.Code)
+
+	dst.startup.cluster.Store(mono.NanoTime())
+	for _, si := range []*meta.Snode{nil, tsi, primary, unknown} {
+		r := withReqNet(httptest.NewRequest(http.MethodPut, apc.URLPathForward.S+"/v1/cluster", http.NoBody), reqNetCtrl)
+		if si != nil {
+			r.Header.Set(apc.HdrSenderID, si.ID())
+			r.Header.Set(apc.HdrSenderName, si.Name())
+		}
+		w := httptest.NewRecorder()
+		dst.forwardHandler(w, r)
+		tassert.Errorf(t, w.Code >= http.StatusBadRequest && got == nil, "sender %v: %d", si, w.Code)
+	}
+}
+
+func TestProxyCtrlRequiresSender(t *testing.T) {
+	h := newHTRunWithSmap()
+	p := &proxy{}
+	p.si, p.owner.smap = h.si, h.owner.smap
+	for _, tc := range []struct {
+		handler      http.HandlerFunc
+		method, path string
+	}{
+		{p.cluCtrlHandler, http.MethodGet, apc.URLPathClu.S},
+		{p.cluCtrlHandler, http.MethodPut, apc.URLPathClu.S},
+		{p.cluCtrlHandler, http.MethodDelete, apc.URLPathCluDaemon.Join("t1")},
+		{p.daeCtrlHandler, http.MethodPut, apc.URLPathDae.S},
+		{p.daeCtrlHandler, http.MethodPost, apc.URLPathDaeAdminJoin.S},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"action":"rotate-logs"}`))
+		r = withReqNet(r, reqNetCtrl)
+		w := httptest.NewRecorder()
+		tc.handler(w, r)
+		tassert.Errorf(t, w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), errNotIntraControl.Error()),
+			"%s %s: %d %s", tc.method, tc.path, w.Code, w.Body)
+	}
+}
+
+// the primary already added the bucket; ingress is one BMD revision behind
+func TestForwardObjFirstTouch(t *testing.T) {
+	const token = "Bearer client-token"
+	p, primary, _ := newForwardTest(t)
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	p.owner.bmd.put(newBucketMD())
+
+	dst := plTestProxy()
+	dst.si, dst.owner.smap = primary, p.owner.smap
+	bmd := newBucketMD()
+	bmd.add(meta.NewBck("bucket", apc.AWS, cmn.NsGlobal), &cmn.Bprops{Access: apc.AcePUT})
+	dst.owner.bmd.put(bmd)
+
+	config, prevConfig := cmn.GCO.Clone(), cmn.GCO.Get()
+	config.Timeout.MaxKeepalive = 0 // do not wait
+	cmn.Rom.Set(&config.ClusterConfig)
+	t.Cleanup(func() { cmn.Rom.Set(&prevConfig.ClusterConfig) })
+
+	var calls int
+	prev := g.client
+	t.Cleanup(func() { g.client = prev })
+	tr := lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		tassert.Fatalf(t, r.Method == http.MethodPost && r.URL.Path == apc.URLPathForward.S, "unexpected %s %s", r.Method, r.URL)
+		tassert.Fatal(t, r.Header.Get(apc.HdrAuthorization) == token, "missing client token")
+		w := httptest.NewRecorder()
+		dst.forwardHandler(w, withReqNet(r, reqNetCtrl))
+		if calls == 3 {
+			config.Timeout.MaxKeepalive = cos.Duration(10 * time.Second)
+			cmn.Rom.Set(&config.ClusterConfig)
+			time.AfterFunc(cos.PollSleepShort, func() { p.owner.bmd.put(bmd) }) // metasync in progress
+		}
+		return w.Result(), nil
+	})
+	client := &http.Client{Transport: tr, Timeout: time.Minute}
+	g.client.control, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client
+
+	for _, tc := range []struct {
+		perms apc.AccessAttrs
+		code  int
+	}{
+		{apc.AceAPPEND, http.StatusForbidden},
+		{apc.AcePUT, http.StatusServiceUnavailable}, // no local BMD update
+		{apc.AcePUT, http.StatusOK},
+		{apc.AcePUT, http.StatusOK}, // warm
+	} {
+		body := strings.NewReader("object payload")
+		path := apc.URLPathObjects.Join("bucket", "object")
+		r := httptest.NewRequest(http.MethodPut, path, body)
+		r = withReqNet(r, reqNetPub)
+		r.Header.Set(apc.HdrAuthorization, token)
+		w := httptest.NewRecorder()
+		args := bctx{p: p, w: w, r: r, bck: meta.NewBck("bucket", apc.AWS, cmn.NsGlobal), perms: tc.perms}
+		bck, err := args.initAndTry()
+		tassert.Fatalf(t, w.Code == tc.code && (err == nil) == (tc.code == http.StatusOK), "got %d (%v), expected %d", w.Code, err, tc.code)
+		if err == nil {
+			tassert.Fatal(t, bck.Props != nil && w.Body.Len() == 0, "expected local continuation")
+		}
+		tassert.Fatal(t, int64(body.Len()) == body.Size() && r.URL.Path == path, "object request changed")
+	}
+	tassert.Fatalf(t, calls == 3, "expected three forwarded initAndTry calls, got %d", calls)
 }

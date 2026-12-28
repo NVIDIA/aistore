@@ -386,6 +386,10 @@ func (*nlogWriter) Write(p []byte) (int, error) {
 // netServer //
 ///////////////
 
+func isSelfJoin(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == apc.URLPathCluAutoReg.S
+}
+
 // dispatch request to the handler with the closest matching URL
 func (server *netServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
@@ -393,7 +397,7 @@ func (server *netServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// intra-cluster listener
 		server.muxers._serveHTTP(w, r)
 
-	case r.Method == http.MethodPost && r.URL.Path == apc.URLPathCluAutoReg.S:
+	case isSelfJoin(r):
 		// self-join: remove intra-cluster headers
 		delete(r.Header, apc.HdrSenderID)
 		delete(r.Header, apc.HdrSenderName)

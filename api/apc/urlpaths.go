@@ -40,6 +40,7 @@ const (
 	Cluster = "cluster" // primary
 	Tokens  = "tokens"  // auth & access
 	Reverse = "reverse" // as in: reverse proxy
+	Forward = "forward" // intra-cluster: client request => primary
 	IC      = "ic"      // intra-cluster information center
 	Notifs  = "notifs"  // intra-cluster notifications
 
@@ -183,6 +184,9 @@ var (
 	// public node-control entry point; only revPub* operations may be relayed onto intra-control
 	URLPathReverse    = urlpath(Version, Reverse)
 	URLPathReverseDae = urlpath(Version, Reverse, Daemon)
+
+	// intra-control: POST for bucket initialization, otherwise append the original path
+	URLPathForward = urlpath(Version, Forward)
 
 	URLPathVote        = urlpath(Version, Vote)
 	URLPathVoteInit    = urlpath(Version, Vote, Init)

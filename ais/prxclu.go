@@ -34,6 +34,10 @@ import (
 //
 
 func (p *proxy) cluCtrlHandler(w http.ResponseWriter, r *http.Request) {
+	// POST: a joining node may not be in the Smap yet (see pclupost)
+	if r.Method != http.MethodPost && !p.ensureIntraControl(w, r, p.owner.smap.get(), false /*onlyPrimary*/) {
+		return
+	}
 	p._clu(w, r, false /*isPub*/)
 }
 

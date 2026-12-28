@@ -7,6 +7,7 @@ package ais
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,30 +29,15 @@ import (
 	"github.com/NVIDIA/aistore/stats"
 )
 
-// This source implements reverse proxying: this proxy relays requests that it
-// does not execute locally. There are the following distinct relay:
-//
-//  1. reverseNodeRequest: authorized request => designated cluster node over
-//     intra-control. The relay is stamped/signed via setIntraHdrs: the proxy
-//     vouches for the forwarding hop after caller access has been checked.
-//     Public /v1/reverse requests are limited to the node-level revPub* lists:
-//     everything else would arrive at the node as an intra-cluster request.
-//  2. See also ais/ic.go for: reverseToOwner and reverseToIC - select IC member
-//     and relay xaction status queries, respectively.
-//  3. forwardCP: client control-plane request => current primary over pub-net.
-//     The forwarded request remains indistinguishable from a direct client call.
-//  4. reverseRemAis: client request => remote AIS cluster. Public/remote relay,
-//     unstamped: different cluster, no shared node identity or signing keys.
-//  5. relayAction, relayObj: validated object control request => its target via
-//     intra-control call (htrun.call). Unlike (1), not streamed: the proxy sends
-//     the size-limited body and returns the target's response. See relay helpers
-//     at the bottom of this source.
-
-// TODO (forwardCP => intra-control):
-//  - in production, pub-net routing may often entail going out of the server rack
-//    through an external switch, and then back again
-//  - intra-control requests are also forwarded via pub-net, and then rejected by
-//    the primary (e.g., self-remove: 403) or require client token (401)
+// proxy relay paths:
+//  1. reverseNodeRequest: relay to a specific node over intra-control. For public
+//     /v1/reverse, check access and the revPub* allowlists before stamping the hop.
+//  2. reverseToOwner and reverseToIC: relay xaction status queries (see ic.go).
+//  3. forwardCP: forward to the primary. It verifies the forwarding proxy, then
+//     dispatches the request as public with the original client's credentials.
+//     For object and get-batch requests over intra-control, forward only bctx.initAndTry (see prxbck.go).
+//  4. reverseRemAis: relay to another cluster over its public network, unstamped.
+//  5. relayAction and relayObj: send a buffered control request to a target via htrun.call.
 
 type (
 	reverseProxy struct {
@@ -71,19 +57,17 @@ type (
 		rp *httputil.ReverseProxy
 		u  string
 	}
+	// use the same Smap for routing and signing
+	primaryDest struct {
+		smap  *smapX
+		intra bool
+	}
+	ctxForwarded struct{}
 )
 
-// [METHOD] /v1/reverse
-func (p *proxy) revCtrlHandler(w http.ResponseWriter, r *http.Request) {
-	p._reverse(w, r, false /*isPub*/)
-}
-
+// [METHOD] /v1/reverse (public only)
 func (p *proxy) revPubHandler(w http.ResponseWriter, r *http.Request) {
-	p._reverse(w, r, true /*isPub*/)
-}
-
-func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
-	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
+	debug.AssertFunc(func() bool { return reqIsPub(r) })
 	apiItems, err := p.parseURL(w, r, apc.URLPathReverse.L, 1, false)
 	if err != nil {
 		return
@@ -106,34 +90,27 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 		return
 	}
 
-	// 3. access control
+	// 3. access control (keep in sync with the daemon and cluster handlers)
 	var ace apc.AccessAttrs
 
 	switch r.Method {
 	case http.MethodGet:
-		// must be consistent with httpdaeget, httpcluget
 		ace = apc.AceShowCluster
-	case http.MethodPost:
-		// (ditto) httpdaepost, httpclupost
-		ace = apc.AceAdmin
-	case http.MethodPut, http.MethodDelete:
-		// (ditto) httpdaeput/delete and httpcluput/delete
+	case http.MethodPost, http.MethodPut, http.MethodDelete:
 		ace = apc.AceAdmin
 	default:
 		cmn.WriteErr405(w, r, http.MethodDelete, http.MethodGet, http.MethodPost, http.MethodPut)
 		return
 	}
-	if isPub {
-		if err := p.checkAccess(w, r, nil, ace); err != nil {
-			return
-		}
-		if p.limitRelayBody(w, r) != nil {
-			return
-		}
-		if ecode, err := p.revPubAllowed(r, apiEndpoint); err != nil {
-			p.writeErr(w, r, err, ecode)
-			return
-		}
+	if err := p.checkAccess(w, r, nil, ace); err != nil {
+		return
+	}
+	if p.limitRelayBody(w, r) != nil {
+		return
+	}
+	if ecode, err := p.revPubAllowed(r, apiEndpoint); err != nil {
+		p.writeErr(w, r, err, ecode)
+		return
 	}
 
 	// 4. when destination is in maintenance or worse
@@ -193,11 +170,7 @@ func (p *proxy) _reverse(w http.ResponseWriter, r *http.Request, isPub bool) {
 	// 6. do
 	if si.ID() == p.SID() {
 		// forward to self: access control already enforced above
-		if isPub {
-			p.daePubHandler(w, r)
-		} else {
-			p.daeCtrlHandler(w, r)
-		}
+		p.daePubHandler(w, r)
 		return
 	}
 	p.reverseNodeRequest(w, r, smap, si)
@@ -272,79 +245,150 @@ func (p *proxy) _clremoved(sid string) {
 	v.mu.Unlock()
 }
 
-// forward control plane request to the current primary proxy
-// returns:
-// - true when forwarded or failed
-// - false otherwise (ie., when self is primary and can go ahead to execute)
-func (p *proxy) forwardCP(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg, s string, origBody ...[]byte) bool {
-	var (
-		body []byte
-		smap = p.owner.smap.get()
-	)
+// return false only when the caller should execute locally
+func (p *proxy) forwardCP(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg, tag string) bool {
+	dst, stop := p.forwardCPDest(w, r, msg, tag)
+	if dst.smap != nil {
+		p._forwardCP(w, r, msg, tag, dst)
+		return true
+	}
+	return stop
+}
+
+// select the primary and network once for forwardCP and bctx._try
+// - no destination: execute locally or stop after writing an error
+func (p *proxy) forwardCPDest(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg, tag string) (dst primaryDest, stop bool) {
+	smap := p.owner.smap.get()
 	if !smap.isValid() {
 		errmsg := fmt.Sprintf("%s must be starting up: cannot execute", p.si)
 		if msg != nil {
-			p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s %s: %s", errmsg, msg.Action, s)
+			p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s %s: %s", errmsg, msg.Action, tag)
 		} else {
-			p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s %q", errmsg, s)
+			p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s %q", errmsg, tag)
 		}
-		return true // fail
+		return dst, true
 	}
 	if p.settingNewPrimary.Load() {
 		p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s is in transition, cannot process the request", p.si)
-		return true // fail
+		return dst, true
 	}
-	if smap.isPrimary(p.si) {
-		return false // ok, can execute
+	if smap.IsPrimary(p.si) {
+		return dst, false
 	}
-	// We must **not** send any request body when doing HEAD request.
-	// Otherwise, the request can be rejected and terminated.
-	if r.Method != http.MethodHead {
-		if len(origBody) > 0 && len(origBody[0]) > 0 {
-			body = origBody[0]
-		} else if msg != nil {
-			body = cos.MustMarshal(msg)
-		}
-	}
-	rprimary := &p.rproxy.primary
 
-	// TODO:
-	// Three S3 endpoints forward here - putBckS3, delBckS3, and putBckVersioningS3.
-	// Select the S3 error handler for those requests so that an _unreachable_ primary
-	// produces an XML error response instead of a bare 502 (can wait; unlikely; benign).
-
-	rprimary.mu.Lock()
-	if rprimary.url != smap.Primary.PubNet.URL {
-		rprimary.url = smap.Primary.PubNet.URL
-		uparsed, err := url.Parse(smap.Primary.PubNet.URL)
-		cos.AssertNoErr(err)
-		config := cmn.GCO.Get()
-		rprimary.rp = httputil.NewSingleHostReverseProxy(uparsed)
-		rprimary.rp.Transport = rpTransportIntra(config)
-		rprimary.rp.ErrorHandler = p.rpErrHandler
+	// never re-forward, even if the primary changed during public dispatch
+	join := isSelfJoin(r)
+	if (reqIsIntraCtrl(r) && !join) || r.Context().Value(ctxForwarded{}) != nil {
+		p.writeErr(w, r, newErrNotPrimary(p.si, smap, tag), http.StatusServiceUnavailable)
+		return dst, true
 	}
-	rp := rprimary.rp
-	rprimary.mu.Unlock()
 
-	if len(body) > 0 {
+	// bootstrap: the primary may not know this proxy yet
+	// [backward compatibility] use pub-net for a pre-5.3 or unknown primary version
+	dst.smap = smap
+	dst.intra = !join && cos.VersionAtLeast(smap.Primary.SoftVersion, cmn.Ver5_3)
+	return dst, false
+}
+
+// forwardCP with the destination already selected
+func (p *proxy) _forwardCP(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg, tag string, dst primaryDest) {
+	if msg != nil && r.Method != http.MethodHead {
 		debug.AssertFunc(func() bool {
 			l, _ := io.Copy(io.Discard, r.Body)
 			return l == 0
 		})
-
-		r.Body = io.NopCloser(bytes.NewBuffer(body))
-		r.ContentLength = int64(len(body)) // Directly setting `Content-Length` header.
+		setBufferedBody(r, cos.MustMarshal(msg))
 	}
+	primary := dst.smap.Primary
 	if cmn.Rom.V(5, cos.ModAIS) {
-		pname := smap.Primary.StringEx()
+		pname := primary.StringEx()
 		if msg != nil {
-			nlog.Infoln(p.String(), "forwarding [", msg.Action, s, "] to the primary", pname)
+			nlog.Infoln(p.String(), "forwarding [", msg.Action, tag, "] to the primary", pname)
 		} else {
-			nlog.Infoln(p.String(), "forwarding [", s, "] to the primary", pname)
+			nlog.Infoln(p.String(), "forwarding [", tag, "] to the primary", pname)
 		}
 	}
+
+	// TODO: use the S3 error handler for putBckS3, delBckS3, and putBckVersioningS3
+	// so an unreachable primary returns an XML error
+	if !dst.intra {
+		p.forwardPub(w, r, primary.PubNet.URL)
+		return
+	}
+	r.URL.Path = apc.URLPathForward.S + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = apc.URLPathForward.S + r.URL.RawPath
+	}
+	p.reverseNodeRequest(w, r, dst.smap, primary)
+}
+
+func (p *proxy) forwardPub(w http.ResponseWriter, r *http.Request, rawURL string) {
+	rprimary := &p.rproxy.primary
+	rprimary.mu.Lock()
+	if rprimary.url != rawURL {
+		u, err := url.Parse(rawURL)
+		cos.AssertNoErr(err)
+		rprimary.url = rawURL
+		rprimary.rp = newReverseProxy(u, rpTransportIntra, p.rpErrHandler)
+	}
+	rp := rprimary.rp
+	rprimary.mu.Unlock()
+
 	rp.ServeHTTP(w, r)
-	return true // forwarded
+}
+
+// intra-control: verify the forwarding hop, then apply public access and body limits
+func (p *proxy) forwardHandler(w http.ResponseWriter, r *http.Request) {
+	if !p.ensureForwarder(w, r) {
+		return
+	}
+	delIntraHdrs(r.Header)
+	ctx := context.WithValue(r.Context(), ctxForwarded{}, true)
+	r = r.WithContext(context.WithValue(ctx, keyReqNet, reqNetPub))
+
+	// first touch: run initAndTry here, leave the object request at ingress
+	if r.Method == http.MethodPost && r.URL.Path == apc.URLPathForward.S {
+		p.handleInitAndTry(w, r)
+		return
+	}
+
+	path, ok := strings.CutPrefix(r.URL.Path, apc.URLPathForward.S)
+	if !ok || path == "" || path[0] != '/' {
+		p.writeErrURL(w, r)
+		return
+	}
+	r.URL.Path = path
+	r.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, apc.URLPathForward.S)
+	g.netServ.pub.muxers._serveHTTP(w, r)
+}
+
+// accept a single hop from another proxy to the current primary
+func (p *proxy) ensureForwarder(w http.ResponseWriter, r *http.Request) bool {
+	smap := p.owner.smap.get()
+	if !smap.isValid() {
+		p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s must be starting up: cannot execute", p.si)
+		return false
+	}
+	// retriable: upon primary restart, the sender may not have rejoined yet
+	psi := smap.GetProxy(r.Header.Get(apc.HdrSenderID))
+	if psi == nil && !p.ClusterStarted() {
+		p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s: cluster is starting up, cannot execute", p.si)
+		return false
+	}
+	if !p.ensureIntraControl(w, r, smap, false /*onlyPrimary*/) {
+		return false
+	}
+	if psi == nil {
+		p.writeErrStatusf(w, r, http.StatusForbidden, "%s: cannot accept forwarded request from %q (not a proxy), %s",
+			p, r.Header.Get(apc.HdrSenderName), smap)
+		return false
+	}
+	// only the primary can accept a forwarded request
+	if !smap.IsPrimary(p.si) || smap.IsPrimary(psi) {
+		p.writeErr(w, r, newErrNotPrimary(p.si, smap), http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }
 
 // destination: a node in this cluster, including its public URL
@@ -515,9 +559,7 @@ func (rp *reverseProxy) loadOrStore(uuid, rawURL string, newTr func(*cmn.Config)
 	u, err := url.Parse(rawURL)
 	debug.AssertNoErr(err)
 
-	rproxy := httputil.NewSingleHostReverseProxy(u)
-	rproxy.Transport = newTr(cmn.GCO.Get())
-	rproxy.ErrorHandler = errHdlr
+	rproxy := newReverseProxy(u, newTr, errHdlr)
 
 	// NOTE: concurrent callers may race on first use or URL change.
 	// The last store wins, but correctness is unaffected: every entry is valid for its `uuid` and URL
@@ -525,10 +567,15 @@ func (rp *reverseProxy) loadOrStore(uuid, rawURL string, newTr func(*cmn.Config)
 	return rproxy
 }
 
+func newReverseProxy(u *url.URL, newTr func(*cmn.Config) *http.Transport, errHdlr stdlibErrHdlr) *httputil.ReverseProxy {
+	rp := httputil.NewSingleHostReverseProxy(u)
+	rp.Transport = newTr(cmn.GCO.Get())
+	rp.ErrorHandler = errHdlr
+	return rp
+}
+
 //
-// relay helpers (below):
-// - relayAction, relayObj: path 4 (see above)
-// - limitRelayBody, setBufferedBody: public control bodies relayed via path 1
+// buffered relays
 //
 
 // relay an object action; its body was already validated at the proxy

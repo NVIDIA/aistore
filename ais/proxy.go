@@ -311,9 +311,9 @@ func (p *proxy) Run() error {
 func (p *proxy) initRecvHandlers() {
 	networkHandlers := make([]networkHandler, 0, 28)
 	networkHandlers = append(networkHandlers,
-		// (pub + control): apc.Reverse
+		// see prxrev
 		networkHandler{r: apc.Reverse, h: p.revPubHandler, net: accessNetPublic},
-		networkHandler{r: apc.Reverse, h: p.revCtrlHandler, net: accessNetIntraControl},
+		networkHandler{r: apc.Forward, h: p.forwardHandler, net: accessNetIntraControl},
 
 		// (pub + control): apc.Cluster
 		networkHandler{r: apc.Cluster, h: p.cluPubHandler, net: accessNetPublic},
@@ -2803,8 +2803,17 @@ func (p *proxy) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
 	}
 
 	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
-	if isPub {
+
+	// TODO:
+	// also validate intra-control GETs, accounting for primary startup and force-join
+	// (possibly different Smaps)
+	switch {
+	case isPub:
 		if err := p.checkAccess(w, r, nil, ace); err != nil {
+			return
+		}
+	case r.Method != http.MethodGet:
+		if !p.ensureIntraControl(w, r, p.owner.smap.get(), false /*onlyPrimary*/) {
 			return
 		}
 	}
@@ -2816,8 +2825,6 @@ func (p *proxy) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
 		p.httpdaeput(w, r)
 	case http.MethodPost:
 		p.httpdaepost(w, r)
-	default:
-		cmn.WriteErr405(w, r, http.MethodDelete, http.MethodGet, http.MethodPost, http.MethodPut)
 	}
 }
 

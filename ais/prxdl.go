@@ -299,8 +299,10 @@ func (p *proxy) validateDownload(w http.ResponseWriter, r *http.Request, body []
 		p.writeErr(w, r, err)
 		return
 	}
+	// initAndTry may forward the download request to the primary
+	setBufferedBody(r, body)
 	bck := meta.CloneBck(&dlBase.Bck)
-	args := bctx{p: p, w: w, r: r, reqBody: body, bck: bck, perms: apc.AccessRW}
+	args := bctx{p: p, w: w, r: r, bck: bck, perms: apc.AccessRW}
 	args.createAIS = true
 	if _, err := args.initAndTry(); err == nil {
 		ok = true

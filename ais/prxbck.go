@@ -9,9 +9,11 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
@@ -35,8 +37,7 @@ type bctx struct {
 	query url.Values
 	dpq   *dpq
 
-	reqBody []byte          // request body of original request
-	perms   apc.AccessAttrs // apc.AceGET, apc.AcePATCH etc.
+	perms apc.AccessAttrs // apc.AceGET, apc.AcePATCH etc.
 
 	// 6 user or caller-provided control flags followed by
 	// 2 result flags
@@ -270,7 +271,16 @@ func (bctx *bctx) _try() (*meta.Bck, int, error) {
 	if err := bctx.bck.Validate(); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
-	if p.forwardCP(bctx.w, bctx.r, bctx.msg, "add-bucket", bctx.reqBody) {
+	const tag = "add-bucket"
+	dst, stop := p.forwardCPDest(bctx.w, bctx.r, bctx.msg, tag)
+	if stop {
+		return nil, 0, errForwarded
+	}
+	if dst.smap != nil {
+		if dst.intra && bctx.redirectsToTarget() {
+			return bctx.forwardInitAndTry(dst.smap)
+		}
+		p._forwardCP(bctx.w, bctx.r, bctx.msg, tag, dst)
 		return nil, 0, errForwarded
 	}
 
@@ -397,4 +407,97 @@ retry:
 	}
 
 	return hdr, code, err
+}
+
+//
+// forward initAndTry for object and get-batch requests
+//
+
+// POST /v1/forward (intra-control only)
+type initAndTryMsg struct {
+	Bck   meta.Bck        `json:"bck"`
+	Perms apc.AccessAttrs `json:"perms"`
+}
+
+func (bctx *bctx) redirectsToTarget() bool {
+	path := strings.TrimLeft(bctx.r.URL.Path, "/")
+	return strings.HasPrefix(path, apc.Version+"/"+apc.Objects+"/") || strings.HasPrefix(path, apc.Version+"/"+apc.ML+"/")
+}
+
+// keep the object request at ingress and send only the bucket, permissions, and client credentials
+func (bctx *bctx) forwardInitAndTry(smap *smapX) (*meta.Bck, int, error) {
+	var (
+		p, bck = bctx.p, bctx.bck
+		hdr    http.Header
+	)
+	for _, key := range []string{apc.HdrAuthorization, s3.HeaderSecurityToken} {
+		if v := bctx.r.Header.Get(key); v != "" {
+			if hdr == nil {
+				hdr = make(http.Header, 2)
+			}
+			hdr.Set(key, v)
+		}
+	}
+	args := allocCargs()
+	{
+		msg := initAndTryMsg{Bck: *bck, Perms: bctx.perms}
+		args.si = smap.Primary
+		args.req = cmn.HreqArgs{Method: http.MethodPost, Path: apc.URLPathForward.S, Header: hdr, Body: cos.MustMarshal(&msg)}
+		args.timeout = apc.LongTimeout
+	}
+	res := p.call(args, smap)
+	freeCargs(args)
+	defer freeCR(res)
+	if res.err != nil {
+		ecode := res.status
+		if ecode == 0 {
+			ecode = http.StatusBadGateway
+		}
+		return nil, ecode, res.err
+	}
+
+	// never retry the remote lookup here
+	if uuid := res.header.Get(apc.HdrRemAisUUID); uuid != "" && bck.IsRemoteAIS() {
+		bck.Ns.UUID = uuid
+	}
+	if err := bctx.initWithRetry(); err != nil {
+		return nil, http.StatusServiceUnavailable, cmn.NewErrFailedTo(p, "post-forward init", bck, err, http.StatusServiceUnavailable)
+	}
+	ecode, err := bctx.accessAllowed(bck)
+	return bck, ecode, err
+}
+
+// the primary may have added the bucket but not yet finished distributing the BMD
+func (bctx *bctx) initWithRetry() error {
+	const sleep = cos.PollSleepShort
+	for wait := cmn.Rom.MaxKeepalive(); ; wait -= sleep {
+		err := bctx.bck.Init(bctx.p.owner.bmd)
+		if err == nil || !cmn.IsErrBucketNought(err) || wait <= 0 {
+			return err
+		}
+		time.Sleep(sleep)
+	}
+}
+
+// primary: validate the requested permissions before calling bctx.initAndTry
+func (p *proxy) handleInitAndTry(w http.ResponseWriter, r *http.Request) {
+	var msg initAndTryMsg
+	if p.readCtrlJSON(w, r, &msg, cmn.MaxCtrlBodySize) != nil {
+		return
+	}
+	switch msg.Perms {
+	case apc.AceGET, apc.AceObjHEAD, apc.AcePUT, apc.AceAPPEND, apc.AceObjDELETE, apc.AceObjUpdate, apc.AcePromote, apc.AccessRW:
+	default:
+		p.writeErrMsg(w, r, "invalid object permissions", http.StatusBadRequest)
+		return
+	}
+	args := bctx{p: p, w: w, r: r, bck: &msg.Bck, perms: msg.Perms}
+	bck, err := args.initAndTry()
+	if err != nil {
+		return
+	}
+	if bck.IsRemoteAIS() {
+		w.Header().Set(apc.HdrRemAisUUID, bck.Ns.UUID)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

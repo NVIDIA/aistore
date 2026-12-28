@@ -1011,6 +1011,16 @@ func (h *htrun) setIntraHdrs(req *http.Request, smap *smapX, peerPresent bool) {
 	}
 }
 
+// strip the forwarding hop before public dispatch
+func delIntraHdrs(hdr http.Header) {
+	delete(hdr, apc.HdrSenderID)
+	delete(hdr, apc.HdrSenderName)
+	delete(hdr, apc.HdrSenderIsPrimary)
+	delete(hdr, apc.HdrSenderSmapVer)
+	delete(hdr, apc.HdrSenderNonce)
+	delete(hdr, apc.HdrSenderSig)
+}
+
 // sign an intra-cluster control-plane request with this node's signing key
 func (h *htrun) signIntra(req *http.Request, smap *smapX) {
 	sb := sbAlloc()
