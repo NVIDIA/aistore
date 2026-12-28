@@ -1313,11 +1313,12 @@ func TestS3BlobGetPreconditions(t *testing.T) {
 				lom.Lock(true)
 				defer lom.Unlock(true)
 			}
-			req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			items := []string{tc.bck.Name, tc.name}
+			req := httptest.NewRequest(http.MethodGet, apc.URLPathS3.Join(items...), http.NoBody)
 			req.Header.Set(apc.HdrBlobDownload, "true")
 			req.Header.Set(tc.header, tc.value)
 			w := httptest.NewRecorder()
-			mockTarget.getObjS3(w, req, []string{tc.bck.Name, tc.name}, &dpq{isS3: true, latestVer: tc.name == "forbidden"})
+			mockTarget.getObjS3(w, req, items, &dpq{isS3: true, latestVer: tc.name == "forbidden"})
 			tassert.Errorf(t, w.Code == tc.status, "status %d, want %d: %s", w.Code, tc.status, w.Body)
 			tassert.Errorf(t, bp.heads == tc.heads && bp.calls == tc.gets, "backend HEADs %d, GETs %d", bp.heads, bp.calls)
 			if tc.status == http.StatusNotFound {
