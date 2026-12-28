@@ -22,6 +22,7 @@ from aistore.sdk.xact_const import (
 from tests.integration.sdk.parallel_test_base import ParallelTestBase
 from tests.integration import REMOTE_SET
 from tests.const import TEST_TIMEOUT, MEDIUM_FILE_SIZE, MIB
+from tests.utils import call_with_busy_retry
 
 
 class TestJobOps(ParallelTestBase):  # pylint: disable=unused-variable
@@ -83,7 +84,7 @@ class TestJobOps(ParallelTestBase):  # pylint: disable=unused-variable
         obj_names = list(self._create_objects().keys())
         to_bck = self._create_bucket(prefix="wait-dispatch-dst")
         obj_group = self.bucket.objects(obj_names=obj_names)
-        copy_job_ids = obj_group.copy(to_bck)
+        copy_job_ids = call_with_busy_retry(obj_group.copy, to_bck)
         self.assertTrue(copy_job_ids, "expected at least one copy-listrange job id")
 
         for job_id in copy_job_ids:
