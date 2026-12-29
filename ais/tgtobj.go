@@ -881,7 +881,7 @@ do: // retry uplock or ec-recovery, the latter only once
 	goi.verchanged = false
 	validators = nil
 
-	err = goi.lom.Load(true /*cache it*/, true /*locked*/)
+	err = goi.load()
 	if err != nil {
 		cold = cos.IsNotExist(err)
 		if !cold {
@@ -925,7 +925,7 @@ do: // retry uplock or ec-recovery, the latter only once
 			return ecode, err
 		}
 		goi.lom.Lock(false)
-		if err = goi.lom.Load(true /*cache it*/, true /*locked*/); err != nil {
+		if err = goi.load(); err != nil {
 			goi.isIOErr = true
 			return 0, err
 		}
@@ -1001,7 +1001,11 @@ fin:
 	}
 	ecode, err = goi.txfini(validators)
 	if err == nil {
-		goi.expostfacto()
+		if goi.dpq.isGFN {
+			// update GFN filter to skip _rebalancing_ this one
+			bname := cos.UnsafeBptr(goi.lom.UnamePtr())
+			goi.t.reb.FilterAdd(*bname)
+		}
 	} else if goi.retry {
 		goi.retry = false
 		if !retried {
@@ -1015,14 +1019,13 @@ fin:
 	return ecode, err
 }
 
-func (goi *getOI) expostfacto() {
-	// apc.QparamIsGFNRequest: update GFN filter to skip _rebalancing_ this one
+// load and cache; update access time unless GFN (apc.QparamIsGFNRequest)
+// (under rlock)
+func (goi *getOI) load() error {
 	if goi.dpq.isGFN {
-		bname := cos.UnsafeBptr(goi.lom.UnamePtr())
-		goi.t.reb.FilterAdd(*bname)
-	} else if !goi.cold && !goi.rget {
-		goi.lom.TouchCache(goi.atime)
+		return goi.lom.Load(true /*cache it*/, true /*locked*/)
 	}
+	return goi.lom.LoadSetAtime(goi.atime)
 }
 
 func (goi *getOI) isStreamingColdGet() bool {

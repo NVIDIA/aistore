@@ -1237,6 +1237,13 @@ func TestAtimeLocalGet(t *testing.T) {
 	if !(getAtime.After(putAtime)) {
 		t.Errorf("Expected PUT atime (%s) to be before GET atime (%s)", putAtimeFormatted, getAtimeFormatted)
 	}
+
+	// get-batch must do the same
+	_mossGetBatch(t, bck, []apc.MossIn{{ObjName: objectName}}, false /*streaming*/, false /*continueOnErr*/)
+	batchAtime, batchAtimeFormatted := tools.GetObjectAtime(t, bp, bck, objectName, time.RFC3339Nano)
+	if !batchAtime.After(getAtime) {
+		t.Errorf("Expected GET atime (%s) to be before get-batch atime (%s)", getAtimeFormatted, batchAtimeFormatted)
+	}
 }
 
 func TestAtimeColdGet(t *testing.T) {

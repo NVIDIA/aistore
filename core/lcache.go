@@ -23,7 +23,7 @@ import (
 
 type (
 	lcacheEntry struct {
-		data  lmetaBase // reuse ObjAttrs.Atime for atimefs, including the dirty bit
+		base  lmetaBase // reuse ObjAttrs.Atime for atimefs, including the dirty bit
 		atime atomic.Int64
 	}
 
@@ -164,10 +164,10 @@ func (u *rmbcks) walk(caches *cos.MultiHashMap, f func(hkey, value any) bool) bo
 
 func (u *rmbcks) f(hkey, value any) bool {
 	lmd := value.(*lcacheEntry)
-	if lmd.data.uname == nil {
+	if lmd.base.uname == nil {
 		return true
 	}
-	b, _ := cmn.ParseUname(*lmd.data.uname)
+	b, _ := cmn.ParseUname(*lmd.base.uname)
 	for _, rmb := range u.bcks {
 		if !rmb.Eq(&b) {
 			continue
@@ -203,20 +203,26 @@ func (u *rmbcks) shardIdxF(hkey, value any) bool {
 func lcacheIdx(digest uint64) int { return int(digest & cos.MultiHashMapMask) }
 
 func (md *lmeta) cacheEntry() *lcacheEntry {
-	entry := &lcacheEntry{data: md.lmetaBase}
-	entry.data.Atime = int64(md.atimefs)
+	entry := &lcacheEntry{base: md.lmetaBase}
+	entry.base.Atime = int64(md.atimefs)
 	entry.atime.Store(md.Atime)
 	return entry
 }
 
 func (md *lmeta) loadCached(entry *lcacheEntry) {
-	md.lmetaBase = entry.data
+	md.lmetaBase = entry.base
 	md.atimefs = entry.atimefs()
 	md.Atime = entry.atime.Load()
 }
 
-func (md *lcacheEntry) atimefs() uint64 { return uint64(md.data.Atime) }
+func (md *lcacheEntry) atimefs() uint64 { return uint64(md.base.Atime) }
 func (md *lcacheEntry) isDirty() bool   { return md.atimefs()&lomDirtyMask != 0 }
+
+func (md *lcacheEntry) setAtime(prev, atime int64) {
+	if prev < atime {
+		md.atime.CAS(prev, atime)
+	}
+}
 
 // best effort: a GET may still race the final delete
 func (md *lcacheEntry) evict(cache *sync.Map, hkey any, atime int64) bool {
@@ -429,10 +435,10 @@ func (evct *evct) f(hkey, value any) bool {
 // whether the entry can be evicted
 func _flushCached(mi *fs.Mountpath, cache *sync.Map, hkey any, md *lcacheEntry, atime int64) bool {
 	dirty := md.isDirty()
-	if md.data.uname == nil {
+	if md.base.uname == nil {
 		return !dirty
 	}
-	lif := LIF{Uname: *md.data.uname, BID: md.data.lid.bid()}
+	lif := LIF{Uname: *md.base.uname, BID: md.base.lid.bid()}
 	lom, err := lif.LOM()
 	if err != nil {
 		return !dirty || cmn.IsErrObjDefunct(err)
@@ -482,7 +488,7 @@ func _flushDirty(lom *LOM, cache *sync.Map, hkey any, md *lcacheEntry) bool {
 		return false
 	}
 	bprops, present := T.Bowner().Get().Get(lom.Bck())
-	if !present || bprops.BID != md.data.lid.bid() || bprops.WritePolicy.MD == apc.WriteNever {
+	if !present || bprops.BID != md.base.lid.bid() || bprops.WritePolicy.MD == apc.WriteNever {
 		return false
 	}
 	if mi := lom.Mountpath(); fs.GetAvail()[mi.Path] != mi || mi.IsAnySet(fs.FlagWaitingDD) {

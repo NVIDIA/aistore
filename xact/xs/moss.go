@@ -823,7 +823,7 @@ func (r *XactMoss) _sendreg(tsi *meta.Snode, lom *core.LOM, wid, nameInArch stri
 		mopaque = &mossOpaque{wid: wid, oname: lom.ObjName, index: int32(index)}
 	)
 
-	err := lom.Load(false /*cache it*/, true)
+	err := lom.LoadSetAtime(time.Now().UnixNano())
 	if err == nil {
 		if lh, err = lom.Open(); err != nil {
 			return false, fmt.Errorf("%s: failed to open already loaded %s under r-lock: %w", r.Name(), lom.Cname(), err)
@@ -891,6 +891,7 @@ func (r *XactMoss) anySent(hdr *transport.ObjHdr, _ io.ReadCloser, arg any, err 
 // called under r-lock
 func (r *XactMoss) _sendarch(tsi *meta.Snode, lom *core.LOM, wid, nameInArch string, in *apc.MossIn, index int) (bool, error) {
 	var (
+		lh      *core.LomHandle
 		roc     cos.ReadOpenCloser
 		oah     cos.SimpleOAH
 		mopaque = &mossOpaque{
@@ -901,7 +902,10 @@ func (r *XactMoss) _sendarch(tsi *meta.Snode, lom *core.LOM, wid, nameInArch str
 	)
 	nameInArch += cos.PathSeparator + in.ArchPath
 
-	lh, err := lom.NewHandle(false /*loaded*/)
+	err := lom.LoadSetAtime(time.Now().UnixNano())
+	if err == nil {
+		lh, err = lom.NewHandle(true /*loaded*/)
+	}
 	if err != nil {
 		mopaque.setErr(err)
 		nameInArch = apc.MossMissingDir + cos.PathSeparator + nameInArch
@@ -1802,7 +1806,7 @@ func (wi *basewi) write(lom *core.LOM, in *apc.MossIn, out *apc.MossOut, nameInA
 
 // (under rlock)
 func (wi *basewi) _write(lom *core.LOM, in *apc.MossIn, out *apc.MossOut, nameInArch string) (cos.LomReader, cos.ReadCloseSizer, int64, error) {
-	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+	if err := lom.LoadSetAtime(time.Now().UnixNano()); err != nil {
 		if cos.IsNotExist(err) && wi.req.ContinueOnErr {
 			err = wi.addMissing(err, nameInArch, out)
 		}

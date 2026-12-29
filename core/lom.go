@@ -680,7 +680,18 @@ func (lom *LOM) ComputeCksum(cksumType string, locked bool) (cksum *cos.CksumHas
 // otherwise, try a temporary read lock on a cache miss
 //
 // (compare w/ LoadUnsafe() below)
-func (lom *LOM) Load(cacheit, locked bool) error {
+func (lom *LOM) Load(cacheit, locked bool) error { return lom.load(cacheit, locked, 0) }
+
+// user reads (warm GET, get-batch): load, cache, and update cached access time - all in one lookup
+// - under rlock
+// - lom retains previous access time
+func (lom *LOM) LoadSetAtime(atime int64) error {
+	debug.Assert(atime > 0)
+	return lom.load(true /*cache it*/, true /*locked*/, atime)
+}
+
+// (atime == 0: do not update access time)
+func (lom *LOM) load(cacheit, locked bool, atime int64) error {
 	debug.Func(func() { debug.Assert(lom.Bprops() != nil, lom.Cname()) }) // must be InitBck/InitFQN'ed
 lookup:
 	var (
@@ -694,6 +705,9 @@ lookup:
 		lom.md.setHRW(hrw)
 
 		err := lom._checkBucket()
+		if err == nil && atime != 0 {
+			lmd.setAtime(lom.md.Atime, atime)
+		}
 		if !cos.IsNotExist(err) {
 			return err
 		}
@@ -721,10 +735,25 @@ lookup:
 	if cacheit {
 		debug.AssertFunc(func() bool { return lom.bid() != 0 })
 		lom.md.setlmfl(lmflSharedCustom)
-		// preserve the existing entry on uname collision (see Recache)
-		lcache.LoadOrStore(lom.digest, lom.md.cacheEntry())
+		lom.cacheFromFS(lcache, atime)
 	}
 	return nil
+}
+
+func (lom *LOM) cacheFromFS(lcache *sync.Map, atime int64) {
+	entry := lom.md.cacheEntry()
+	if atime != 0 {
+		entry.setAtime(lom.md.Atime, atime)
+	}
+	actual, loaded := lcache.LoadOrStore(lom.digest, entry)
+	if !loaded || atime == 0 {
+		return
+	}
+	// existing entry: cached concurrently (e.g., HEAD, listing), or uname collision (see Recache)
+	md := actual.(*lcacheEntry)
+	if md.base.lid.bid() == lom.bid() && *md.base.uname == lom.Uname() {
+		md.setAtime(md.atime.Load(), atime)
+	}
 }
 
 func (lom *LOM) _checkBucket() error {
@@ -751,18 +780,6 @@ func (lom *LOM) _checkBucket() error {
 // lom cache -------------------------------------------------------------
 //
 
-// after a successful warm GET, under rlock; never resurrect an evicted entry
-func (lom *LOM) TouchCache(atime int64) {
-	debug.Assert(atime > 0)
-	_, md := lom.fromCache()
-	if md == nil || md.data.lid.bid() != lom.bid() {
-		return
-	}
-	if prev := md.atime.Load(); prev < atime {
-		md.atime.CAS(prev, atime)
-	}
-}
-
 // store new or refresh existing
 func (lom *LOM) Recache() {
 	debug.AssertFunc(func() bool { return !lom.IsCopy() })
@@ -783,7 +800,7 @@ func (lom *LOM) Recache() {
 	}
 	lmd := val.(*lcacheEntry)
 
-	if *lmd.data.uname == *lom.md.uname {
+	if *lmd.base.uname == *lom.md.uname {
 		md.cpAtime(lmd.atime.Load())
 		lcache.Swap(lom.digest, md.cacheEntry())
 	} else {
@@ -802,7 +819,7 @@ func (md *lmeta) cloneDirtyMaps() {
 
 func (lom *LOM) _collide(lmd *lcacheEntry) {
 	if cmn.Rom.V(4, cos.ModCore) || lom.digest&0xf == 5 {
-		nlog.InfoDepth(1, LcacheCollisionCount, lom.digest, "[", *lmd.data.uname, "]", *lom.md.uname, lom.Cname())
+		nlog.InfoDepth(1, LcacheCollisionCount, lom.digest, "[", *lmd.base.uname, "]", *lom.md.uname, lom.Cname())
 	}
 	T.StatsUpdater().Inc(LcacheCollisionCount)
 }
@@ -814,7 +831,7 @@ func (lom *LOM) Uncache() {
 		return
 	}
 	lmd := md.(*lcacheEntry)
-	if *lmd.data.uname != *lom.md.uname {
+	if *lmd.base.uname != *lom.md.uname {
 		lom._collide(lmd)
 	} else {
 		lom.md.cpAtime(lmd.atime.Load())
@@ -850,7 +867,7 @@ func (lom *LOM) fromCache() (lcache *sync.Map, lmd *lcacheEntry) {
 	lcache = lom.lcache()
 	if md, ok := lcache.Load(lom.digest); ok {
 		lmd = md.(*lcacheEntry)
-		if *lmd.data.uname != *lom.md.uname {
+		if *lmd.base.uname != *lom.md.uname {
 			lom._collide(lmd)
 			lmd = nil
 		}
