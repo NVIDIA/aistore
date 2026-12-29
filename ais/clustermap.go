@@ -25,6 +25,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/transport"
 
 	jsoniter "github.com/json-iterator/go"
 )
@@ -627,6 +628,13 @@ func (r *smapOwner) put(smap *smapX) {
 		}
 		tsi.SetName()
 		tsi.InitNetNamer()
+	}
+
+	// rejoined target may have a new IP, same hostname
+	if r.isTarget {
+		if old := r.get(); old != nil && (old.UUID != smap.UUID || !old.CompareTargets(&smap.Smap)) {
+			transport.FlushDNSCache()
+		}
 	}
 
 	// put and notify

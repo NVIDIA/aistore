@@ -46,6 +46,7 @@ func Init(tstats cos.StatsUpdater, sign SignFn, verify VerifyFn, preferIPv6 bool
 	g.sign = sign
 	g.verify = verify
 	g.preferIPv6 = preferIPv6
+	FlushDNSCache()
 
 	nextSessionID.Store(100)
 	for i := range numHmaps {

@@ -549,7 +549,7 @@ func (m *Smap) _sameTargets(other *Smap, strict bool) bool {
 		if (o.Flags & rebalanceGrace) != (t.Flags & rebalanceGrace) {
 			return false
 		}
-		if strict && (!t.SameIncarnation(o) || t.NetEq(o) != nil) {
+		if strict && (!t.SameIncarnation(o) || !t.EqNetID(o)) {
 			return false
 		}
 	}

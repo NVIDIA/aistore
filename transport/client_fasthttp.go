@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -38,17 +40,44 @@ var _ fasthttp.BodyWriterTo = reqBody{}
 
 func whichClient() string { return "fasthttp" }
 
-// overriding fasthttp default `const DefaultDialTimeout = 3 * time.Second`
-// TODO: handle dial failure due to stale DNS address (redial?)
-func dialTimeout(addr string) (net.Conn, error) {
-	if g.preferIPv6 {
-		// dual-stack: try v6 first, fall back to v4
-		return fasthttp.DialDualStackTimeout(addr, cmn.DfltDialupTimeout)
+var intraDialer atomic.Pointer[fasthttp.TCPDialer]
+
+// replace both the cache and the resolver: late replies can only populate
+// the old cache, and new lookups cannot coalesce with outstanding ones
+func FlushDNSCache() { intraDialer.Store(newDialer()) }
+
+func newDialer() *fasthttp.TCPDialer {
+	r := net.DefaultResolver
+	return &fasthttp.TCPDialer{
+		Concurrency: 1000, // same as fasthttp's default dialer
+		Resolver:    &net.Resolver{PreferGo: r.PreferGo, StrictErrors: r.StrictErrors, Dial: r.Dial},
 	}
-	return fasthttp.DialTimeout(addr, cmn.DfltDialupTimeout)
 }
 
-func FlushDNSCache() { fasthttp.FlushDNSCache() }
+// override fasthttp default timeout (3s)
+// upon failure, assume stale address (fasthttp caches DNS for 1m): flush, unless
+// already flushed, and retry once within the original timeout
+func dialTimeout(addr string) (net.Conn, error) {
+	d := intraDialer.Load()
+	start := time.Now()
+	conn, err := dial(d, addr, cmn.DfltDialupTimeout)
+	if err == nil {
+		return conn, nil
+	}
+	intraDialer.CompareAndSwap(d, newDialer()) // vs. FlushDNSCache()
+	if left := cmn.DfltDialupTimeout - time.Since(start); left > 0 {
+		return dial(intraDialer.Load(), addr, left)
+	}
+	return nil, err
+}
+
+func dial(d *fasthttp.TCPDialer, addr string, timeout time.Duration) (net.Conn, error) {
+	if g.preferIPv6 {
+		// dual-stack: try v6 first, fall back to v4
+		return d.DialDualStackTimeout(addr, timeout)
+	}
+	return d.DialTimeout(addr, timeout)
+}
 
 // intra-cluster networking: fasthttp client
 func NewIntraDataClient() Client {
