@@ -68,8 +68,9 @@ Both are valid checksums of the same content. Which one a given object gets depe
 ### Multipart upload
 
 - AIStore computes CRC32C for every part (and MD5, for S3 ETag compatibility).
-- Parts uploaded sequentially, in order: configured type.
-- Parts uploaded concurrently (the usual client behavior) or out of order: CRC32C.
+- AIS validates a part when both `Ais-Checksum-Type` and `Ais-Checksum-Value` are nonempty and the type is not `none`, regardless of the bucket's checksum configuration. On mismatch, AIS rejects the part (HTTP 400).
+- Sequential, in-order uploads use the bucket's configured whole-object checksum. A part checksum mismatch invalidates the running hash, so AIS falls back to CRC32C.
+- Concurrent or out-of-order uploads use CRC32C.
 
 For example, the same 3MiB file uploaded in 1MiB parts, concurrently and then sequentially, into a bucket configured with `xxhash`:
 

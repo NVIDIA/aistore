@@ -201,6 +201,7 @@ func CreateMultipartUpload(args *MptArgs) (uploadID string, err error) {
 }
 
 // UploadPart uploads a part of a multipart upload.
+// args.Cksum is validated against the uploaded part if provided
 // - uploadID: the ID of the multipart upload to upload the part to
 // - partNumber: the part number to upload
 func UploadPart(args *PutPartArgs) error {

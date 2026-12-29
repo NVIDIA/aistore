@@ -2540,6 +2540,44 @@ func TestS3MultipartErrorHandling(t *testing.T) {
 		})
 		checkNoSuchUpload(t, "abort", uploadID, err)
 	}
+
+	created, err := s3Client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(bck.Name), Key: aws.String("part-checksum"),
+	})
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		_, err := s3Client.AbortMultipartUpload(context.WithoutCancel(t.Context()), &s3.AbortMultipartUploadInput{
+			Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+		})
+		tassert.CheckError(t, err)
+	})
+	for _, tc := range []struct {
+		name, ty, data string
+	}{
+		{"valid-md5", cos.ChecksumMD5, testData},
+		{"bad-md5", cos.ChecksumMD5, "oops"},
+		{"bad-crc32c", cos.ChecksumCRC32C, "oops"},
+		{"bad-sha256", cos.ChecksumSHA256, "oops"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			val := cos.ChecksumB2S([]byte(testData), tc.ty)
+			part, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
+				Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+				PartNumber: aws.Int32(1), Body: strings.NewReader(tc.data), ContentLength: aws.Int64(int64(len(tc.data))),
+			}, s3.WithAPIOptions(
+				smithyhttp.SetHeaderValue(apc.HdrObjCksumType, tc.ty),
+				smithyhttp.SetHeaderValue(apc.HdrObjCksumVal, val),
+			))
+			if tc.data == testData {
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, aws.ToString(part.ETag) == cmn.QuoteETag(val), "unexpected ETag %q", aws.ToString(part.ETag))
+				return
+			}
+			var httpErr *smithyhttp.ResponseError
+			tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusBadRequest,
+				"expected HTTP 400 for mismatched part checksum, got %v", err)
+		})
+	}
 }
 
 func checkNoSuchUpload(t *testing.T, op, uploadID string, err error) {

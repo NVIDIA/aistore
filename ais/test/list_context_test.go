@@ -66,6 +66,7 @@ const (
 	lsoCtxPrefetchPages        // one object per page
 	lsoCtxRetryOnce            // first LIST returns 429
 	lsoCtxBatches              // full pages, last page ends the listing
+	lsoCtxUploadPart           // count parts forwarded to the backend
 )
 
 type (
@@ -636,6 +637,15 @@ func (remote *lsoCtxRemote) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if b == nil {
 		http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		return
+	}
+	if b.mode == lsoCtxUploadPart {
+		switch r.Method {
+		case http.MethodPost:
+			_, _ = w.Write([]byte(cos.GenUUID()))
+		case http.MethodPut:
+			b.calls.Add(1)
+		}
 		return
 	}
 	if b.mode == lsoCtxSlowPrefetch && strings.HasPrefix(r.URL.Path, apc.URLPathObjects.S+"/") {

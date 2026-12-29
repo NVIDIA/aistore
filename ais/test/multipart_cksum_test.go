@@ -7,6 +7,7 @@ package integration_test
 
 import (
 	"bytes"
+	"net/http"
 	"sync"
 	"testing"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -564,4 +567,163 @@ func TestMultipartChecksumManyParts(t *testing.T) {
 		"content mismatch")
 
 	tlog.Logfln("many parts checksum validation passed (type: %s)", actualCksum.Ty())
+}
+
+func TestUploadPartChecksum(t *testing.T) {
+	bp := tools.BaseAPIParams(tools.RandomProxyURL(t))
+	bck := cmn.Bck{Name: "part-cksum-" + trand.String(8), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, &cmn.BpropsToSet{
+		Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumCesXxh)},
+	}, true)
+	first, second := generatePartData(1, 64*cos.KiB), generatePartData(2, 64*cos.KiB)
+	for _, tc := range []struct {
+		name, ty          string
+		part              int
+		retry, contentSHA bool
+	}{
+		{"replace", cos.ChecksumCRC32C, 1, false, false},
+		{"reject-last", cos.ChecksumCesXxh, 2, false, false},
+		{"reject-last-content-sha256", cos.ChecksumSHA256, 2, false, true},
+		{"retry", cos.ChecksumMD5, 2, true, false},
+		{"retry-replacement", cos.ChecksumSHA256, 1, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mpt := api.MptArgs{BaseParams: bp, Bck: bck, ObjName: tc.name}
+			id, err := api.CreateMultipartUpload(&mpt)
+			tassert.CheckFatal(t, err)
+			t.Cleanup(func() {
+				if id != "" {
+					_ = api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mpt, UploadID: id})
+				}
+			})
+			args := api.PutPartArgs{UploadID: id, PartNumber: 1, PutArgs: api.PutArgs{
+				BaseParams: bp, Bck: bck, ObjName: tc.name, Size: uint64(len(first)),
+				Reader: readers.NewBytes(first), Cksum: cos.NewCksum(tc.ty, cos.ChecksumB2S(first, tc.ty)),
+			}}
+			tassert.CheckFatal(t, api.UploadPart(&args))
+
+			// Send different bytes with the first part's checksum.
+			args.PartNumber, args.Reader = tc.part, readers.NewBytes(second)
+			if tc.contentSHA {
+				args.Header = make(http.Header)
+				args.Header.Set(cos.S3HdrContentSHA256, args.Cksum.Val())
+				args.Cksum = nil
+			}
+			err = api.UploadPart(&args)
+			herr := cmn.AsErrHTTP(err)
+			tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest && herr.TypeCode == "ErrBadCksum",
+				"expected bad part checksum, got %v", err)
+
+			want, nums := first, []int{1}
+			if tc.retry {
+				args.Reader = readers.NewBytes(second)
+				args.Cksum = cos.NewCksum(tc.ty, cos.ChecksumB2S(second, tc.ty))
+				tassert.CheckFatal(t, api.UploadPart(&args))
+				if tc.part == 1 {
+					want = second
+				} else {
+					want, nums = bytes.Join([][]byte{first, second}, nil), []int{1, 2}
+				}
+			}
+			tassert.CheckFatal(t, api.CompleteMultipartUpload(&api.CompleteMptArgs{MptArgs: mpt, UploadID: id, PartNumbers: nums}))
+			id = ""
+			var buf bytes.Buffer
+			_, err = api.GetObjectWithValidation(bp, bck, tc.name, &api.GetArgs{Writer: &buf})
+			tassert.CheckFatal(t, err)
+			tassert.Fatal(t, bytes.Equal(buf.Bytes(), want), "unexpected completed object")
+		})
+	}
+}
+
+func TestUploadPartChecksumBackend(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+	bp := tools.BaseAPIParams(tools.RandomProxyURL(t))
+	smap := tools.GetClusterMap(t, bp.URL)
+	smap.InitDigests()
+	remote := attachLsoCtxRemote(t, bp, smap.CountActiveTs())
+	b := remote.addBck(t, bp, "part-cksum", lsoCtxUploadPart)
+	mpt := api.MptArgs{BaseParams: bp, Bck: b.bck, ObjName: "obj"}
+	owner, err := smap.HrwObjName2T(meta.CloneBck(&b.bck), mpt.ObjName)
+	tassert.CheckFatal(t, err)
+	id, err := api.CreateMultipartUpload(&mpt)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		tassert.CheckError(t, api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mpt, UploadID: id}))
+	})
+
+	data := []byte("abc")
+	good, bad := cos.ChecksumB2S(data, cos.ChecksumSHA256), cos.ChecksumB2S([]byte("xyz"), cos.ChecksumSHA256)
+	for _, tc := range []struct {
+		name, ais, sha string
+	}{
+		{"bad-ais", bad, good},
+		{"bad-content-sha256", good, bad},
+		{"both-bad", bad, bad},
+		{"valid", good, good},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, err := api.GetDaemonStats(bp, owner)
+			tassert.CheckFatal(t, err)
+			calls := b.calls.Load()
+			hdr := make(http.Header)
+			hdr.Set(cos.S3HdrContentSHA256, tc.sha)
+			err = api.UploadPart(&api.PutPartArgs{UploadID: id, PartNumber: 1, PutArgs: api.PutArgs{
+				BaseParams: bp, Bck: b.bck, ObjName: mpt.ObjName, Reader: readers.NewBytes(data), Size: uint64(len(data)),
+				Header: hdr, Cksum: cos.NewCksum(cos.ChecksumSHA256, tc.ais),
+			}})
+			reject := tc.ais != good || tc.sha != good
+			if reject {
+				herr := cmn.AsErrHTTP(err)
+				tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest && herr.TypeCode == "ErrBadCksum",
+					"expected bad part checksum, got %v", err)
+			} else {
+				tassert.CheckFatal(t, err)
+			}
+			after, err := api.GetDaemonStats(bp, owner)
+			tassert.CheckFatal(t, err)
+			delta := tools.GetNamedStatsVal(after, stats.ErrPutCksumCount) - tools.GetNamedStatsVal(before, stats.ErrPutCksumCount)
+			tassert.Errorf(t, delta == cos.Ternary(reject, int64(1), 0), "checksum errors increased by %d", delta)
+			tassert.Errorf(t, b.calls.Load()-calls == cos.Ternary(reject, int64(0), 1), "backend received %d parts", b.calls.Load()-calls)
+		})
+	}
+}
+
+func TestUploadPartChecksumHeaders(t *testing.T) {
+	bp := tools.BaseAPIParams(tools.RandomProxyURL(t))
+	bck := cmn.Bck{Name: "part-headers-" + trand.String(8), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, nil, true)
+	mpt := api.MptArgs{BaseParams: bp, Bck: bck, ObjName: "obj"}
+	id, err := api.CreateMultipartUpload(&mpt)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		tassert.CheckError(t, api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mpt, UploadID: id}))
+	})
+
+	// Set headers directly since the Go client computes an omitted digest.
+	for i, tc := range []struct {
+		name, ty, val string
+		reject        bool
+	}{
+		{"empty", "", "", false},
+		{"none", cos.ChecksumNone, "", false},
+		{"none-with-value", cos.ChecksumNone, "deadbeef", false},
+		{"missing-type", "", "deadbeef", false},
+		{"missing-value", cos.ChecksumCRC32C, "", false},
+		{"malformed", cos.ChecksumCRC32C, "invalid", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := make(http.Header)
+			hdr.Set(apc.HdrObjCksumType, tc.ty)
+			hdr.Set(apc.HdrObjCksumVal, tc.val)
+			err := api.UploadPart(&api.PutPartArgs{UploadID: id, PartNumber: i + 1, PutArgs: api.PutArgs{
+				BaseParams: bp, Bck: bck, ObjName: mpt.ObjName, Reader: readers.NewBytes([]byte("abc")), Size: 3, Header: hdr,
+			}})
+			if tc.reject {
+				herr := cmn.AsErrHTTP(err)
+				tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest, "expected HTTP 400, got %v", err)
+			} else {
+				tassert.CheckFatal(t, err)
+			}
+		})
+	}
 }

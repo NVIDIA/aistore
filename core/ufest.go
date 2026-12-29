@@ -228,6 +228,13 @@ func (u *Ufest) CheckInOrder(partNum int) (bool, hash.Hash) {
 	return true, u.streamCksum.H
 }
 
+// fall back to combining the CRC32C checksums of accepted parts
+func (u *Ufest) DiscardStreamChecksum() {
+	u.Lock()
+	u.streamCksum = nil
+	u.Unlock()
+}
+
 // release the streaming checksum writer after the part write
 func (u *Ufest) StreamWriteDone() {
 	u.streamInUse.Store(false)

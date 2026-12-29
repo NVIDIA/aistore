@@ -58,6 +58,7 @@ type (
 		lom         *core.LOM
 		manifest    *core.Ufest
 		chunk       *core.Uchunk
+		expct       *cos.Cksum
 		fh          *os.File // (need write, close, and fstat)
 		uploadID    string
 		wfqn        string // work file; empty when writing chunk in place (see putPart)
@@ -65,6 +66,7 @@ type (
 		size        int64 // take precedence over req.ContentLength
 		isS3        bool
 		skipBackend bool
+		inOrder     bool // true if this part reserved the streaming checksum writer
 	}
 	completeArgs struct {
 		r           *http.Request
@@ -86,8 +88,8 @@ type (
 		crc32c  *cos.CksumHash // always computed for local/remote-AIS (for combination)
 		md5     *cos.CksumHash // S3 ETag compatibility
 		sha256  *cos.CksumHash // S3 content-SHA256 header validation
+		compt   *cos.CksumHash // validate the client-supplied part checksum
 		partSHA string         // expected SHA256 from request header
-		inOrder bool           // true if this part uses streaming checksum
 	}
 )
 
@@ -390,6 +392,13 @@ func (ups *ups) putPart(args *partArgs) (etag string, ecode int, err error) {
 	}
 
 	etag, ecode, err = ups._put(args)
+	if args.inOrder {
+		if err != nil {
+			// The running hash may already include bytes from the failed part.
+			manifest.DiscardStreamChecksum()
+		}
+		manifest.StreamWriteDone()
+	}
 	if err != nil {
 		var nerr error
 		if args.wfqn != "" {
@@ -419,7 +428,10 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 	}
 
 	// Initialize checksums and get writers
-	pc, writers := initPartChecksums(args)
+	pc, writers, err := args.initPartChecksums()
+	if err != nil {
+		return "", http.StatusBadRequest, err
+	}
 
 	if rsize <= 0 {
 		return "", http.StatusBadRequest, fmt.Errorf("%s: put-part invalid size (%d)", lom.Cname(), rsize)
@@ -429,6 +441,7 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 	// for remote buckets, use SGL buffering when memory is available
 	var (
 		backend          core.Backend
+		rdr              *memsys.GuardReader
 		remote           = lom.Bck().IsRemote()
 		uploadID         = args.uploadID
 		expectedSize     int64
@@ -452,13 +465,7 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		// - Azure: seekable (io.ReadSeekCloser) for SDK's seek-based retry
 		// - remote AIS: retriable (cos.ReadOpenCloser) for DoWithRetry (reader.Open() on retry)
 		// - guarded: the transport may still be reading the body when PutMptPart returns
-		rdr := memsys.NewGuardReader(sgl)
-		if err == nil {
-			remoteStart := mono.NanoTime()
-			etag, ecode, err = backend.PutMptPart(ctx, lom, rdr, args.req, uploadID, expectedSize, int32(args.partNum))
-			remotePutLatency = mono.SinceNano(remoteStart)
-		}
-		rdr.Free() // not sgl.Free
+		rdr = memsys.NewGuardReader(sgl)
 	default:
 		// high memory pressure
 		time.Sleep(cos.PollSleepLong) // throttle
@@ -474,18 +481,26 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		sgl := t.gmm.NewSGL(rsize)
 		mw.Append(sgl)
 		expectedSize, err = io.Copy(mw, reader)
-		rdr := memsys.NewGuardReader(sgl)
+		rdr = memsys.NewGuardReader(sgl)
+	}
+
+	if err == nil && pc.compt != nil {
+		ecode, err = args.validateCksum(pc.compt)
+	}
+	if err == nil {
+		err = pc.finalize(args.chunk, args.partNum)
+	}
+	if err != nil && cos.IsErrBadCksum(err) {
+		t.statsT.IncWith(stats.ErrPutCksumCount, xvlabs(lom.Bck()))
+		ecode = http.StatusBadRequest
+	}
+	if rdr != nil {
 		if err == nil {
 			remoteStart := mono.NanoTime()
 			etag, ecode, err = backend.PutMptPart(ctx, lom, rdr, args.req, uploadID, expectedSize, int32(args.partNum))
 			remotePutLatency = mono.SinceNano(remoteStart)
 		}
-		rdr.Free() // not sgl.Free (ditto)
-	}
-
-	// Release streaming checksum lock
-	if pc.inOrder {
-		args.manifest.StreamWriteDone()
+		rdr.Free() // not sgl.Free
 	}
 
 	// validate, finalize
@@ -511,10 +526,8 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		return "", ecode, err
 	}
 
-	// finalize checksums (validate SHA256, store CRC32C and MD5)
-	etag, err = pc.finalize(chunk, args.partNum, etag)
-	if err != nil {
-		return "", http.StatusBadRequest, err
+	if etag == "" && chunk.MD5 != nil {
+		etag = cmn.MD5ToQuotedETag(chunk.MD5)
 	}
 	chunk.SetETag(etag)
 
@@ -777,12 +790,19 @@ func mptRequestContext(r *http.Request) context.Context {
 // Checksum strategy:
 // - Always compute CRC32C for chunk combination (cheap, can be combined without re-reading)
 // - If parts arrive in-order, also compute streaming bucket-configured checksum
-func initPartChecksums(args *partArgs) (pc partCksums, w []io.Writer) {
+func (args *partArgs) initPartChecksums() (pc partCksums, w []io.Writer, err error) {
 	w = make([]io.Writer, 0, 4)
 	w = append(w, args.fh)
 
-	// S3 content-SHA256 header validation
 	if args.req != nil {
+		args.expct = cmn.CksumFromHeader(args.req.Header)
+		if !cos.NoneC(args.expct) {
+			if err = args.expct.Validate(); err != nil {
+				return pc, nil, err
+			}
+		}
+
+		// S3 content-SHA256 header validation
 		pc.partSHA = args.req.Header.Get(cos.S3HdrContentSHA256)
 		if pc.partSHA != "" && pc.partSHA != cos.S3UnsignedPayload {
 			pc.sha256 = cos.NewCksumHash(cos.ChecksumSHA256)
@@ -796,7 +816,7 @@ func initPartChecksums(args *partArgs) (pc partCksums, w []io.Writer) {
 
 	// Check if part arrives in-order for streaming bucket-configured checksum
 	var streamWriter hash.Hash
-	pc.inOrder, streamWriter = args.manifest.CheckInOrder(args.partNum)
+	args.inOrder, streamWriter = args.manifest.CheckInOrder(args.partNum)
 	if streamWriter != nil {
 		w = append(w, streamWriter)
 	}
@@ -807,33 +827,60 @@ func initPartChecksums(args *partArgs) (pc partCksums, w []io.Writer) {
 		w = append(w, pc.md5.H)
 	}
 
-	return pc, w
+	if !cos.NoneC(args.expct) {
+		// Reuse the part hash when already computing the requested checksum.
+		switch ty := args.expct.Ty(); {
+		case ty == cos.ChecksumCRC32C:
+			pc.compt = pc.crc32c
+		case ty == cos.ChecksumMD5 && pc.md5 != nil:
+			pc.compt = pc.md5
+		case ty == cos.ChecksumSHA256 && pc.sha256 != nil:
+			pc.compt = pc.sha256
+		default:
+			pc.compt = cos.NewCksumHash(ty)
+			w = append(w, pc.compt.H)
+		}
+	}
+	return pc, w, nil
+}
+
+// Validate before forwarding the part to the backend or adding it to the manifest.
+func (args *partArgs) validateCksum(compt *cos.CksumHash) (int, error) {
+	compt.Finalize()
+	if compt.Equal(args.expct) {
+		return 0, nil
+	}
+	return http.StatusBadRequest, cos.NewErrDataCksum(args.expct, &compt.Cksum, fmt.Sprintf("part %d", args.partNum))
 }
 
 // finalize validates and stores checksums in the chunk
-func (pc *partCksums) finalize(chunk *core.Uchunk, partNum int, etag string) (string, error) {
+func (pc *partCksums) finalize(chunk *core.Uchunk, partNum int) error {
 	// Validate SHA256 if provided in request header
 	if pc.sha256 != nil {
-		pc.sha256.Finalize()
+		if pc.sha256 != pc.compt {
+			pc.sha256.Finalize()
+		}
 		expected := cos.NewCksum(cos.ChecksumSHA256, pc.partSHA)
 		if !pc.sha256.Equal(expected) {
-			return "", cos.NewErrDataCksum(&pc.sha256.Cksum, expected, fmt.Sprintf("part %d", partNum))
+			return cos.NewErrDataCksum(&pc.sha256.Cksum, expected, fmt.Sprintf("part %d", partNum))
 		}
 	}
 
 	// Store CRC32C in chunk for combination
 	if pc.crc32c != nil {
-		pc.crc32c.Finalize()
+		if pc.crc32c != pc.compt {
+			pc.crc32c.Finalize()
+		}
 		chunk.SetCksum(&pc.crc32c.Cksum)
 	}
 
-	// Store the part MD5; generate an S3 ETag only if none was supplied.
+	// Store the part MD5 for the S3 ETag.
 	if pc.md5 != nil {
-		chunk.MD5 = pc.md5.H.Sum(nil)
-		debug.Assert(len(chunk.MD5) == cos.LenMD5Hash, len(chunk.MD5))
-		if etag == "" {
-			etag = cmn.MD5ToQuotedETag(chunk.MD5)
+		chunk.MD5 = pc.md5.Sum()
+		if chunk.MD5 == nil {
+			chunk.MD5 = pc.md5.H.Sum(nil)
 		}
+		debug.Assert(len(chunk.MD5) == cos.LenMD5Hash, len(chunk.MD5))
 	}
-	return etag, nil
+	return nil
 }

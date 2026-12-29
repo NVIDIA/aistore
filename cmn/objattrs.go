@@ -441,13 +441,17 @@ func ETagToHeader(oah cos.OAH, hdr http.Header) {
 	}
 }
 
+func CksumFromHeader(hdr http.Header) *cos.Cksum {
+	if ty := hdr.Get(apc.HdrObjCksumType); ty != "" {
+		return cos.NewCksum(ty, hdr.Get(apc.HdrObjCksumVal))
+	}
+	return nil
+}
+
 // return checksum separately for subsequent validation
 // parse and set custom metadata, if available
 func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
-	if ty := hdr.Get(apc.HdrObjCksumType); ty != "" {
-		val := hdr.Get(apc.HdrObjCksumVal)
-		cksum = cos.NewCksum(ty, val)
-	}
+	cksum = CksumFromHeader(hdr)
 
 	if at := hdr.Get(apc.HdrObjAtime); at != "" {
 		atime, err := s2UnixNano(at)
