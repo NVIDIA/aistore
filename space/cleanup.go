@@ -944,8 +944,8 @@ func (*clnJ) isCompletedManifest(parsed *fs.ParsedFQN) (keep bool) {
 	}
 	defer lom.Unlock(false)
 
-	// force md loading from disk
-	lom.Uncache()
+	// load md from disk unless the in-memory copy is dirty (write-delayed, write-never)
+	lom.UncacheUnless()
 	if err := lom.Load(false /*cache*/, true /*locked*/); err != nil {
 		return !cos.IsNotExist(err) // remove when the source object is absent or unreadable
 	}
@@ -1013,8 +1013,8 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 		}
 	}
 
-	lom.Uncache()
-	// and load
+	// ditto (see isCompletedManifest)
+	lom.UncacheUnless()
 	if errLoad := lom.Load(false /*cache it*/, false /*locked*/); errLoad != nil {
 		if short {
 			// literal or unresolved FNTL - can't tell, keep

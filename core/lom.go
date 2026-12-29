@@ -823,7 +823,7 @@ func (lom *LOM) UncacheUnless() {
 	}
 	if !lmd.isDirty() {
 		lom.md.cpAtime(lmd)
-		lcache.Delete(lom.digest)
+		lcache.CompareAndDelete(lom.digest, lmd) // may've been replaced (and dirty) in the interim
 	}
 }
 

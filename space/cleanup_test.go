@@ -792,6 +792,49 @@ var _ = Describe("AIStore content cleanup tests", func() {
 			Expect(lom.FQN).To(BeAnExistingFile())
 		})
 
+		DescribeTable("keeps objects with metadata not (yet) stored on disk",
+			func(policy apc.WritePolicy) {
+				b := meta.CloneBck(&bck)
+				Expect(b.Init(core.T.Bowner())).NotTo(HaveOccurred())
+				b.Props.WritePolicy.MD = policy
+
+				// monolithic
+				mono := core.AllocLOM("regress/dirty-monolithic.tar")
+				defer core.FreeLOM(mono)
+				Expect(mono.InitCmnBck(&bck)).NotTo(HaveOccurred())
+				createTestLOM(mono.FQN, 1024, old)
+
+				// chunked
+				chunked, u := makeChunkedLOM(&bck, "regress/dirty-chunked.tar")
+				defer core.FreeLOM(chunked)
+
+				fqns := []string{mono.FQN, chunked.FQN, chunked.GenFQN(fs.ChunkMetaCT)}
+				for i := 1; i <= u.Count(); i++ {
+					ch, err := u.GetChunk(i)
+					Expect(err).NotTo(HaveOccurred())
+					fqns = append(fqns, ch.Path())
+				}
+				for _, fqn := range fqns {
+					Expect(os.Chtimes(fqn, old, old)).NotTo(HaveOccurred())
+				}
+				for _, lom := range []*core.LOM{mono, chunked} {
+					_, err := fs.GetXattr(lom.FQN, fs.XattrLOM)
+					Expect(cos.IsErrXattrNotFound(err)).To(BeTrue(), "%s: %v", lom.FQN, err)
+				}
+
+				space.RunCleanup(ini)
+
+				for _, fqn := range fqns {
+					Expect(fqn).To(BeAnExistingFile())
+				}
+				for _, lom := range []*core.LOM{mono, chunked} {
+					Expect(lom.Load(false /*cache*/, false /*locked*/)).NotTo(HaveOccurred())
+				}
+			},
+			Entry("write-delayed", apc.WriteDelayed),
+			Entry("write-never", apc.WriteNever),
+		)
+
 		It("removes stale partial manifest of an absent LOM", func() {
 			lom := core.AllocLOM("regress/parent-obj")
 			defer core.FreeLOM(lom)
