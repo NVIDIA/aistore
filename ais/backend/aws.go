@@ -304,8 +304,9 @@ func (*s3bp) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMsg, ls
 				en.Checksum = v
 			}
 			if wantCustom {
+				etag, _ := h.EncodeETag(obj.ETag)
 				mtime := *(obj.LastModified)
-				en.Custom = cmn.CustomProps2S(cmn.ETag, en.Checksum, cmn.LsoLastModified, fmtLsoTime(mtime))
+				en.Custom = cmn.CustomProps2S(cmn.ETag, etag, cmn.LsoLastModified, fmtLsoTime(mtime))
 			}
 		}
 		lst.Entries = append(lst.Entries, &en)

@@ -723,11 +723,85 @@ func testS3ListObjectsRemotePages(t *testing.T, mode *lsoMode) {
 	tassert.Fatalf(t, slices.Equal(seen, m.objNames), "expected %v, got %v", m.objNames, seen)
 }
 
+// verify remote listings preserve ETags independently of object checksums.
+func TestS3ListObjectsRemoteETag(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Bck: cliBck, RequiredCloudProvider: apc.AWS})
+	props, err := api.HeadBucket(baseParams, cliBck, false)
+	tassert.CheckFatal(t, err)
+	cfg, err := config.LoadDefaultConfig(t.Context(), loadCredentials(t))
+	tassert.CheckFatal(t, err)
+	remote := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if region := props.Extra.AWS.CloudRegion; region != "" {
+			o.Region = region
+		}
+		endpoint := props.Extra.AWS.Endpoint
+		if endpoint == "" {
+			endpoint = os.Getenv(env.AWSEndpoint)
+		}
+		if endpoint != "" {
+			o.BaseEndpoint = aws.String(endpoint)
+			o.UsePathStyle = true
+		}
+	})
+	client := s3.New(s3.Options{
+		HTTPClient: newS3Client(true /*pathStyle*/), Region: env.AwsDefaultRegion(),
+		BaseEndpoint: aws.String(proxyURL), UsePathStyle: true, Credentials: getS3Credentials(t),
+	})
+	for _, multipart := range []bool{false, true} {
+		name := "regular"
+		size := 128
+		if multipart {
+			name = "multipart"
+			size = 5*cos.MiB + 1
+		}
+		t.Run(name, func(t *testing.T) {
+			objName := "list-etag-" + trand.String(12)
+			// Upload directly to the backend so listing cannot use cached metadata.
+			uploader := s3manager.NewUploader(remote, func(u *s3manager.Uploader) { u.PartSize = 5 * cos.MiB })
+			_, err := uploader.Upload(t.Context(), &s3.PutObjectInput{
+				Bucket: aws.String(cliBck.Name), Key: aws.String(objName), Body: bytes.NewReader(make([]byte, size)),
+			})
+			tassert.CheckFatal(t, err)
+			t.Cleanup(func() { tassert.CheckError(t, api.DeleteObject(baseParams, cliBck, objName)) })
+			head, err := remote.HeadObject(t.Context(), &s3.HeadObjectInput{
+				Bucket: aws.String(cliBck.Name), Key: aws.String(objName),
+			})
+			tassert.CheckFatal(t, err)
+			etag := cmn.UnquoteCEV(aws.ToString(head.ETag))
+			tassert.Fatalf(t, etag != "", "backend HEAD returned an empty ETag")
+			tassert.Fatalf(t, cmn.IsS3MultipartEtag(etag) == multipart, "unexpected backend ETag %q", etag)
+
+			listed, err := api.ListObjects(baseParams, cliBck, &apc.LsoMsg{
+				Prefix: objName, Props: apc.GetPropsChecksum + "," + apc.GetPropsCustom,
+			}, api.ListArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(listed.Entries) == 1, "expected one object, got %d", len(listed.Entries))
+			entry := listed.Entries[0]
+			md := make(cos.StrKVs)
+			cmn.S2CustomMD(md, entry.Custom, "")
+			tassert.Errorf(t, md[cmn.ETag] == etag, "native listing ETag %q differs from HEAD %q", md[cmn.ETag], etag)
+			if multipart {
+				tassert.Errorf(t, entry.Checksum == "", "multipart ETag must not become an object checksum: %q", entry.Checksum)
+			} else {
+				tassert.Errorf(t, entry.Checksum == etag, "regular object checksum %q differs from ETag %q", entry.Checksum, etag)
+			}
+
+			out, err := client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+				Bucket: aws.String(cliBck.Name), Prefix: aws.String(objName),
+			})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(out.Contents) == 1, "expected one S3 object, got %d", len(out.Contents))
+			got := cmn.UnquoteCEV(aws.ToString(out.Contents[0].ETag))
+			tassert.Errorf(t, got == etag, "S3 listing ETag %q differs from HEAD %q", got, etag)
+		})
+	}
+}
+
 func loadCredentials(t *testing.T) (f func(*config.LoadOptions) error) {
 	switch {
 	case os.Getenv("AWS_ACCESS_KEY_ID") != "" && os.Getenv("AWS_SECRET_ACCESS_KEY") != "":
 		f = config.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), ""),
+			credentials.NewStaticCredentialsProvider(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN")),
 		)
 	case os.Getenv("AWS_PROFILE") != "":
 		f = config.WithSharedConfigProfile(os.Getenv("AWS_PROFILE"))
