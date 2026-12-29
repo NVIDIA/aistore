@@ -15,6 +15,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/mono"
 
 	onexxh "github.com/OneOfOne/xxhash"
+	"golang.org/x/sys/cpu"
 )
 
 const nlpTryDefault = time.Second // nlp.TryLock default duration
@@ -29,12 +30,15 @@ const nlpTryDefault = time.Second // nlp.TryLock default duration
 type (
 	nameLocker [cos.MultiHashMapCount]nlc
 	nlc        struct {
-		m  map[string]*lockInfo
-		mu sync.Mutex
+		m    map[string]*lockInfo
+		free *lockInfo // reuse; no allocation per lock
+		mu   sync.Mutex
+		_    cpu.CacheLinePad // (isolate)
 	}
 	lockInfo struct {
-		rc        int32 // read-lock refcount
-		exclusive bool  // write-lock
+		next      *lockInfo // nlc.free
+		rc        int32     // read-lock refcount
+		exclusive bool      // write-lock
 	}
 )
 
@@ -130,12 +134,12 @@ func (nlc *nlc) try(uname string, exclusive bool) bool {
 		if found {
 			return false
 		}
-		nlc.m[uname] = &lockInfo{exclusive: true}
+		nlc.add(uname).exclusive = true
 		return true
 	}
 	// rlock
 	if !found {
-		nlc.m[uname] = &lockInfo{rc: 1}
+		nlc.add(uname).rc = 1
 		return true
 	}
 	if li.exclusive {
@@ -143,6 +147,25 @@ func (nlc *nlc) try(uname string, exclusive bool) bool {
 	}
 	li.rc++
 	return true
+}
+
+// (under mutex)
+func (nlc *nlc) add(uname string) (li *lockInfo) {
+	if li = nlc.free; li != nil {
+		nlc.free = li.next
+		*li = lockInfo{}
+	} else {
+		li = &lockInfo{}
+	}
+	nlc.m[uname] = li
+	return li
+}
+
+// (ditto)
+func (nlc *nlc) del(uname string, li *lockInfo) {
+	delete(nlc.m, uname)
+	li.next = nlc.free
+	nlc.free = li
 }
 
 // NOTE: Lock() stays in the loop for as long as needed to acquire the lock.
@@ -194,14 +217,14 @@ func (nlc *nlc) Unlock(uname string, exclusive bool) {
 
 	if exclusive {
 		debug.Assert(li.exclusive)
-		delete(nlc.m, uname)
+		nlc.del(uname, li)
 		nlc.mu.Unlock()
 		return
 	}
 
 	li.rc--
 	if li.rc == 0 {
-		delete(nlc.m, uname)
+		nlc.del(uname, li)
 	}
 	nlc.mu.Unlock()
 }
