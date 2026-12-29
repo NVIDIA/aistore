@@ -1090,9 +1090,39 @@ func TestOCIFetchCliConfigInstancePrincipalRequiresRegion(t *testing.T) {
 	}
 }
 
+func TestOCIPutClosesReaderOnInvalidRegion(t *testing.T) {
+	r, err := os.Open(os.DevNull)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	bp := &ocibp{defaultRegion: "attacker.test"}
+	_, err = bp.PutObj(t.Context(), r, conditionalLOM(), nil)
+	tassert.Fatalf(t, err != nil, "expected invalid region")
+	_, err = r.Stat()
+	tassert.Errorf(t, errors.Is(err, os.ErrClosed), "upload reader still open: %v", err)
+}
+
+func TestOCIClientRejectsInvalidRegion(t *testing.T) {
+	provider := newTestOCIConfigProvider(t, "us-ashburn-1")
+	bck := &cmn.Bck{Provider: apc.OCI, Props: &cmn.Bprops{}}
+	for _, region := range []string{"attacker.test", "us-unknown-1"} {
+		bp := &ocibp{defaultRegion: "us-ashburn-1", configurationProvider: provider}
+		bck.Props.Extra.OCI.Region = region
+		if client, _, err := bp.ociClient(bck); err == nil || client != nil {
+			t.Errorf("accepted stored OCI region %q", region)
+		}
+		bp.defaultRegion = region
+		if client, _, err := bp.ociClient(nil); err == nil || client != nil {
+			t.Errorf("accepted invalid default region %q", region)
+		}
+		if _, ok := bp.clients.Load(region); ok {
+			t.Errorf("cached client for invalid region %q", region)
+		}
+	}
+}
+
 func TestOCIClientCreatesRegionClientOnce(t *testing.T) {
 	bp := &ocibp{
-		defaultRegion:         "us-ashburn-1",
+		defaultRegion:         "IAD",
 		configurationProvider: newTestOCIConfigProvider(t, "us-ashburn-1"),
 	}
 	start := make(chan struct{})

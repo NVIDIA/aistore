@@ -476,6 +476,10 @@ func (bp *ocibp) ociClient(bck *cmn.Bck) (*ocios.ObjectStorageClient, string, er
 		return v.(*ocios.ObjectStorageClient), region, nil
 	}
 
+	resolved := ocicmn.StringToRegion(region)
+	if _, err := resolved.RealmID(); err != nil || strings.Contains(string(resolved), ".") {
+		return nil, region, fmt.Errorf("invalid OCI region %q", region)
+	}
 	client, err := ocios.NewObjectStorageClientWithConfigurationProvider(bp.configurationProvider)
 	if err != nil {
 		return nil, region, err
@@ -683,6 +687,7 @@ func (bp *ocibp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, ore
 	}
 	client, _, err := bp.ociClient(cloudBck)
 	if err != nil {
+		_ = r.Close()
 		return ociClientToAISError("PutObject", cloudBck.Name, lom.ObjName, err)
 	}
 

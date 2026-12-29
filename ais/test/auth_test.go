@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -466,6 +467,45 @@ func loginWithACLs(t *testing.T, authBP, aisBP api.BaseParams, cluID string, bck
 	bp := aisBP
 	bp.Token = tok.Token
 	return bp
+}
+
+func TestAuthOCIRegion(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
+	bp := tools.BaseAPIParams(tools.GetPrimaryURL())
+	config, err := api.GetClusterConfig(bp)
+	tassert.CheckFatal(t, err)
+	if config.Backend.Get(apc.OCI) == nil {
+		t.Skip("requires OCI backend")
+	}
+	smap, err := api.GetClusterMap(bp)
+	tassert.CheckFatal(t, err)
+	authBP := authNBP()
+	registerCluster(t, authBP, authn.CluACL{ID: smap.UUID, URLs: []string{bp.URL}})
+
+	bck := cmn.Bck{Name: "oci-" + trand.String(10), Provider: apc.OCI}
+	tassert.CheckFatal(t, api.CreateBucket(bp, bck, nil, true /*dontHeadRemote*/))
+	t.Cleanup(func() { tools.EvictRemoteBucket(t, bp.URL, bck, false /*keepMD*/) })
+	aclBck := bck
+	aclBck.Ns.UUID = smap.UUID
+	patchBP := loginWithACLs(t, authBP, bp, smap.UUID, []*authn.BckACL{{Bck: aclBck, Access: apc.AcePATCH}}, 0)
+
+	for _, test := range []struct{ name, region string }{
+		{"dotted", "attacker.test"},
+		{"unknown", "us-unknown-1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			props := &cmn.BpropsToSet{Extra: &cmn.ExtraToSet{OCI: &cmn.ExtraPropsOCIToSet{Region: &test.region}}}
+			_, err := api.SetBucketProps(patchBP, bck, props)
+			tassert.CheckFatal(t, err)
+
+			_, err = api.GetObject(bp, bck, "probe", nil)
+			tassert.Errorf(t, err != nil && strings.Contains(err.Error(), "invalid OCI region") && strings.Contains(err.Error(), test.region),
+				"expected GET to reject region %q, got %v", test.region, err)
+
+			_, err = api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: "probe", Reader: cos.NewByteReader([]byte("probe"))})
+			expectStatus(t, err, http.StatusInternalServerError)
+		})
+	}
 }
 
 func TestAuthRechunk(t *testing.T) {
