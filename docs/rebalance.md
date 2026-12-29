@@ -17,6 +17,10 @@ Global rebalance is one of the core AIS mechanisms that makes it possible to gro
 * [Starting rebalance administratively](#starting-rebalance-administratively)
 * [Cleanup mode](#cleanup-mode)
   * [Batched peer verification](#batched-peer-verification)
+  * [Safe removal of object copies](#safe-removal-of-object-copies)
+  * [Storage cleanup during rebalance](#storage-cleanup-during-rebalance)
+  * [Monitoring](#monitoring)
+  * [Forced cleanup](#forced-cleanup)
 * [Rebalance vs. resilver](#rebalance-vs-resilver)
 * [Performance considerations](#performance-considerations)
 
@@ -280,26 +284,24 @@ Cleanup mode is an administrative maintenance operation. It reuses the rebalance
 
 Versions 4.4 and earlier tracked every migrated object with per-object acknowledgments from destination to source, and used those acknowledgments to delete the source copy once placement was confirmed at the destination. That implicit reclamation mechanism did not scale to clusters and buckets with billions of objects and was removed.
 
-As a result, regular rebalance no longer reclaims source-side copies implicitly. After a topology change converges, the cluster may continue to hold local copies of objects whose proper owner is now a different target. These copies are not lost data and they do not affect correctness, but they do consume local capacity until something reclaims them.
+As a result, regular rebalance no longer reclaims source-side copies implicitly. After a topology change converges, the cluster may continue to hold local copies of objects that now belong to a different target. These copies are not lost data and they do not affect correctness, but they do consume local capacity until something reclaims them.
 
-Cleanup mode is the explicit, operator-driven replacement: a separate verified pass - rebalance retracing its own steps - that discovers misplaced local copies and removes only those whose proper owner already has the object.
+Cleanup mode is the explicit, operator-driven replacement: a separate verified pass - rebalance retracing its own steps - that discovers misplaced local copies and removes only those that the proper owner already has.
 
-> For broader local-storage hygiene, AIS also provides `ais space-cleanup`.  That tool can remove several classes of local garbage, including corrupted metadata files, zero-size objects when requested, extra local copies, misplaced EC artifacts, local mountpath orphans, and verified migrated-away leftovers. Rebalance's cleanup mode is narrower: it is the placement-specific, rebalance-lifecycle mode intended for cleaning up source-side copies left after topology changes and regular data-moving rebalance.
+For broader cleanup, use [`ais storage cleanup`](/docs/cli/storage.md#storage-cleanup)
+(alias `ais space-cleanup`). It also handles old work files, orphaned chunks,
+partial manifests and extra local copies.
 
 ### How cleanup mode operates
 
 Each target walks its local mountpaths and looks for object copies that no longer belong on that target according to the current cluster map. For every local object, AIS recomputes the expected location. If the local target is already the expected owner, the object is skipped.
 
-For a misplaced local copy, AIS contacts the expected owner and requests object properties used to establish identity - size, checksum, version, custom metadata,
-and ETag. Different byte content means a different version: two copies with the same name but divergent metadata are not the same object.
+For a misplaced copy, cleanup snapshots the local object, releases the lock and asks
+the HRW owner to compare object attributes. Before removal it takes the local write
+lock, reloads the object and rechecks the snapshot. Busy or changed objects stay.
 
-The local copy is removed only when AIS can verify that the expected owner holds the same version.
-
-The peer check runs without holding the local object's lock. Before deletion, cleanup takes the write lock, reloads the metadata, and verifies that it still matches the snapshot compared by the peer. If the object changed or is busy, the local copy stays.
-
-In other words, regular rebalance converges placement by moving objects to their proper targets. Cleanup mode converges local storage by removing misplaced copies that are already present at their proper targets.
-
-Cleanup mode is intentionally out-of-band. Regular data-moving rebalance can temporarily create extra local copies while the cluster converges, but tracking every migrated object at runtime would not scale for large clusters and buckets with millions or billions of objects. Cleanup mode therefore performs a separate verified pass: it discovers misplaced local copies from the current on-disk namespace and safely removes only those that are already present at their expected locations.
+See [Safe removal of object copies](#safe-removal-of-object-copies) for the
+conditions under which a peer's reply can still be used.
 
 ### Default behavior is conservative
 
@@ -308,9 +310,9 @@ By default, cleanup mode:
 * removes only local misplaced copies
 * skips objects that already belong on the local target
 * skips EC buckets entirely
-* skips objects with local mirror copies (`mirror.enabled=true`)
+* skips registered mirror replicas encountered on non-HRW mountpaths
 * keeps objects that cannot be verified at their expected location
-* keeps objects whose local metadata differs from the expected owner's metadata
+* keeps copies when the owner's comparison reports a mismatch
 * does not run concurrently with active rebalance or resilver
 
 Cleanup mode is useful after operational workflows such as maintenance, rolling upgrades, or recovery procedures where misplaced local copies may remain and an administrator wants to reclaim local capacity without running a full data-moving rebalance.
@@ -319,13 +321,96 @@ Cleanup mode can be bucket-scoped and prefix-scoped, similarly to administrative
 
 ### Batched peer verification
 
-Starting with v5.2, both rebalance cleanup and [space cleanup](/space/README.md) group misplaced copies by owner and verify them with head-batch requests: up to 64 objects per request by default, with multiple requests in flight. This replaces one HEAD request per object. When a peer does not support head-batch, the sender falls back to individual HEAD requests for that batch.
+Starting with v5.2, both rebalance cleanup and [space cleanup](/docs/cli/storage.md#storage-cleanup) group misplaced copies by owner and verify them with head-batch requests: up to 64 objects per request by default, with multiple requests in flight. This replaces one HEAD request per object. When a peer does not support head-batch, the sender falls back to individual HEAD requests for that batch.
 
 The default removal policy is unchanged: missing, divergent, busy, and unanswered copies remain on disk. Rebalance cleanup's explicit `--force` permits removal of a divergent copy only after confirming that the owner has an object under that identity; see [Forced cleanup](#forced-cleanup). Space cleanup's `--keep-misplaced` retains misplaced copies even when the owner confirms them.
 
 A peer under critical memory or CPU load returns HTTP 429, and those local copies stay for a later run. At critical load on the sender, capacity determines the policy: above `space.highwm`, the sender waits and throttles; at or below it, full batches may be dropped, leaving their copies for a later run. A change in the target set also stops verification against the old target set.
 
 The head-batch request size is separate from `space.batch_size`, which controls batches of local removals during space cleanup.
+
+### Safe removal of object copies
+
+**Never remove the last usable copy.** Both rebalance cleanup and storage cleanup
+must identify the copy that will remain. If a check is inconclusive, keep the
+candidate for a later run, even when space is tight.
+
+The table describes the conditions for safe duplicate removal. Neither job verifies
+all of them today: see the limits of peer verification below and, for storage cleanup,
+its [known gaps](/space/README.md#known-gaps). Costs are per candidate unless stated
+otherwise and exclude the initial walk and removal. A single metadata load can satisfy
+several checks.
+
+| Concurrent operation or failure | Required before removal | Cost |
+| --- | --- | --- |
+| Job aborted or superseded | Discard pending removals from the old run. | One abort check per candidate |
+| Bucket deleted and re-created | Match the original bucket ID and logical object name. Resolve shortened filenames first. | Bucket lookup and name comparison |
+| Membership, weights or bucket policy changed | The [placement decision](#storage-cleanup-during-rebalance) must remain valid through removal. Discard stale replies. | O(1) for unchanged Smap and bucket metadata versions, O(targets) to recompute HRW |
+| Owner busy, unreachable or missing the object | Require a positive reply from the owner. Release the local lock during peer I/O. | One request per batch (up to 64 objects by default), one HEAD per object on fallback |
+| Concurrent PUT or metadata update | Preserve content, version and user metadata. Keep divergent copies by default. | O(metadata size) to compare stored attributes |
+| Metadata awaiting writeback | Preserve dirty in-memory metadata. A missing on-disk attribute alone cannot establish that a copy is invalid. | Local metadata cache lookup |
+| Incomplete chunked object on the owner | Require a guarantee that all chunks are present at their recorded sizes. The first chunk alone is insufficient. | O(1) if finalizing the object guarantees completeness and subsequent operations preserve it, otherwise O(chunks) metadata checks |
+| Multipart upload replacing the object | Remove only files belonging to the verified completed object. Preserve the replacement upload. | One manifest read and O(chunks) work for the completed object |
+| Resilver or mirror update | For a local extra copy, verify the main object on its current HRW mountpath and exclude registered replicas. | Local metadata load and replica lookup |
+| Local overwrite or path reuse | Take the object write lock, reload and compare with the snapshot. Skip busy or changed objects. Hold the lock through removal. | One nonblocking lock attempt and one local metadata load if acquired |
+
+**Limits of peer verification.** The head-batch comparison uses selected
+attributes, including available checksums and backend version identifiers.
+It omits native AIS version numbers and arbitrary user metadata. The local
+version check compares the source with its own earlier snapshot. A peer match
+alone cannot establish all the conditions above, including chunk completeness.
+
+In the absence of a mismatch, a trusted checksum or an ETag can suffice on its
+own. Otherwise, `CheckEq` requires two independently counted matches. Equal
+sizes do not count, so equal size and CRC32C alone are insufficient. With no
+comparable attributes (for example, an `ais://` object with `checksum.type=none`
+and no ETag or backend metadata), cleanup keeps the copy by default.
+
+**Cost at scale.** Batching reduces network round trips. The owner still checks
+each candidate. Recomputing payload checksums would require reading every byte
+and is outside the scope of cleanup.
+
+### Storage cleanup during rebalance
+
+Global rebalance typically starts when a target joins or leaves the active set.
+Whatever the trigger, a new data-moving rebalance preempts any running
+rebalance, including one in cleanup mode. The old run must discard its pending
+removals and release its run slot before the new one proceeds.
+
+Rebalance cleanup removes a copy as soon as it processes the owner's reply. For batched
+replies, it first rechecks that the job is not aborted and the target set is the same.
+
+A separate `ais storage cleanup` job queues confirmed copies and removes them later,
+up to `space.batch_size` at a time. By default, AIS refuses to start it administratively
+while rebalance or resilver is running. A rebalance can, however, start during storage
+cleanup. A target under space pressure can also start cleanup automatically during
+rebalance.
+
+**Why the order matters.** Consider two targets with identical copies.
+
+1. B owns the object. A queues its copy for removal after B confirms a match.
+2. B leaves the cluster. A becomes the owner, and rebalance finishes without
+   changing A's copy.
+3. If A acts on B's old reply, it may delete the only copy left in the cluster.
+
+Both targets can also stay online. If a [change in placement weights](/docs/placement.md#setting-weights)
+makes A the owner, B may reclaim its copy after verifying A's. Acting on B's
+earlier reply would then delete the last copy.
+
+Storage cleanup checks for a running rebalance once per batch of peer-confirmed
+copies. Even checking before every removal would miss a rebalance that has
+already finished. A's local metadata still matches its original snapshot.
+
+**Under space pressure.** Aborting the entire walk would also stop cleanup from
+reclaiming old work files just when a target exceeds `space.highwm` or runs out
+of space. The goal is to let cleanup continue work it can verify independently
+and defer any removal for which it cannot establish [safe placement](#safe-removal-of-object-copies).
+The same safety requirements apply at every watermark.
+
+For a planned placement change, finish storage cleanup first or start it with
+`--keep-misplaced` to retain misplaced copies for a later pass.
+
+> Note: `--keep-misplaced` applies only to the requested cleanup job. Automatically triggered OOS cleanup runs without this flag.
 
 ### Monitoring
 
@@ -344,8 +429,8 @@ For verification counters, use `ais show job rebalance --all` or, for space clea
 |---|---|
 | `hdb-batches` | batch requests sent |
 | `hdb-fellback` | objects verified with individual HEAD requests: single-object groups, or a peer that does not support head-batch |
-| `hdb-peer-busy` | objects in batches whose peer returned HTTP 429 |
-| `hdb-unanswered` | objects whose peer did not answer successfully |
+| `hdb-peer-busy` | objects in batches that the peer rejected with HTTP 429 |
+| `hdb-unanswered` | objects with no successful answer from the peer |
 | `hdb-dropped` | objects not verified because a batch was dropped or the job was aborted |
 | `hdb-smap-changed` | objects not verified because the target set changed |
 | `hdb-throttled` | objects in groups that reached the sender at critical load (then dropped or delayed, depending on `space.highwm`) |
@@ -392,16 +477,14 @@ The `--force` option is valid only with cleanup mode:
 $ ais start rebalance --cleanup --force
 ```
 
-Forced cleanup is advanced usage. To explain what it does, recall the default identity check: cleanup removes a misplaced local copy only when the expected owner reports identical metadata (size, checksum, version, ETag, custom metadata).
+By default, cleanup keeps a misplaced copy when the owner's comparison reports a
+mismatch. For example, a concurrent PUT can leave the two targets with different
+versions of the same object.
 
-When local metadata diverges from the expected owner's metadata, the two copies are not byte-identical - same name, different content. Concretely, this can happen with a raced write, an out-of-band update at the remote backend, or a stale pre-overwrite leftover. By default, cleanup *keeps* such divergent local copies, because removing one of two non-identical copies is data loss for whoever happens to hold the version that gets deleted.
-
-`--force` removes them anyway, treating the HRW owner's copy as authoritative. Use forced cleanup only when you have established that the divergent local copy is the one to discard.
-
-Two things `--force` does **not** do:
-
-* it does not skip the HRW verification step - AIS still confirms the expected owner has *some* copy of the object before removing the local one;
-* it does not override safety windows (such as `dont_cleanup_time`) and does not allow cleanup to run concurrently with active rebalance or resilver.
+`--force` treats the HRW owner's copy as authoritative. Use it only when you have
+established that the divergent local copy is the one to discard. The owner must
+still confirm that it has the object, and the local write lock and snapshot
+recheck still apply.
 
 ## Rebalance vs. resilver
 

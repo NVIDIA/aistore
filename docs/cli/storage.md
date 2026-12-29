@@ -86,6 +86,7 @@ Further references:
 * [Batch operations](/docs/batch.md)
 * [`ais show job`](/docs/cli/job.md)
 * [Space cleanup policies and long-name limits](/space/README.md)
+* [Safe removal of object copies and verification costs](/docs/rebalance.md#safe-removal-of-object-copies)
 * [Batched peer verification and counters](/docs/rebalance.md#batched-peer-verification)
 
 ## Show capacity usage

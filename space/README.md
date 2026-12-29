@@ -64,6 +64,9 @@ In short:
   placement-specific cleanup after maintenance, decommission, scale-out, scale-in, or node return (from maintenance);
 * use `ais space-cleanup` for broader local-storage hygiene and capacity reclamation.
 
+See [Safe removal of object copies](/docs/rebalance.md#safe-removal-of-object-copies)
+for the checks shared with rebalance cleanup, their cost and the limits of peer verification.
+
 ## 3. Cleanup Policies
 
 ### Work Files (`fs.WorkCT`)
@@ -116,6 +119,12 @@ object; missing, divergent, busy, and unanswered copies are kept. `--keep-mispla
 keeps the copies even after successful verification. Other cleanup flags and safety
 windows still apply.
 
+`HdbSame` means the peer matched the attributes checked by `ObjAttrs.CheckEq`.
+`HdbEnt.Unchanged` compares the local object with the snapshot taken before the
+peer check: size, version, checksum, and the custom keys listed in `cmn.CheckEqKeys`.
+Neither check looks at other user metadata, inspects the completed manifest, or opens
+the chunks.
+
 Peer checks do not hold the local object lock. Before deletion, cleanup takes the write
 lock, reloads the metadata, and checks that it is unchanged since the peer comparison.
 Busy or changed objects stay. Local removals are grouped using `space.batch_size`,
@@ -135,6 +144,25 @@ rather than skipped solely by name. See [Long object names](/docs/long_names.md#
 
 ## 4. Implementation Details
 
+### Concurrent rebalance
+
+`ActStoreCleanup` sets `ConflictRebRes` but leaves `AbortByReb` unset.
+The administrative start checks `LimitedCoexistence`. The target's automatic
+cleanup path (`OOS`) calls `runSpaceCleanup` directly.
+
+`peerReply` queues matches in `p.same.ents`. Head-batch checks the target set
+before the callback. Later, `rmSame` checks `rmMisplaced` once per batch and
+`rmUnchanged` checks the local snapshot under the write lock. Neither check
+establishes that the peer still owns the object.
+See [Storage cleanup during rebalance](/docs/rebalance.md#storage-cleanup-during-rebalance).
+
+### Orphan chunks
+
+`visitChunk` loads the completed manifest once per chunk. For an object with N chunks,
+that is O(N²) work. A cached match can be reused to **keep** a chunk even if the match
+has gone stale: at worst, the chunk stays until a later pass. A cached miss alone can
+never justify removing it.
+
 ### Throttling
 
 Space cleanup uses the unified `cmn/load` throttling (`load.Advice`) to avoid I/O and CPU spikes during large scans:
@@ -153,7 +181,44 @@ Relies on filesystem mtimes. Clock changes on the operator may influence cleanup
 - **Encoding Requirements**: `fs.WorkCT` tags, chunk uploadIDs, and chunk numbers must never be empty
 - **Legacy State**: Partial manifests treated as invalid and always removed
 
+### Known gaps
+
+An inconclusive check must keep the content (see
+[Safe removal of object copies](/docs/rebalance.md#safe-removal-of-object-copies)).
+The following cases do not comply yet:
+
+- **Misplaced object, nothing at its HRW mountpath.** `rmLeftovers` removes the misplaced
+  copy when it fails to load the object from the HRW mountpath. That copy may be the only
+  one, for example after adding a mountpath with resilver disabled.
+- **Misplaced copy alongside a valid main object.** When `rmLeftovers` loads the main
+  object, it calls `DelExtraCopies`. If the replica map is empty, the call can remove
+  both the unregistered copy and the main object on its HRW mountpath.
+- **PUT in progress.** Between `RenameFinalize` and `PersistMain`, the new file may
+  have no metadata yet. If it passes the age check, `visitObj` can read it from disk
+  after failing to acquire the read lock and call `RemoveMain` while the writer
+  still holds the write lock.
+- **Chunks, main object not loaded.** `visitChunk` treats any failure to load the main
+  object or its completed manifest as "no completed upload" and removes old chunks.
+- **Chunks during resilver.** Chunk removal does not check for a running or interrupted
+  resilver (`rmMisplaced` does). `OOS` can start cleanup while resilver is running.
+- **Peer-confirmed copies after a placement change.** See
+  [Invalidate stale peer replies](#invalidate-stale-peer-replies).
+
 ## 6. Future Enhancements
+
+### Invalidate stale peer replies
+
+Setting `AbortByReb` would stop the entire walk when a data-moving rebalance
+starts. Under space pressure, consider letting cleanup decide which work can
+safely continue.
+
+- Reuse the HRW decision while the Smap and bucket placement policy remain valid.
+  A proxy-only change need not invalidate the queue.
+- On a placement change, discard affected replies and prevent in-flight checks
+  from repopulating the queue with stale matches. Defer those removals until
+  fresh verification is possible. Continue independent local cleanup.
+- Account for a placement change between the final check and `RemoveObj`.
+  The object write lock alone does not serialize Smap or bucket metadata updates.
 
 ### Generation-Aware EC Cleanup
 Delay removal when conflicting generations exist; prefer newest metadata.
