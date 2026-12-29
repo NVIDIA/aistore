@@ -126,10 +126,10 @@ func (lom *LOM) InitBck(bck *meta.Bck) (err error) {
 // discard loaded metadata, preserving identity, placement, and physical FQN.
 func (lom *LOM) Reset() {
 	// Keep the only md state established by InitBck; its other state is outside md.
-	lom.md = lmeta{
+	lom.md = lmeta{lmetaBase: lmetaBase{
 		uname: lom.md.uname,           // lock/cache identity set by InitBck
 		flags: lom.md.flags & lmflHRW, // placement bit set by InitBck via setHRW(true)
-	}
+	}}
 }
 
 func (lom *LOM) String() string {

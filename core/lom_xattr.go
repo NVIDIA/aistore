@@ -696,11 +696,11 @@ func _pcustom(buf []byte, md cos.StrKVs) ([]byte, error) {
 }
 
 // copy atime _iff_ valid and more recent
-func (md *lmeta) cpAtime(from *lmeta) {
-	if !cos.IsValidAtime(from.Atime) {
+func (md *lmeta) cpAtime(from int64) {
+	if !cos.IsValidAtime(from) {
 		return
 	}
-	if !cos.IsValidAtime(md.Atime) || (md.Atime > 0 && md.Atime < from.Atime) {
-		md.Atime = from.Atime
+	if !cos.IsValidAtime(md.Atime) || (md.Atime > 0 && md.Atime < from) {
+		md.Atime = from
 	}
 }

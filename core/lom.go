@@ -50,13 +50,16 @@ const (
 )
 
 type (
-	lmeta struct { // sizeof = 72
+	lmeta struct {
+		lmetaBase
+		atimefs uint64 // filesystem atime | lomDirtyMask
+	}
+	lmetaBase struct {
 		copies fs.MPI
 		uname  *string
 		cmn.ObjAttrs
-		atimefs uint64 // (high bit `lomDirtyMask` | int64: atime)
-		lid     lomBID // (for bitwise structure, see lombid.go)
-		flags   uint64 // reserve (storage-class, compression/encryption, write-back, etc.)
+		lid   lomBID // (for bitwise structure, see lombid.go)
+		flags uint64 // reserve (storage-class, compression/encryption, write-back, etc.)
 	}
 	LOM struct {
 		mi      *fs.Mountpath
@@ -686,7 +689,7 @@ lookup:
 	// fast path
 	if lmd != nil {
 		hrw := lom.IsHRW()
-		lom.md = *lmd
+		lom.md.loadCached(lmd)
 		lom.md.cloneDirtyMaps()
 		lom.md.setHRW(hrw)
 
@@ -717,9 +720,9 @@ lookup:
 	}
 	if cacheit {
 		debug.AssertFunc(func() bool { return lom.bid() != 0 })
-		lom.md.setlmfl(lmflSharedCustom) // (below)
-		md := lom.md
-		lcache.LoadOrStore(lom.digest, &md) // (in the unlikely case of uname collision - see also Recache)
+		lom.md.setlmfl(lmflSharedCustom)
+		// preserve the existing entry on uname collision (see Recache)
+		lcache.LoadOrStore(lom.digest, lom.md.cacheEntry())
 	}
 	return nil
 }
@@ -748,6 +751,18 @@ func (lom *LOM) _checkBucket() error {
 // lom cache -------------------------------------------------------------
 //
 
+// after a successful warm GET, under rlock; never resurrect an evicted entry
+func (lom *LOM) TouchCache(atime int64) {
+	debug.Assert(atime > 0)
+	_, md := lom.fromCache()
+	if md == nil || md.data.lid.bid() != lom.bid() {
+		return
+	}
+	if prev := md.atime.Load(); prev < atime {
+		md.atime.CAS(prev, atime)
+	}
+}
+
 // store new or refresh existing
 func (lom *LOM) Recache() {
 	debug.AssertFunc(func() bool { return !lom.IsCopy() })
@@ -763,14 +778,14 @@ func (lom *LOM) Recache() {
 		lom.md.setlmfl(lmflSharedCustom) // shares its maps with lcache
 	}
 	if !ok {
-		lcache.Store(lom.digest, &md)
+		lcache.Store(lom.digest, md.cacheEntry())
 		return
 	}
-	lmd := val.(*lmeta)
+	lmd := val.(*lcacheEntry)
 
-	if *lmd.uname == *lom.md.uname {
-		md.cpAtime(lmd)
-		lcache.Swap(lom.digest, &md)
+	if *lmd.data.uname == *lom.md.uname {
+		md.cpAtime(lmd.atime.Load())
+		lcache.Swap(lom.digest, md.cacheEntry())
 	} else {
 		lom._collide(lmd)
 	}
@@ -785,9 +800,9 @@ func (md *lmeta) cloneDirtyMaps() {
 	}
 }
 
-func (lom *LOM) _collide(lmd *lmeta) {
+func (lom *LOM) _collide(lmd *lcacheEntry) {
 	if cmn.Rom.V(4, cos.ModCore) || lom.digest&0xf == 5 {
-		nlog.InfoDepth(1, LcacheCollisionCount, lom.digest, "[", *lmd.uname, "]", *lom.md.uname, lom.Cname())
+		nlog.InfoDepth(1, LcacheCollisionCount, lom.digest, "[", *lmd.data.uname, "]", *lom.md.uname, lom.Cname())
 	}
 	T.StatsUpdater().Inc(LcacheCollisionCount)
 }
@@ -798,11 +813,11 @@ func (lom *LOM) Uncache() {
 	if !ok {
 		return
 	}
-	lmd := md.(*lmeta)
-	if *lmd.uname != *lom.md.uname {
+	lmd := md.(*lcacheEntry)
+	if *lmd.data.uname != *lom.md.uname {
 		lom._collide(lmd)
 	} else {
-		lom.md.cpAtime(lmd)
+		lom.md.cpAtime(lmd.atime.Load())
 	}
 }
 
@@ -822,19 +837,20 @@ func (lom *LOM) UncacheUnless() {
 		return
 	}
 	if !lmd.isDirty() {
-		lom.md.cpAtime(lmd)
-		lcache.CompareAndDelete(lom.digest, lmd) // may've been replaced (and dirty) in the interim
+		atime := lmd.atime.Load()
+		lom.md.cpAtime(atime)
+		lmd.evict(lcache, lom.digest, atime)
 	}
 }
 
 func (lom *LOM) CacheIdx() int     { return lcacheIdx(lom.digest) }
 func (lom *LOM) lcache() *sync.Map { return lom.mi.LomCaches.Get(lom.CacheIdx()) }
 
-func (lom *LOM) fromCache() (lcache *sync.Map, lmd *lmeta) {
+func (lom *LOM) fromCache() (lcache *sync.Map, lmd *lcacheEntry) {
 	lcache = lom.lcache()
 	if md, ok := lcache.Load(lom.digest); ok {
-		lmd = md.(*lmeta)
-		if *lmd.uname != *lom.md.uname {
+		lmd = md.(*lcacheEntry)
+		if *lmd.data.uname != *lom.md.uname {
 			lom._collide(lmd)
 			lmd = nil
 		}

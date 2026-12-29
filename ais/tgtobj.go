@@ -999,10 +999,9 @@ fin:
 	if versionID != "" && !versionMatches(goi.lom.Bck(), goi.lom, versionID) {
 		return http.StatusNotImplemented, errVersionNA(versionID)
 	}
-	var fqn string
-	fqn, ecode, err = goi.txfini(validators)
+	ecode, err = goi.txfini(validators)
 	if err == nil {
-		err = goi.expostfacto(fqn)
+		goi.expostfacto()
 	} else if goi.retry {
 		goi.retry = false
 		if !retried {
@@ -1016,29 +1015,14 @@ fin:
 	return ecode, err
 }
 
-func (goi *getOI) expostfacto(fqn string) error {
-	lom := goi.lom
-
+func (goi *getOI) expostfacto() {
 	// apc.QparamIsGFNRequest: update GFN filter to skip _rebalancing_ this one
 	if goi.dpq.isGFN {
-		bname := cos.UnsafeBptr(lom.UnamePtr())
+		bname := cos.UnsafeBptr(goi.lom.UnamePtr())
 		goi.t.reb.FilterAdd(*bname)
-		return nil
+	} else if !goi.cold && !goi.rget {
+		goi.lom.TouchCache(goi.atime)
 	}
-	if goi.cold || goi.rget { // GFN & cold-GET: must be already loaded w/ atime set
-		return nil
-	}
-	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
-		if !cmn.IsErrObjNought(err) {
-			fs.CleanPathErr(err)
-			goi.isIOErr = true
-			goi.t.FSHC(err, lom.Mountpath(), fqn)
-		}
-		return cmn.ErrGetTxBenign
-	}
-	lom.SetAtimeUnix(goi.atime)
-	lom.Recache()
-	return nil
 }
 
 func (goi *getOI) isStreamingColdGet() bool {
@@ -1435,8 +1419,9 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 	return false
 }
 
-func (goi *getOI) txfini(validators *s3.Validators) (fqn string, ecode int, err error) {
+func (goi *getOI) txfini(validators *s3.Validators) (ecode int, err error) {
 	var (
+		fqn  string
 		lmfh cos.LomReader
 		hrng *htrange
 		dpq  = goi.dpq
@@ -1447,7 +1432,7 @@ func (goi *getOI) txfini(validators *s3.Validators) (fqn string, ecode int, err 
 		if validators == nil {
 			v := s3.GetValidators(lom)
 			if s3ReadConds(goi.w, goi.req, lom, v) {
-				return lom.FQN, 0, nil
+				return 0, nil
 			}
 			validators = &v
 		} else {
@@ -1477,7 +1462,7 @@ func (goi *getOI) txfini(validators *s3.Validators) (fqn string, ecode int, err 
 			ecode = http.StatusInternalServerError
 			err = cmn.NewErrFailedTo(goi.t, "goi-finalize", lom.Cname(), err, ecode)
 		}
-		return fqn, ecode, err
+		return ecode, err
 	}
 
 	whdr := goi.w.Header()
@@ -1501,7 +1486,7 @@ func (goi *getOI) txfini(validators *s3.Validators) (fqn string, ecode int, err 
 	}
 
 	cos.Close(lmfh)
-	return fqn, ecode, err
+	return ecode, err
 }
 
 const (

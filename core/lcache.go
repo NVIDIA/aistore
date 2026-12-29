@@ -22,6 +22,11 @@ import (
 )
 
 type (
+	lcacheEntry struct {
+		data  lmetaBase // reuse ObjAttrs.Atime for atimefs, including the dirty bit
+		atime atomic.Int64
+	}
+
 	// g.lchk
 	lchk struct {
 		last    atomic.Int64
@@ -158,11 +163,11 @@ func (u *rmbcks) walk(caches *cos.MultiHashMap, f func(hkey, value any) bool) bo
 }
 
 func (u *rmbcks) f(hkey, value any) bool {
-	lmd := value.(*lmeta)
-	if lmd.uname == nil {
+	lmd := value.(*lcacheEntry)
+	if lmd.data.uname == nil {
 		return true
 	}
-	b, _ := cmn.ParseUname(*lmd.uname)
+	b, _ := cmn.ParseUname(*lmd.data.uname)
 	for _, rmb := range u.bcks {
 		if !rmb.Eq(&b) {
 			continue
@@ -197,6 +202,27 @@ func (u *rmbcks) shardIdxF(hkey, value any) bool {
 
 func lcacheIdx(digest uint64) int { return int(digest & cos.MultiHashMapMask) }
 
+func (md *lmeta) cacheEntry() *lcacheEntry {
+	entry := &lcacheEntry{data: md.lmetaBase}
+	entry.data.Atime = int64(md.atimefs)
+	entry.atime.Store(md.Atime)
+	return entry
+}
+
+func (md *lmeta) loadCached(entry *lcacheEntry) {
+	md.lmetaBase = entry.data
+	md.atimefs = entry.atimefs()
+	md.Atime = entry.atime.Load()
+}
+
+func (md *lcacheEntry) atimefs() uint64 { return uint64(md.data.Atime) }
+func (md *lcacheEntry) isDirty() bool   { return md.atimefs()&lomDirtyMask != 0 }
+
+// best effort: a GET may still race the final delete
+func (md *lcacheEntry) evict(cache *sync.Map, hkey any, atime int64) bool {
+	return md.atime.Load() == atime && cache.CompareAndDelete(hkey, md)
+}
+
 //
 // term
 //
@@ -228,9 +254,10 @@ func (term *term) do() {
 }
 
 func (term *term) f(hkey, value any) bool {
-	md := value.(*lmeta)
-	if md.isDirty() || md.atimefs != uint64(md.Atime) {
-		_flushCached(term.mi, term.cache, hkey, md)
+	md := value.(*lcacheEntry)
+	atime := md.atime.Load()
+	if md.isDirty() || md.atimefs() != uint64(atime) {
+		_flushCached(term.mi, term.cache, hkey, md, atime)
 	}
 	return true
 }
@@ -254,7 +281,7 @@ func (lchk *lchk) dropClean() {
 
 func _clearCleanLmeta(cache *sync.Map) (n int) {
 	cache.Range(func(key, value any) bool {
-		if !value.(*lmeta).isDirty() {
+		if !value.(*lcacheEntry).isDirty() {
 			if cache.CompareAndDelete(key, value) {
 				n++
 			}
@@ -369,8 +396,9 @@ func (evct *evct) do() {
 func (evct *evct) f(hkey, value any) bool {
 	evct.parent.total.Inc()
 
-	md := value.(*lmeta)
-	mdTime := md.Atime
+	md := value.(*lcacheEntry)
+	atime := md.atime.Load()
+	mdTime := atime
 	if mdTime < 0 {
 		// prefetched, not yet accessed
 		mdTime = -mdTime
@@ -382,13 +410,13 @@ func (evct *evct) f(hkey, value any) bool {
 	}
 
 	// flush
-	if md.isDirty() || md.atimefs != uint64(md.Atime) {
-		if !_flushCached(evct.mi, evct.cache, hkey, md) {
+	if md.isDirty() || md.atimefs() != uint64(atime) {
+		if !_flushCached(evct.mi, evct.cache, hkey, md, atime) {
 			return evct.parent.rc.Load() == 0
 		}
 	}
 
-	if evct.cache.CompareAndDelete(hkey, md) {
+	if md.evict(evct.cache, hkey, atime) {
 		T.StatsUpdater().Inc(LcacheEvictedCount)
 
 		// throttle
@@ -399,12 +427,12 @@ func (evct *evct) f(hkey, value any) bool {
 }
 
 // whether the entry can be evicted
-func _flushCached(mi *fs.Mountpath, cache *sync.Map, hkey any, md *lmeta) bool {
+func _flushCached(mi *fs.Mountpath, cache *sync.Map, hkey any, md *lcacheEntry, atime int64) bool {
 	dirty := md.isDirty()
-	if md.uname == nil {
+	if md.data.uname == nil {
 		return !dirty
 	}
-	lif := LIF{Uname: *md.uname, BID: md.lid.bid()}
+	lif := LIF{Uname: *md.data.uname, BID: md.data.lid.bid()}
 	lom, err := lif.LOM()
 	if err != nil {
 		return !dirty || cmn.IsErrObjDefunct(err)
@@ -423,7 +451,7 @@ func _flushCached(mi *fs.Mountpath, cache *sync.Map, hkey any, md *lmeta) bool {
 	}
 
 	// atime is best effort (not taking lock)
-	mdTime := md.Atime
+	mdTime := atime
 	if mdTime < 0 {
 		mdTime = -mdTime
 	}
@@ -443,7 +471,7 @@ func _flushAtime(lom *LOM, atime time.Time) {
 	tstats.Inc(LcacheFlushColdCount)
 }
 
-func _flushDirty(lom *LOM, cache *sync.Map, hkey any, md *lmeta) bool {
+func _flushDirty(lom *LOM, cache *sync.Map, hkey any, md *lcacheEntry) bool {
 	if !lom.TryLock(true) {
 		return false
 	}
@@ -454,7 +482,7 @@ func _flushDirty(lom *LOM, cache *sync.Map, hkey any, md *lmeta) bool {
 		return false
 	}
 	bprops, present := T.Bowner().Get().Get(lom.Bck())
-	if !present || bprops.BID != md.lid.bid() || bprops.WritePolicy.MD == apc.WriteNever {
+	if !present || bprops.BID != md.data.lid.bid() || bprops.WritePolicy.MD == apc.WriteNever {
 		return false
 	}
 	if mi := lom.Mountpath(); fs.GetAvail()[mi.Path] != mi || mi.IsAnySet(fs.FlagWaitingDD) {
@@ -462,7 +490,7 @@ func _flushDirty(lom *LOM, cache *sync.Map, hkey any, md *lmeta) bool {
 	}
 
 	// pack a private copy without changing the published entry
-	lom.md = *md
+	lom.md.loadCached(md)
 	buf := lom.pack()
 	defer g.smm.Free(buf)
 	if err := lom.SetXattr(buf); err != nil {

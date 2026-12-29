@@ -625,7 +625,7 @@ func lcacheTestWrite(t *testing.T, lom *LOM, data string) {
 	tassert.CheckFatal(t, lom.PersistMain(false /*chunked*/))
 }
 
-func lcacheTestCandidate(t *testing.T, lom *LOM) (*evct, *lmeta) {
+func lcacheTestCandidate(t *testing.T, lom *LOM) (*evct, *lcacheEntry) {
 	t.Helper()
 	cache, md := lom.fromCache()
 	if md == nil {
@@ -659,6 +659,81 @@ func lcacheTestCheckNoXattr(t *testing.T, lom *LOM) {
 	}
 }
 
+func TestLcacheTouch(t *testing.T) {
+	for _, policy := range []apc.WritePolicy{apc.WriteImmediate, apc.WriteDelayed} {
+		t.Run(string(policy), func(t *testing.T) {
+			lom := newLcacheTest(t, policy)
+			lcacheTestWrite(t, lom, "warm GET")
+			e, md := lcacheTestCandidate(t, lom)
+			e.now, e.d = time.Now().Truncate(time.Second), time.Minute
+			want := e.now.UnixNano()
+
+			// HK selected the old entry, then two GETs finished out of order
+			prev := md.atime.Load()
+			lom.Lock(false)
+			lom.TouchCache(want)
+			lom.TouchCache(want - 1)
+			lom.Unlock(false)
+			if lom.AtimeUnix() != prev {
+				t.Fatal("touch changed the private LOM")
+			}
+			if md.evict(e.cache, lom.digest, prev) {
+				t.Fatal("evicted an entry touched during flush")
+			}
+			e.f(lom.digest, md)
+			if cur, _ := e.cache.Load(lom.digest); cur != md {
+				t.Fatal("replaced or evicted a recently accessed entry")
+			}
+			tassert.CheckFatal(t, lom.Load(false, false))
+			if lom.AtimeUnix() != want || md.isDirty() != (policy == apc.WriteDelayed) {
+				t.Fatalf("atime %d, want %d, dirty %t", lom.AtimeUnix(), want, md.isDirty())
+			}
+
+			// once cold, flush the latest atime and evict
+			e.now = e.now.Add(time.Hour)
+			e.f(lom.digest, md)
+			if e.evicted != 1 {
+				t.Fatal("expected eviction")
+			}
+			_, atime, _, err := lom.Fstat(true)
+			tassert.CheckFatal(t, err)
+			if atime != want {
+				t.Fatalf("flushed atime %d, want %d", atime, want)
+			}
+			lom.Lock(false)
+			lom.TouchCache(want + 1)
+			lom.Unlock(false)
+			if _, ok := e.cache.Load(lom.digest); ok {
+				t.Fatal("late GET resurrected an evicted entry")
+			}
+		})
+	}
+}
+
+func TestLcacheTouchPrefetch(t *testing.T) {
+	lom := newLcacheTest(t, apc.WriteDelayed)
+	lcacheTestWrite(t, lom, "prefetched")
+	want := time.Now().UnixNano()
+	lom.Lock(true)
+	lom.SetAtimeUnix(-want)
+	atimefs := uint64(want-1) | lomDirtyMask
+	lom.md.atimefs = atimefs
+	lom.Recache()
+	lom.Unlock(true)
+
+	lom.Lock(false)
+	defer lom.Unlock(false)
+	tassert.CheckFatal(t, lom.Load(false, true))
+	if lom.AtimeUnix() != -want {
+		t.Fatal("lost prefetch atime")
+	}
+	lom.TouchCache(want)
+	tassert.CheckFatal(t, lom.Load(false, true))
+	if lom.AtimeUnix() != want || lom.md.atimefs != atimefs {
+		t.Fatal("first GET must advance atime and preserve filesystem atime and dirty bit")
+	}
+}
+
 func TestLcacheEvictConcurrentRead(t *testing.T) {
 	const (
 		content = "read while evicting"
@@ -669,7 +744,7 @@ func TestLcacheEvictConcurrentRead(t *testing.T) {
 	lcacheTestWrite(t, lom, content)
 	e, old := lcacheTestCandidate(t, lom)
 	want := lcacheTestChecksum(content)
-	oldAtime := old.Atime
+	oldAtime := old.atime.Load()
 
 	readers := make([]LOM, n)
 	for i := range readers {
@@ -700,8 +775,7 @@ func TestLcacheEvictConcurrentRead(t *testing.T) {
 					t.Errorf("load %d: size=%d checksum=%v err=%v", j, reader.Lsize(), reader.Checksum(), err)
 					return
 				}
-				reader.SetAtimeUnix(time.Now().Add(-time.Duration(i%2) * time.Second).UnixNano())
-				reader.Recache()
+				reader.TouchCache(time.Now().Add(-time.Duration(i%2) * time.Second).UnixNano())
 				reader.Unlock(false)
 			}
 		})
@@ -735,8 +809,8 @@ func TestLcacheEvictConcurrentRead(t *testing.T) {
 	if firstEvicted != 1 {
 		t.Fatalf("expected clean eviction while readers held the lock, got %d", firstEvicted)
 	}
-	if old.uname == nil || *old.uname != lom.Uname() || old.Atime != oldAtime ||
-		old.Size != int64(len(content)) || !want.Equal(old.Cksum) {
+	if old.data.uname == nil || *old.data.uname != lom.Uname() || old.atime.Load() != oldAtime ||
+		old.data.Size != int64(len(content)) || !want.Equal(old.data.Cksum) {
 		t.Fatal("eviction changed metadata still held by a reader")
 	}
 	lcacheTestCheckDisk(t, lom, content)
