@@ -1224,7 +1224,7 @@ func (p *proxy) xstop(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
 			return
 		}
 		xargs.Bck.Provider = np
-		if xargs.Bck.IsRemoteAIS() {
+		if xargs.Bck.IsRemoteAIS() && p.remaisVersionFixup() {
 			xargs.Bck.Ns.UUID = p.a2u(xargs.Bck.Ns.UUID)
 		}
 	}

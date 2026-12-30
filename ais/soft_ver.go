@@ -326,7 +326,15 @@ func (p *proxy) publishSoftVersions() error {
 	failed := atomic.NewInt32(-1)
 	msg := p.newAmsgStr("publish node software versions", nil)
 	p.metasyncer.syncWithCount(failed, revsPair{smap, msg}).Wait()
-	if failed.Load() != 0 || nlog.Stopping() || p.owner.smap.get() != smap {
+	cur := p.owner.smap.get()
+	ok := failed.Load() == 0 && !nlog.Stopping()
+	// a rejoin can advance the Smap while metasync retries
+	if ok && cur.Version > smap.Version && cur.isPrimary(p.si) &&
+		cur.UUID == smap.UUID && cur.SoftVersion == smap.SoftVersion {
+		nlog.Infof("%s: software level %s retained in %s (advanced from %s during metasync)", p, cur.SoftVersion, cur, smap)
+		return nil
+	}
+	if !ok || cur != smap {
 		err := fmt.Errorf("%s: software level %s saved locally, distribution unconfirmed for %s - retry", p, smap.SoftVersion, smap)
 		return cmn.NewErrHTTP(nil, err, http.StatusServiceUnavailable)
 	}

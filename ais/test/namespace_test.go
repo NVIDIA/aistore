@@ -313,18 +313,21 @@ func TestPrefetchRemaisAfterProxyRestart(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	ns, err := strconv.ParseInt(uptime, 10, 64)
 	tassert.CheckFatal(t, err)
-	// Avoid alias requests until startup recovery expires to exercise the remote HEAD fallback.
+	// let the former startup recovery window expire before using the alias
 	time.Sleep(time.Minute + time.Second - time.Duration(ns))
 
 	xid, err := api.Prefetch(bp, bck, &apc.PrefetchMsg{ListRange: apc.ListRange{ObjNames: []string{"object"}}})
 	tassert.CheckFatal(t, err)
 	err = api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.EvictPrefetchTimeout})
 	tassert.CheckFatal(t, err)
-	msg := &apc.LsoMsg{}
-	msg.SetFlag(apc.LsCached)
-	listed, err := api.ListObjects(bp, byUUID, msg, api.ListArgs{})
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, len(listed.Entries) == 1 && listed.Entries[0].Name == "object", "prefetch did not cache the object")
+	// cached listing requires local alias resolution
+	for _, bucket := range []cmn.Bck{byUUID, bck} {
+		msg := &apc.LsoMsg{}
+		msg.SetFlag(apc.LsCached | apc.LsBckPresent)
+		listed, err := api.ListObjects(bp, bucket, msg, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(listed.Entries) == 1 && listed.Entries[0].Name == "object", "%s: expected cached object", bucket.Cname(""))
+	}
 	var got bytes.Buffer
 	_, err = api.GetObject(bp, bck, "object", &api.GetArgs{Writer: &got})
 	tassert.CheckFatal(t, err)

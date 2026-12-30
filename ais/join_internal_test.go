@@ -1438,6 +1438,37 @@ func TestSoftVersionAdmin(t *testing.T) {
 		got.Nodes[meta.Tname(plT1)] != "5.3.rc2" || got.Nodes[meta.Tname(plT2)] != "5.2" {
 		t.Fatalf("published: %+v", got)
 	}
+
+	// a concurrent rejoin advances the Smap before metasync returns
+	other := newSnode("p8765432", apc.Proxy)
+	for _, tc := range []struct {
+		name   string
+		failed int32
+		change func(*smapX)
+		want   int
+	}{
+		{"version only", 0, func(*smapX) {}, http.StatusOK},
+		{"failed metasync", 1, func(*smapX) {}, http.StatusServiceUnavailable},
+		{"software level", 0, func(next *smapX) { next.SoftVersion = "" }, http.StatusServiceUnavailable},
+		{"primary", 0, func(next *smapX) { next.addProxy(other); next.Primary = other }, http.StatusServiceUnavailable},
+		{"cluster UUID", 0, func(next *smapX) { next.UUID = "other-uuid" }, http.StatusServiceUnavailable},
+	} {
+		p.owner.smap.put(cur)
+		go func() {
+			req := <-p.metasyncer.workCh
+			next := cur.clone()
+			next.Version++
+			tc.change(next)
+			p.owner.smap.put(next)
+			req.failedCnt.Store(tc.failed)
+			req.wg.Done()
+		}()
+		w := httptest.NewRecorder()
+		p.forceSoftVersion(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("changed %s: got %d, want %d", tc.name, w.Code, tc.want)
+		}
+	}
 }
 
 func TestPublishSoftVersions(t *testing.T) {

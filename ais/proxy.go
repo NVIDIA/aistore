@@ -837,7 +837,7 @@ func (p *proxy) bgetBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.Qu
 		return
 	}
 	qbck.Name = msg.Name
-	if qbck.IsRemoteAIS() {
+	if qbck.IsRemoteAIS() && !qbck.Ns.IsAnyRemote() && p.remaisVersionFixup() {
 		qbck.Ns.UUID = p.a2u(qbck.Ns.UUID)
 	}
 

@@ -1066,6 +1066,192 @@ func TestRemaisRefreshOnce(t *testing.T) {
 	waitRemais(t, p, 2, "http://original")
 }
 
+// restarted proxy: the first target to respond has no remote clusters - keep querying
+func TestRemaisFixupNextTarget(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		first := len(paths) == 1
+		mu.Unlock()
+		writeRemais(w, !first)
+	}))
+	t.Cleanup(srv.Close)
+
+	p := newRestartedRemaisProxy(t, srv, time.Second, "remais")
+	uuid := resolveRemais(p)
+	tassert.Fatalf(t, uuid == "remote", "expected alias to resolve, have %q", uuid)
+	tassert.Fatalf(t, len(paths) == 2 && paths[0] != paths[1], "expected two different targets, have %v", paths)
+}
+
+// all targets are missing the remote cluster: retry, but not upon every request
+func TestRemaisFixupPartial(t *testing.T) {
+	var (
+		calls   atomic.Int32
+		present atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		writeRemais(w, present.Load())
+	}))
+	t.Cleanup(srv.Close)
+
+	p := newRestartedRemaisProxy(t, srv, time.Hour, "remais")
+	uuid := resolveRemais(p)
+	tassert.Fatalf(t, uuid == "remais", "unexpected UUID %q", uuid)
+
+	num := calls.Load()
+	for range 10 {
+		resolveRemais(p)
+	}
+	tassert.Fatalf(t, calls.Load() == num, "expected no calls, have %d", calls.Load()-num)
+
+	present.Store(true)
+	setMaxKeepalive(100 * time.Millisecond)
+	waitResolveRemais(t, p, "remais", "remote")
+}
+
+// each target is missing a different remote cluster: resolve all
+func TestRemaisFixupMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first int32 // number of replies that contain the first remote cluster
+	}{
+		{"same-query", 1},
+		{"next-query", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				a := &meta.RemAis{UUID: "remote", Alias: "remais", URL: "http://original"}
+				if calls.Add(1) > tc.first {
+					a = &meta.RemAis{UUID: "remote2", Alias: "remais2", URL: "http://original2"}
+				}
+				w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+				_ = json.NewEncoder(w).Encode(&meta.RemAisVec{Ver: 2, A: []*meta.RemAis{a}})
+			}))
+			t.Cleanup(srv.Close)
+
+			p := newRestartedRemaisProxy(t, srv, time.Hour, "remais", "remais2")
+			resolveRemais(p)
+			if calls.Load() == tc.first {
+				setMaxKeepalive(100 * time.Millisecond)
+			}
+			waitResolveRemais(t, p, "remais2", "remote2")
+			uuid := p.a2u("remais")
+			tassert.Errorf(t, uuid == "remote", "expected alias to resolve, have %q", uuid)
+		})
+	}
+}
+
+// restarted proxy: concurrent first requests must all resolve
+func TestRemaisFixupConcurrent(t *testing.T) {
+	var (
+		entered, resume = make(chan struct{}), make(chan struct{})
+		once            sync.Once
+		release         = sync.OnceFunc(func() { close(resume) })
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		select {
+		case <-resume:
+		case <-r.Context().Done():
+			return
+		}
+		writeRemais(w, true)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(release)
+
+	p := newRestartedRemaisProxy(t, srv, 5*time.Second, "remais")
+	first, second := make(chan string, 1), make(chan string, 1)
+	go func() { first <- resolveRemais(p) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request to the target")
+	}
+	go func() { second <- resolveRemais(p) }()
+	select {
+	case uuid := <-second:
+		t.Fatalf("expected to wait for the refresh in flight, have %q", uuid)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	for _, ch := range []chan string{first, second} {
+		uuid := <-ch
+		tassert.Errorf(t, uuid == "remote", "expected alias to resolve, have %q", uuid)
+	}
+}
+
+func resolveRemais(p *proxy) string {
+	p.remaisVersionFixup()
+	return p.a2u("remais")
+}
+
+// retry until max-keepalive elapses since the previous attempt
+func waitResolveRemais(t *testing.T, p *proxy, alias, uuid string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		p.remaisVersionFixup()
+		have := p.a2u(alias)
+		if have == uuid {
+			return
+		}
+		tassert.Fatalf(t, time.Now().Before(deadline), "%s: expected %q, have %q", alias, uuid, have)
+	}
+}
+
+func setMaxKeepalive(maxkalive time.Duration) {
+	config := cmn.GCO.BeginUpdate()
+	config.Timeout.MaxKeepalive = cos.Duration(maxkalive)
+	cmn.GCO.CommitUpdate(config)
+	cmn.Rom.Set(&config.ClusterConfig)
+}
+
+func writeRemais(w http.ResponseWriter, present bool) {
+	all := &meta.RemAisVec{Ver: 2, A: []*meta.RemAis{}}
+	if present {
+		all.A = append(all.A, &meta.RemAis{UUID: "remote", Alias: "remais", URL: "http://original"})
+	}
+	w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+	_ = json.NewEncoder(w).Encode(all)
+}
+
+// just restarted, with two targets and configured remote cluster(s)
+func newRestartedRemaisProxy(t *testing.T, srv *httptest.Server, maxkalive time.Duration, aliases ...string) *proxy {
+	t.Helper()
+	p, _ := newRemaisProxy(t, srv)
+	p.startup.cluster.Store(mono.NanoTime())
+
+	smap := p.owner.smap.get()
+	peer := newSnode("t-remais-test2", apc.Target)
+	smap.addTarget(peer)
+	for id, tsi := range smap.Tmap {
+		tsi.ControlNet.URL = srv.URL + "/" + id
+	}
+
+	aisConf := make(cmn.BackendConfAIS, len(aliases))
+	for _, alias := range aliases {
+		aisConf[alias] = []string{"http://" + alias}
+	}
+	config := cmn.GCO.BeginUpdate()
+	prevBackend, prevTimeout := config.Backend, config.Timeout
+	config.Backend = cmn.BackendConf{Conf: map[string]any{apc.AIS: aisConf}}
+	cmn.GCO.CommitUpdate(config)
+	setMaxKeepalive(maxkalive)
+	t.Cleanup(func() {
+		config := cmn.GCO.BeginUpdate()
+		config.Backend, config.Timeout = prevBackend, prevTimeout
+		cmn.GCO.CommitUpdate(config)
+		cmn.Rom.Set(&config.ClusterConfig)
+	})
+	return p
+}
+
 func newRemaisProxy(t *testing.T, srv *httptest.Server) (*proxy, cmn.ClusterConfig) {
 	t.Helper()
 	p := &proxy{}

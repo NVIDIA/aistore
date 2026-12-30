@@ -74,7 +74,7 @@ fi
 
 sleep 1
 
-ais cluster set-primary $pid http://127.0.0.1:8080 --force ##################################
+ais cluster set-primary $pid http://127.0.0.1:8080 --force --yes ##################################
 
 sleep 1
 unset -v AIS_ENDPOINT
