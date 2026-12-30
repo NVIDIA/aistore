@@ -212,3 +212,5 @@ rand.txt 30.49MiB 2
 ^GET.*$
 ^GET.*$
 25
+progress yes
+regular yes

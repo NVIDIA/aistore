@@ -488,6 +488,7 @@ func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.File
 		ObjName:    objName,
 		Reader:     reader,
 		Cksum:      cksum,
+		Size:       uint64(finfo.Size()),
 		SkipVC:     flagIsSet(c, skipVerCksumFlag),
 	}
 	// encode special symbols

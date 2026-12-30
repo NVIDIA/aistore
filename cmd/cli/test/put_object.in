@@ -68,4 +68,13 @@ RES=0 && for d1 in {0..4}; do for d2 in {0..4}; do ais object get ais://$BUCKET_
 
 rm -rf /tmp/rdir // IGNORE
 
-ais bucket rm --yes --ignore-error ais://$BUCKET_1 ais://$BUCKET_2 ais://$BUCKET_3 ais://$BUCKET_4 ais://$BUCKET_5 // IGNORE
+# test single-file put into auto-chunked bucket
+
+ais bucket create ais://$BUCKET_6 --props "chunks.objsize_limit=1MiB chunks.chunk_size=1MiB" // IGNORE
+head -c 2097152 /dev/urandom > $OBJECT.bin
+ais put $OBJECT.bin ais://$BUCKET_6/regular // IGNORE
+ais put $OBJECT.bin ais://$BUCKET_6/progress --progress // IGNORE
+ais ls ais://$BUCKET_6 --props size,chunked | awk 'NR>1 {print $1, $3}'
+rm -f $OBJECT.bin
+
+ais bucket rm --yes --ignore-error ais://$BUCKET_1 ais://$BUCKET_2 ais://$BUCKET_3 ais://$BUCKET_4 ais://$BUCKET_5 ais://$BUCKET_6 // IGNORE
