@@ -686,6 +686,28 @@ func TestUploadPartChecksumBackend(t *testing.T) {
 			tassert.Errorf(t, b.calls.Load()-calls == cos.Ternary(reject, int64(0), 1), "backend received %d parts", b.calls.Load()-calls)
 		})
 	}
+
+	// A rejected replacement must not overwrite the valid part on the backend.
+	for _, tc := range []struct{ name, declared string }{
+		{"short", "4"},
+		{"long", "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := b.calls.Load()
+			url := bp.URL + apc.URLPathS3.Join(b.bck.Name, mpt.ObjName) + "?uploadId=" + id + "&partNumber=1"
+			body := bytes.NewBufferString("3\r\nxyz\r\n0\r\n\r\n")
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, url, body)
+			tassert.CheckFatal(t, err)
+			req.Header.Set(cos.S3HdrContentSHA256, "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+			req.Header.Set(cos.S3HdrDecodedContentLength, tc.declared)
+			api.SetAuxHeaders(req, &bp)
+			resp, err := bp.Client.Do(req)
+			tassert.CheckFatal(t, err)
+			resp.Body.Close()
+			tassert.Fatalf(t, resp.StatusCode == http.StatusBadRequest, "expected HTTP 400, got %d", resp.StatusCode)
+			tassert.Errorf(t, b.calls.Load() == calls, "backend received rejected replacement")
+		})
+	}
 }
 
 func TestUploadPartChecksumHeaders(t *testing.T) {
@@ -724,6 +746,65 @@ func TestUploadPartChecksumHeaders(t *testing.T) {
 			} else {
 				tassert.CheckFatal(t, err)
 			}
+		})
+	}
+}
+
+func TestCompleteMultipartChecksum(t *testing.T) {
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumOneXxh)},
+	}, true)
+
+	parts := [][]byte{generatePartData(1, 64*cos.KiB), generatePartData(2, 1024)}
+	full := bytes.Join(parts, nil)
+	xx, crc := computeXXHash(full), computeCRC32C(full)
+	for _, tc := range []struct {
+		name                   string
+		order                  []int
+		reject, accept, stored *cos.Cksum
+	}{
+		{"ordered", []int{1, 2}, computeXXHash(parts[0]), xx, xx},
+		{"combined-crc32c", []int{1, 2}, computeCRC32C(parts[0]), crc, xx},
+		{"out-of-order", []int{2, 1}, xx, crc, crc},
+		{"crc32c-mismatch", []int{2, 1}, computeCRC32C(parts[0]), crc, crc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mpt := api.MptArgs{BaseParams: bp, Bck: bck, ObjName: tc.name}
+			id, err := api.CreateMultipartUpload(&mpt)
+			tassert.CheckFatal(t, err)
+			t.Cleanup(func() {
+				if id != "" {
+					_ = api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mpt, UploadID: id})
+				}
+			})
+			for _, n := range tc.order {
+				data := parts[n-1]
+				err = api.UploadPart(&api.PutPartArgs{
+					PutArgs:  api.PutArgs{BaseParams: bp, Bck: bck, ObjName: tc.name, Reader: readers.NewBytes(data), Size: uint64(len(data))},
+					UploadID: id, PartNumber: n,
+				})
+				tassert.CheckFatal(t, err)
+			}
+			args := api.CompleteMptArgs{MptArgs: mpt, UploadID: id, PartNumbers: []int{1, 2}, Cksum: tc.reject}
+			err = api.CompleteMultipartUpload(&args)
+			herr := cmn.AsErrHTTP(err)
+			tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest, "expected HTTP 400, got %v", err)
+			_, err = api.HeadObjectV2(bp, bck, tc.name, apc.GetPropsChecksum, api.HeadArgs{})
+			tassert.Fatalf(t, cmn.IsStatusNotFound(err), "expected unpublished object, got %v", err)
+
+			args.Cksum = cos.NewCksum(tc.accept.Ty(), "")
+			err = api.CompleteMultipartUpload(&args)
+			tassert.Fatalf(t, err != nil && cmn.AsErrHTTP(err) == nil, "expected client error for empty checksum, got %v", err)
+
+			args.Cksum = tc.accept
+			tassert.CheckFatal(t, api.CompleteMultipartUpload(&args))
+			id = ""
+			props, err := api.HeadObjectV2(bp, bck, tc.name, apc.GetPropsChecksum, api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, tc.stored.Equal(props.Checksum()), "expected %v, got %v", tc.stored, props.Checksum())
 		})
 	}
 }

@@ -597,6 +597,10 @@ func (p *proxy) relayAction(w http.ResponseWriter, r *http.Request, bck *meta.Bc
 	switch msg.Action {
 	case apc.ActRenameObject, apc.ActCheckLock:
 		timeout = apc.DefaultTimeout
+	case apc.ActMptComplete:
+		if vs, ok := r.Header[apc.HdrObjCksumType]; ok {
+			hdr = http.Header{apc.HdrObjCksumType: vs, apc.HdrObjCksumVal: r.Header[apc.HdrObjCksumVal]}
+		}
 	case apc.ActMptUpload:
 		// native user metadata (see api.MptArgs and target CustomMDFromHeader)
 		if vs, ok := r.Header[apc.HdrObjCustomMD]; ok {

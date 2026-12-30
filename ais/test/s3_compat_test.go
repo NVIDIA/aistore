@@ -2591,6 +2591,84 @@ func checkNoSuchUpload(t *testing.T, op, uploadID string, err error) {
 		"%s [len(upload ID)=%d]: expected HTTP 404, got: %v", op, len(uploadID), err)
 }
 
+func TestS3MultipartCompletionChecksum(t *testing.T) {
+	proxyURL := tools.GetPrimaryURL()
+	bp := tools.BaseAPIParams(proxyURL)
+	bck := cmn.Bck{Name: "test-s3-mpt-cksum-" + trand.String(6), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumOneXxh)},
+	}, true)
+	client := s3.New(s3.Options{
+		HTTPClient: newS3Client(true), Region: env.AwsDefaultRegion(), RetryMaxAttempts: 1,
+		BaseEndpoint: aws.String(proxyURL), UsePathStyle: true, Credentials: getS3Credentials(t),
+		APIOptions: []func(*middleware.Stack) error{func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		}},
+	})
+
+	data := [][]byte{generatePartData(1, 64*cos.KiB), generatePartData(2, 1024)}
+	full := bytes.Join(data, nil)
+	xx, crc := computeXXHash(full), computeCRC32C(full)
+	for _, tc := range []struct {
+		name                   string
+		order                  []int
+		reject, accept, stored *cos.Cksum
+	}{
+		{"ordered", []int{1, 2}, computeXXHash(data[0]), xx, xx},
+		{"combined-crc32c", []int{1, 2}, computeCRC32C(data[0]), crc, xx},
+		{"out-of-order", []int{2, 1}, xx, crc, crc},
+		{"crc32c-mismatch", []int{2, 1}, computeCRC32C(data[0]), crc, crc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(tc.name),
+			})
+			tassert.CheckFatal(t, err)
+			t.Cleanup(func() {
+				if created.UploadId != nil {
+					_, _ = client.AbortMultipartUpload(context.WithoutCancel(t.Context()), &s3.AbortMultipartUploadInput{
+						Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+					})
+				}
+			})
+			parts := make([]types.CompletedPart, len(data))
+			for _, n := range tc.order {
+				num := aws.Int32(int32(n))
+				part, err := client.UploadPart(t.Context(), &s3.UploadPartInput{
+					Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId, PartNumber: num,
+					Body: bytes.NewReader(data[n-1]), ContentLength: aws.Int64(int64(len(data[n-1]))),
+				})
+				tassert.CheckFatal(t, err)
+				parts[n-1] = types.CompletedPart{PartNumber: num, ETag: part.ETag}
+			}
+			input := &s3.CompleteMultipartUploadInput{
+				Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+				MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+			}
+			_, err = client.CompleteMultipartUpload(t.Context(), input, s3ChecksumHeaders(tc.reject))
+			var herr *smithyhttp.ResponseError
+			tassert.Fatalf(t, errors.As(err, &herr) && herr.HTTPStatusCode() == http.StatusBadRequest,
+				"expected HTTP 400, got %v", err)
+			_, err = api.HeadObjectV2(bp, bck, tc.name, apc.GetPropsChecksum, api.HeadArgs{})
+			tassert.Fatalf(t, cmn.IsStatusNotFound(err), "expected unpublished object, got %v", err)
+
+			_, err = client.CompleteMultipartUpload(t.Context(), input, s3ChecksumHeaders(tc.accept))
+			tassert.CheckFatal(t, err)
+			created.UploadId = nil
+			props, err := api.HeadObjectV2(bp, bck, tc.name, apc.GetPropsChecksum, api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, tc.stored.Equal(props.Checksum()), "expected %v, got %v", tc.stored, props.Checksum())
+		})
+	}
+}
+
+func s3ChecksumHeaders(ck *cos.Cksum) func(*s3.Options) {
+	return s3.WithAPIOptions(
+		smithyhttp.SetHeaderValue(apc.HdrObjCksumType, ck.Ty()),
+		smithyhttp.SetHeaderValue(apc.HdrObjCksumVal, ck.Val()),
+	)
+}
+
 func TestS3MultipartUploadObjectBinding(t *testing.T) {
 	var (
 		proxyURL = tools.GetPrimaryURL()

@@ -343,6 +343,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 	_, ecode, err = poi.t.ups.complete(&cargs)
 	if err != nil && !cargs.uploadClosed {
 		if cos.IsErrBadCksum(err) {
+			ecode = http.StatusInternalServerError // match monolithic PUT (poi.write)
 			poi.t.statsT.IncWith(stats.ErrPutCksumCount, poi._vlabs(true /*detailed*/))
 		}
 		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)

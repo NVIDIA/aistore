@@ -494,14 +494,6 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		t.statsT.IncWith(stats.ErrPutCksumCount, xvlabs(lom.Bck()))
 		ecode = http.StatusBadRequest
 	}
-	if rdr != nil {
-		if err == nil {
-			remoteStart := mono.NanoTime()
-			etag, ecode, err = backend.PutMptPart(ctx, lom, rdr, args.req, uploadID, expectedSize, int32(args.partNum))
-			remotePutLatency = mono.SinceNano(remoteStart)
-		}
-		rdr.Free() // not sgl.Free
-	}
 
 	// validate, finalize
 	var (
@@ -518,6 +510,14 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 	if err == nil && expectedSize != rsize {
 		err = fmt.Errorf("%s: part %d: read %d bytes, expected %d", lom.Cname(), args.partNum, expectedSize, rsize)
 		ecode = cos.Ternary(args.req != nil, http.StatusBadRequest, http.StatusInternalServerError)
+	}
+	if rdr != nil {
+		if err == nil {
+			remoteStart := mono.NanoTime()
+			etag, ecode, err = backend.PutMptPart(ctx, lom, rdr, args.req, uploadID, expectedSize, int32(args.partNum))
+			remotePutLatency = mono.SinceNano(remoteStart)
+		}
+		rdr.Free() // not sgl.Free
 	}
 	if err != nil {
 		if ecode == 0 {
@@ -565,23 +565,24 @@ func (args *completeArgs) closedErr(err error) error {
 
 // validate the expected checksum against the one computed separately, if any;
 // otherwise, against the whole-object checksum or (CRC32C only) combined chunk checksums
-func (args *completeArgs) validateCksum(manifest *core.Ufest, whole *cos.Cksum) (err error) {
+func (args *completeArgs) validateCksum(manifest *core.Ufest, whole *cos.Cksum) (int, error) {
 	compt := args.compt
 	if compt == nil {
 		compt = whole
 		if args.expct.Type() == cos.ChecksumCRC32C && whole.Type() != cos.ChecksumCRC32C {
+			var err error
 			if compt, err = manifest.CombineCRC32C(); err != nil {
-				return err
+				return http.StatusInternalServerError, err
 			}
 		}
 	}
 	if compt.Type() != args.expct.Type() {
-		return fmt.Errorf("%s: cannot validate %s: have %s", args.lom.Cname(), args.expct, compt)
+		return http.StatusBadRequest, fmt.Errorf("%s: cannot validate %s: have %s", args.lom.Cname(), args.expct, compt)
 	}
 	if !compt.Equal(args.expct) {
-		return cos.NewErrDataCksum(args.expct, compt, args.lom.Cname())
+		return http.StatusBadRequest, cos.NewErrDataCksum(args.expct, compt, args.lom.Cname())
 	}
-	return nil
+	return 0, nil
 }
 
 func (ups *ups) complete(args *completeArgs) (string, int, error) {
@@ -611,9 +612,9 @@ func (ups *ups) complete(args *completeArgs) (string, int, error) {
 	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
-	if args.expct != nil {
-		if err := args.validateCksum(manifest, cksum); err != nil {
-			return "", http.StatusInternalServerError, err
+	if !cos.NoneC(args.expct) {
+		if ecode, err := args.validateCksum(manifest, cksum); err != nil {
+			return "", ecode, err
 		}
 	}
 

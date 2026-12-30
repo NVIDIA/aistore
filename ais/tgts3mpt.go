@@ -195,6 +195,7 @@ func (t *target) completeMptS3(w http.ResponseWriter, r *http.Request, dpq *dpq,
 		uploadID: uploadID,
 		body:     body,
 		parts:    partList,
+		expct:    cmn.CksumFromHeader(r.Header),
 		isS3:     true,
 	}
 	etag, ecode, err := t.ups.complete(&cargs)

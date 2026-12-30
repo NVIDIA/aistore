@@ -51,6 +51,11 @@ type (
 		MptArgs
 		UploadID    string
 		PartNumbers []int
+
+		// Optional expected whole-object checksum. CRC32C works for any upload.
+		// The bucket checksum requires sequential, in-order parts. Otherwise,
+		// AIS falls back to CRC32C.
+		Cksum *cos.Cksum
 	}
 	// AbortMptArgs contains controls for aborting a multipart upload.
 	AbortMptArgs struct {
@@ -230,6 +235,9 @@ func CompleteMultipartUpload(args *CompleteMptArgs) error {
 	if args == nil {
 		return errors.New("missing complete multipart upload arguments")
 	}
+	if ty, val := args.Cksum.Get(); ty != "" && ty != cos.ChecksumNone && val == "" {
+		return fmt.Errorf(errNilCksumType, ty)
+	}
 	bp := args.BaseParams
 	q := qalloc()
 	q.Set(apc.QparamMptUploadID, args.UploadID)
@@ -246,6 +254,11 @@ func CompleteMultipartUpload(args *CompleteMptArgs) error {
 		reqParams.BaseParams = bp
 		reqParams.Path = apc.URLPathObjects.Join(args.Bck.Name, args.ObjName)
 		reqParams.Body = cos.MustMarshal(apc.ActMsg{Action: apc.ActMptComplete, Value: completeMptUpload})
+		if !cos.NoneC(args.Cksum) {
+			reqParams.Header = make(http.Header, 2)
+			reqParams.Header.Set(apc.HdrObjCksumType, args.Cksum.Ty())
+			reqParams.Header.Set(apc.HdrObjCksumVal, args.Cksum.Val())
+		}
 		reqParams.Query = q
 		reqParams.ctx = args.Context
 	}

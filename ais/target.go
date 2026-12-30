@@ -1346,6 +1346,7 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 			uploadID: uploadID,
 			body:     nil,
 			parts:    mptCompletedParts,
+			expct:    cmn.CksumFromHeader(r.Header),
 			locked:   false,
 		}
 		_, ecode, err = t.ups.complete(&cargs)
