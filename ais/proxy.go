@@ -1430,8 +1430,7 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 		if bckTo.IsEmpty() {
 			bckTo = bckFrom
 		} else {
-			bckToArgs := bctx{p: p, w: w, r: r, bck: bckTo, msg: msg, perms: apc.AcePUT, query: query}
-			bckToArgs.createAIS = false
+			bckToArgs := bckArgs.dstArgs(bckTo)
 			if bckTo, err = bckToArgs.initAndTry(); err != nil {
 				return
 			}
@@ -1446,6 +1445,11 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 		if _, err := archive.Strict(archMsg.Mime, archMsg.ArchName); err != nil {
 			p.writeErr(w, r, err)
 			return
+		}
+		// targets use the destination in both the transaction query and the archive message
+		if !bckTo.Eq(&archMsg.ToBck) {
+			archMsg.ToBck = bckTo.Clone()
+			msg.Value = archMsg
 		}
 		xid, err := p.createArchMultiObj(bckFrom, bckTo, msg)
 		if err == nil {
@@ -1640,7 +1644,7 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			nlog.Infoln("proceeding to copy remote", bckFrom.String())
 		}
 
-		bckTo, ecode, err = p.initBckTo(w, r, query, bckTo)
+		bckTo, ecode, err = bckArgs.initBckTo(bckTo)
 		if err != nil {
 			return
 		}
@@ -1723,7 +1727,7 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			nlog.Warningf("multi-object operation %q within the same bucket %q", msg.Action, bck)
 		}
 		if !eq {
-			bckTo, ecode, err = p.initBckTo(w, r, query, bckTo)
+			bckTo, ecode, err = bckArgs.initBckTo(bckTo)
 			if err != nil {
 				return
 			}
@@ -1857,24 +1861,29 @@ func (p *proxy) initTrySysBck(w http.ResponseWriter, r *http.Request, msg *apc.A
 	return err
 }
 
-// init existing or create remote
-// not calling `initAndTry` - delegating ais:from// props cloning to the separate method
-func (p *proxy) initBckTo(w http.ResponseWriter, r *http.Request, query url.Values, bckTo *meta.Bck) (*meta.Bck, int, error) {
-	bckToArgs := bctx{p: p, w: w, r: r, bck: bckTo, perms: apc.AcePUT, query: query}
+// first touch may forward the entire action; resolving a destination alias
+// must not rewrite the source namespace in the URL query
+func (src *bctx) dstArgs(bckTo *meta.Bck) bctx {
+	return bctx{p: src.p, w: src.w, r: src.r, msg: src.msg, bck: bckTo, perms: apc.AcePUT}
+}
+
+// init existing or add remote; the caller handles cloning the source props for a new AIS bucket
+func (src *bctx) initBckTo(bckTo *meta.Bck) (*meta.Bck, int, error) {
+	bckToArgs := src.dstArgs(bckTo)
 	bckToArgs.createAIS = true
 
 	ecode, err := bckToArgs.init()
 	if err == nil {
-		return bckTo, 0, p.onEC(bckTo) // compare with `initAndTry`
+		return bckTo, 0, src.p.onEC(bckTo) // compare with `initAndTry`
 	}
 
 	if ecode != http.StatusNotFound {
-		p.writeErr(w, r, err, ecode)
+		src.p.writeErr(src.w, src.r, err, ecode)
 		return nil, 0, err
 	}
 
 	// remote bucket: create it (BMD-wise) on the fly
-	if ecode == http.StatusNotFound && bckTo.IsRemote() {
+	if bckTo.IsRemote() {
 		if bckTo, err = bckToArgs.try(); err != nil {
 			return nil, 0, err
 		}

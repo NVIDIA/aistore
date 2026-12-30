@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1765,6 +1766,41 @@ func TestForwardToPrimary(t *testing.T) {
 			"content length %d, transfer encoding %v", got.ContentLength, got.TransferEncoding)
 	})
 
+	t.Run("remote-destination", func(t *testing.T) {
+		const uri = "/v1/buckets/src?provider=ais"
+		bmd := newBucketMD()
+		bmd.add(meta.NewBck("src", apc.AIS, cmn.NsGlobal), &cmn.Bprops{Access: apc.AccessAll})
+		p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+		p.owner.bmd.put(bmd)
+		p.remais.RemAisVec = meta.RemAisVec{Ver: 1, A: []*meta.RemAis{{Alias: "remais", UUID: "remote"}}}
+		for _, tc := range []struct {
+			method, action string
+			handler        http.HandlerFunc
+		}{
+			{http.MethodPost, apc.ActCopyObjects, p.httpbckpost},
+			{http.MethodPut, apc.ActArchive, p.httpbckput},
+		} {
+			value := `"tobck":{"name":"dst","provider":"ais","namespace":{"uuid":"remais"}},"objnames":["obj"]`
+			if tc.action == apc.ActArchive {
+				value += `,"archname":"dst.tar"`
+			}
+			body := `{"action":"` + tc.action + `","value":{` + value + `}}`
+			got = nil
+			r := withReqNet(httptest.NewRequest(tc.method, uri, strings.NewReader(body)), reqNetPub)
+			r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
+			w := httptest.NewRecorder()
+			tc.handler(w, r)
+			tassert.Fatalf(t, got != nil && len(gotBody) > 0, "%s: %d %s, forwarded %q", tc.action, w.Code, w.Body, gotBody)
+			tassert.Errorf(t, got.URL.RequestURI() == uri, "%s: source changed to %s", tc.action, got.URL)
+			var want, msg apc.ActMsg
+			tassert.CheckFatal(t, jsoniter.Unmarshal([]byte(body), &want))
+			tassert.CheckFatal(t, jsoniter.Unmarshal(gotBody, &msg))
+			tassert.Errorf(t, reflect.DeepEqual(msg, want), "unexpected action: %s", gotBody)
+			tassert.Errorf(t, got.ContentLength == int64(len(gotBody)) && len(got.TransferEncoding) == 0,
+				"content length %d, transfer encoding %v", got.ContentLength, got.TransferEncoding)
+		}
+	})
+
 	// chunked action message: decoded and re-sent with its exact (signed) length
 	r := withReqNet(httptest.NewRequest(http.MethodPut, apc.URLPathClu.S, http.NoBody), reqNetPub)
 	r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
@@ -1861,6 +1897,39 @@ func TestProxyCtrlRequiresSender(t *testing.T) {
 		tc.handler(w, r)
 		tassert.Errorf(t, w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), errNotIntraControl.Error()),
 			"%s %s: %d %s", tc.method, tc.path, w.Code, w.Body)
+	}
+}
+
+// first touch of a bucket named only in the batch body, before the primary supports intra-control forwarding
+func TestForwardGetBatch(t *testing.T) {
+	const body = `{"in":[{"objname":"obj","bucket":"new-bucket","provider":"aws"}]}`
+	p, primary, _ := newForwardTest(t)
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	p.owner.bmd.put(newBucketMD())
+	var got []byte
+	p.rproxy.primary.url = primary.PubNet.URL
+	p.rproxy.primary.rp = &httputil.ReverseProxy{
+		Director: func(*http.Request) {},
+		Transport: lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+			var err error
+			got, err = io.ReadAll(r.Body)
+			tassert.CheckFatal(t, err)
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		}),
+	}
+	for _, ver := range []string{"", "5.2"} {
+		primary.SoftVersion = ver
+		for _, chunked := range []bool{false, true} {
+			got = nil
+			r := withReqNet(httptest.NewRequest(http.MethodGet, "/v1/ml/moss", strings.NewReader(body)), reqNetPub)
+			if chunked {
+				r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
+			}
+			w := httptest.NewRecorder()
+			p.httpmlget(w, r)
+			tassert.Errorf(t, w.Code == http.StatusOK && string(got) == body,
+				"primary %q, chunked %t: %d %s, forwarded %q", ver, chunked, w.Code, w.Body, got)
+		}
 	}
 }
 

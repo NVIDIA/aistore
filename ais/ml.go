@@ -158,10 +158,16 @@ func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// initialize and authorize (apc.AceGET) every referenced bucket
+	var restored bool
 	for _, b := range bcks {
 		// skip the path bucket (already initialized and authorized above)
 		if b.Equal(bck, false /*sameID*/, false /*sameBackend*/) {
 			continue
+		}
+		if !restored {
+			// pub-net fallback may forward the entire GET; keep the original framing for the redirect
+			r.Body = cos.NewByteReader(body)
+			restored = true
 		}
 		bckArgs := allocBctx()
 		{
