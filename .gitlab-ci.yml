@@ -1,7 +1,7 @@
 variables:
   MODE: debug # run aistore and tests with debug asserts enabled
   CI_IMAGE: aistorage/gitlab-ci:latest
-  RUNNER_TAG: "ais-ci"
+  RUNNER_TAG: "ais-ci-default"
   SCRIPTS_DIR: "./scripts"
   NUM_TARGET:
     value: "6"
@@ -281,7 +281,6 @@ preview:fern-docs:
 security:sonarqube:
   stage: build
   tags:
-    - $RUNNER_TAG
     - gp-vm
   image:
     name: sonarsource/sonar-scanner-cli:latest
