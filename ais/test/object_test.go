@@ -587,6 +587,46 @@ func TestCopyObject(t *testing.T) {
 		tassert.Errorf(t, status == http.StatusNotFound, "expected status %d, got %d", http.StatusNotFound, status)
 	}
 
+	t.Run("same-target-to-remote", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true})
+		bck := cmn.Bck{Name: "copy-to-" + trand.String(8), Provider: apc.AIS, Ns: cmn.Ns{UUID: tools.RemoteCluster.UUID}}
+		tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+		smap := tools.GetClusterMap(t, proxyURL)
+		smap.InitDigests()
+		owner, err := smap.HrwObjName2T(meta.CloneBck(&bckFrom), objFrom)
+		tassert.CheckFatal(t, err)
+		dst := tools.GenerateObjectNameOnTarget("to-", bck, smap, owner)
+		err = api.CopyObject(baseParams, &api.CopyArgs{
+			FromBck: bckFrom, FromObjName: objFrom, ToBck: bck, ToObjName: dst,
+		})
+		tassert.CheckFatal(t, err)
+
+		// read directly from the remote cluster, bypassing the local cache
+		var actual bytes.Buffer
+		remote := cmn.Bck{Name: bck.Name, Provider: apc.AIS}
+		_, err = api.GetObjectWithValidation(tools.BaseAPIParams(tools.RemoteCluster.URL), remote, dst, &api.GetArgs{Writer: &actual})
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, bytes.Equal(data, actual.Bytes()), "copied content changed")
+	})
+
+	t.Run("to-remote-by-alias", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true})
+		remoteBP := tools.BaseAPIParams(tools.RemoteCluster.URL)
+		remote := cmn.Bck{Name: "copy-alias-" + trand.String(8), Provider: apc.AIS}
+		tools.CreateBucket(t, tools.RemoteCluster.URL, remote, nil, true /*cleanup*/)
+		bck := cmn.Bck{Name: remote.Name, Provider: apc.AIS, Ns: cmn.Ns{UUID: tools.RemoteCluster.Alias}}
+		t.Cleanup(func() { tools.EvictRemoteBucket(t, proxyURL, bck, false /*keepMD*/) })
+		err := api.CopyObject(baseParams, &api.CopyArgs{
+			FromBck: bckFrom, FromObjName: objFrom, ToBck: bck, ToObjName: objFrom,
+		})
+		tassert.CheckFatal(t, err)
+
+		var actual bytes.Buffer
+		_, err = api.GetObjectWithValidation(remoteBP, remote, objFrom, &api.GetArgs{Writer: &actual})
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, bytes.Equal(data, actual.Bytes()), "copied content changed")
+	})
+
 	t.Run("remote-noop-check", func(t *testing.T) {
 		tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true})
 		bck := cmn.Bck{Name: "copy-head-" + trand.String(8), Provider: apc.AIS, Ns: cmn.Ns{UUID: tools.RemoteCluster.UUID}}

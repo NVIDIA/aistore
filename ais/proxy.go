@@ -1005,8 +1005,8 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 		}
 	}
 	// single-object copy or transform reads the source (cf. target: objto takes precedence)
-	objto := apireq.dpq.sys.objto
-	if objto != "" {
+	unameTo := apireq.dpq.sys.objto
+	if unameTo != "" {
 		perms = apc.AceGET
 	}
 
@@ -1026,8 +1026,8 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 		return
 	}
 	vlabs[stats.VlabBucket] = bck.Cname("")
-	if objto != "" {
-		if err := p.initObjto(w, r, objto); err != nil {
+	if unameTo != "" {
+		if unameTo, err = p.initObjto(w, r, unameTo); err != nil {
 			return
 		}
 	}
@@ -1072,7 +1072,7 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 		nlog.Infoln(verb, bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
-	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub, objto)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub, unameTo)
 	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
 
 	// 5. stats
@@ -1081,12 +1081,14 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 
 // validate and authorize the destination of a single-object copy or transform (apc.QparamObjTo)
 // - on error, write the response
-func (p *proxy) initObjto(w http.ResponseWriter, r *http.Request, objto string) error {
-	bckTo, _, err := meta.ParseUname(objto, true /*object name required*/)
+// - update the request if the destination's remote AIS alias gets resolved (compare w/ bctx.setNamespace)
+func (p *proxy) initObjto(w http.ResponseWriter, r *http.Request, unameTo string) (string, error) {
+	bckTo, objName, err := meta.ParseUname(unameTo, true /*object name required*/)
 	if err != nil {
 		p.writeErr(w, r, err)
-		return err
+		return "", err
 	}
+	ns := bckTo.Ns
 	bckArgs := allocBctx()
 	{
 		bckArgs.p = p
@@ -1098,7 +1100,16 @@ func (p *proxy) initObjto(w http.ResponseWriter, r *http.Request, objto string) 
 	}
 	_, err = bckArgs.initAndTry()
 	freeBctx(bckArgs)
-	return err
+	if err != nil {
+		return "", err
+	}
+	if bckTo.Ns != ns {
+		unameTo = string(bckTo.MakeUname(objName))
+		q := r.URL.Query()
+		q.Set(apc.QparamObjTo, unameTo)
+		r.URL.RawQuery = q.Encode()
+	}
+	return unameTo, nil
 }
 
 // +gen:endpoint DELETE /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string]

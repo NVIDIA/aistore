@@ -2288,6 +2288,12 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 		return xs.CoiRes{Err: err}
 	}
 	nop, err := coi.isNOP(lom, dst, dm)
+	// same target, local source: write through to the remote destination via putObject
+	// (_regular only copies locally)
+	if coi.GetROC == nil && coi.PutWOC == nil && coi.OWT == cmn.OwtCopy && dst.Bck().IsRemote() {
+		coi.GetROC = core.GetDefaultROC
+		coi.LatestVer, coi.Sync = false, false // no remote source to check
+	}
 	switch {
 	case err != nil && coi.Xact != nil && cmn.IsErrBucketLevel(err):
 		return xs.CoiRes{Err: err}
