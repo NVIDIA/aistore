@@ -1495,6 +1495,140 @@ func TestS3ObjMetadataLocal(t *testing.T) {
 	})
 }
 
+func TestS3DeletePreconditions(t *testing.T) {
+	const oldData, newData = "old-model", "new-model"
+	bp := tools.BaseAPIParams()
+	bck := cmn.Bck{Name: "test-s3-cond-delete-" + trand.String(6), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+	bucketURL := bp.URL + apc.URLPathS3.Join(bck.Name)
+
+	request := func(t *testing.T, method, target, body string, hdr http.Header) (int, string, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body))
+		tassert.CheckFatal(t, err)
+		if hdr != nil {
+			req.Header = hdr.Clone()
+		}
+		api.SetAuxHeaders(req, &bp)
+		resp, err := bp.Client.Do(req)
+		tassert.CheckFatal(t, err)
+		defer resp.Body.Close()
+		buf, err := io.ReadAll(resp.Body)
+		tassert.CheckFatal(t, err)
+		if resp.StatusCode == http.StatusNotImplemented {
+			tassert.Errorf(t, resp.Request.Response == nil, "unexpected redirect for %s %s", method, target)
+		}
+		return resp.StatusCode, resp.Header.Get(cos.HdrETag), string(buf)
+	}
+	put := func(t *testing.T, key, data string) string {
+		t.Helper()
+		status, etag, _ := request(t, http.MethodPut, bucketURL+key, data, nil)
+		tassert.Fatalf(t, status == http.StatusOK && etag != "", "PUT %s: %d, ETag %q", key, status, etag)
+		return etag
+	}
+	replace := func(t *testing.T, key string) string {
+		t.Helper()
+		etag := put(t, key, oldData)
+		tassert.Fatal(t, put(t, key, newData) != etag, "replacement ETag unchanged")
+		return etag
+	}
+	checkRejected := func(t *testing.T, status int, body string) {
+		t.Helper()
+		tassert.Errorf(t, status == http.StatusNotImplemented, "expected 501, got %d: %s", status, body)
+		var s3Err aiss3.Error
+		err := xml.Unmarshal([]byte(body), &s3Err)
+		tassert.Errorf(t, err == nil && s3Err.Code == aiss3.ErrCodeNotImplemented, "unexpected S3 error: %s", body)
+	}
+	checkPresent := func(t *testing.T, key string) {
+		t.Helper()
+		status, _, body := request(t, http.MethodGet, bucketURL+key, "", nil)
+		tassert.Errorf(t, status == http.StatusOK && body == newData, "GET %s: %d, %q", key, status, body)
+	}
+
+	for _, query := range []string{"versionId=999", "%76ersionId=999"} {
+		t.Run("single-"+query, func(t *testing.T) {
+			key := "/single-version"
+			put(t, key, newData)
+			status, _, body := request(t, http.MethodDelete, bucketURL+key+"?"+query, "", nil)
+			checkRejected(t, status, body)
+			checkPresent(t, key)
+		})
+	}
+	t.Run("single-etag", func(t *testing.T) {
+		key := "/single-etag"
+		etag := replace(t, key)
+		status, _, body := request(t, http.MethodDelete, bucketURL+key, "", http.Header{cos.HdrIfMatch: {etag}})
+		checkRejected(t, status, body)
+		checkPresent(t, key)
+	})
+	t.Run("target", func(t *testing.T) {
+		if tools.GetClusterConfig(t).Features.IsSet(feat.S3ReverseProxy) {
+			t.Skip("requires S3 redirect")
+		}
+		const key = "/target"
+		etag := replace(t, key)
+		// Obtain the normal target redirect (including any routing credentials).
+		client := *bp.Client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, bucketURL+key, http.NoBody)
+		tassert.CheckFatal(t, err)
+		api.SetAuxHeaders(req, &bp)
+		resp, err := client.Do(req)
+		tassert.CheckFatal(t, err)
+		resp.Body.Close()
+		tassert.Fatalf(t, resp.StatusCode == http.StatusTemporaryRedirect, "expected redirect, got %d", resp.StatusCode)
+		location, err := resp.Location()
+		tassert.CheckFatal(t, err)
+		status, _, body := request(t, http.MethodDelete, location.String(), "", http.Header{cos.HdrIfMatch: {etag}})
+		checkRejected(t, status, body)
+		checkPresent(t, key)
+	})
+	for _, tc := range []struct {
+		field, value string
+	}{
+		{"VersionId", "999"},
+		{"ETag", ""},
+		{"Size", "0"},
+		{"LastModifiedTime", "2020-01-01T00:00:00Z"},
+	} {
+		field := tc.field
+		t.Run("batch-"+field, func(t *testing.T) {
+			plain, constrained := "/plain-"+field, "/constrained-"+field
+			put(t, plain, newData)
+			value := tc.value
+			if field == "ETag" {
+				value = replace(t, constrained)
+			} else {
+				put(t, constrained, newData)
+			}
+			body := fmt.Sprintf("<Delete><Object><Key>%s</Key></Object><Object><Key>%s</Key><%s>%s</%s></Object></Delete>",
+				plain[1:], constrained[1:], field, value, field)
+			status, _, response := request(t, http.MethodPost, bucketURL+"?delete", body, nil)
+			checkRejected(t, status, response)
+			for range 3 {
+				checkPresent(t, plain)
+				checkPresent(t, constrained)
+				time.Sleep(100 * time.Millisecond)
+			}
+		})
+	}
+
+	t.Run("unconditional-batch", func(t *testing.T) {
+		const key = "/unconditional"
+		put(t, key, newData)
+		status, _, body := request(t, http.MethodPost, bucketURL+"?delete", "<Delete><Object><Key>unconditional</Key></Object></Delete>", nil)
+		tassert.Errorf(t, status == http.StatusOK, "DeleteObjects: %d, %s", status, body)
+		for range 20 {
+			status, _, _ = request(t, http.MethodGet, bucketURL+key, "", nil)
+			if status == http.StatusNotFound {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Errorf("GET after DeleteObjects: %d", status)
+	})
+}
+
 // GET and HEAD with If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since (RFC 9110, section 13.2.2)
 func TestS3ReadConditions(t *testing.T) {
 	const objName = "conditional-read"

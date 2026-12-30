@@ -47,8 +47,12 @@ type (
 		Quiet  bool                `xml:"Quiet"`
 	}
 	DeleteObjectInfo struct {
-		Key     string `xml:"Key"`
-		Version string `xml:"Version"`
+		Key              string  `xml:"Key"`
+		Version          string  `xml:"Version"`
+		VersionID        *string `xml:"VersionId,omitempty"`
+		ETag             *string `xml:"ETag,omitempty"`
+		LastModifiedTime *string `xml:"LastModifiedTime,omitempty"`
+		Size             *string `xml:"Size,omitempty"`
 	}
 )
 

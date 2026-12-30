@@ -505,6 +505,9 @@ func (t *target) delObjS3(w http.ResponseWriter, r *http.Request, items []string
 	if errN != nil {
 		return
 	}
+	if s3.RejectObjDelete(w, r) {
+		return
+	}
 	lom := core.AllocLOM(objName)
 	defer core.FreeLOM(lom)
 	if err := lom.InitBck(bck); err != nil {

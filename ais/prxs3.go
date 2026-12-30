@@ -357,6 +357,9 @@ func (p *proxy) delMultipleObjs(w http.ResponseWriter, r *http.Request, bucket s
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
+	if s3.RejectDeleteConds(w, r) {
+		return
+	}
 	lst := &s3.Delete{}
 	if ecode, err := s3.DecodeBodyXML(r, lst, maxDeleteXMLSize, "multi-object delete body"); err != nil {
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
@@ -374,6 +377,11 @@ func (p *proxy) delMultipleObjs(w http.ResponseWriter, r *http.Request, bucket s
 	for _, obj := range lst.Object {
 		if err := cos.ValidateOname(obj.Key); err != nil {
 			s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+			return
+		}
+		if obj.Version != "" || obj.VersionID != nil || obj.ETag != nil || obj.LastModifiedTime != nil || obj.Size != nil {
+			err := cmn.NewErrUnsupp("DeleteObjects", "versioned or conditional deletion")
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusNotImplemented})
 			return
 		}
 		objNames = append(objNames, obj.Key)
@@ -874,6 +882,16 @@ func (p *proxy) delObjS3(w http.ResponseWriter, r *http.Request, items []string)
 
 	objName, errN := s3.JoinValidateOname(w, r, items)
 	if errN != nil {
+		return
+	}
+
+	dpq := dpqAlloc()
+	defer dpqFree(dpq)
+	if err := dpq.parse(r.URL.RawQuery); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+		return
+	}
+	if !dpq.has(s3.QparamMptUploadID) && s3.RejectObjDelete(w, r) {
 		return
 	}
 
