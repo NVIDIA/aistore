@@ -491,6 +491,9 @@ func genShardsHandler(c *cli.Context) error {
 		return incorrectUsageMsg(c, "missing destination bucket and BASH brace extension template")
 	}
 	if c.NArg() > 1 {
+		if err := errTailArgsContainFlag(c.Args()); err != nil {
+			return err
+		}
 		return incorrectUsageMsg(c, "too many arguments (make sure to use quotation marks to prevent BASH brace expansion)")
 	}
 

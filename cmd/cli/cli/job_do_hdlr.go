@@ -518,17 +518,20 @@ func parseDownloadRequest(c *cli.Context) (*downloadRequest, error) {
 
 	// Validate argument count based on HF flags
 	if hasHFFlags {
-		if c.NArg() != 1 {
-			if c.NArg() > 1 {
-				return nil, fmt.Errorf("when using HuggingFace flags (--hf-model, --hf-dataset), provide only the destination argument - got %d arguments", c.NArg())
+		if c.NArg() > 1 {
+			if err := errTailArgsContainFlag(c.Args()); err != nil {
+				return nil, err
 			}
-			return nil, missingArgumentsError(c, "destination")
+			return nil, fmt.Errorf("when using HuggingFace flags (--hf-model, --hf-dataset), provide only the destination argument - got %d arguments", c.NArg())
 		}
 	} else {
 		if c.NArg() == 1 {
 			return nil, missingArgumentsError(c, "destination")
 		}
 		if c.NArg() > 2 {
+			if err := errTailArgsContainFlag(c.Args()); err != nil {
+				return nil, err
+			}
 			const q = "For range download, enclose source in quotation marks, e.g.: \"gs://imagenet/train-{00..99}.tgz\""
 			s := fmt.Sprintf("too many arguments - expected 2, got %d.\n%s", len(c.Args()), q)
 			return nil, &errUsage{

@@ -190,7 +190,7 @@ func (a *putargs) parse(c *cli.Context, emptyDstOnameOK bool) (err error) {
 		return nil
 	}
 
-	if err := errTailArgsContainFlag(c.Args()[2:]); err != nil {
+	if err := errTailArgsContainFlag(c.Args()); err != nil {
 		return err
 	}
 

@@ -5,3 +5,7 @@ ais job star rebalance --flag1 --flag2 // FAIL "Did you mean: 'ais job start reb
 ais job start rebolance --flag1 v1 --flag2 v2 // FAIL "Did you mean: 'ais job start rebalance --flag1 v1 --flag2 v2'?"
 
 ais blah blah // FAIL: "Try search: 'ais search blah'"
+
+ais cluster set-primary p[abc] -bad // FAIL "unrecognized or misplaced option"
+ais cluster set-primary p[abc] http://localhost:8082 --bad // FAIL "unrecognized or misplaced option"
+ais cluster set-primary p[abc] http://localhost:8082 extra // FAIL "too many arguments"

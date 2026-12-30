@@ -84,7 +84,7 @@ const setPrimaryUsage = "Select a new primary proxy/gateway.\n" +
 	indent1 + "\te.g.:\n" +
 	indent1 + "\torderly handover (no '--force'):\n" +
 	indent1 + "\t- 'ais cluster set-primary p[abc]'\t- transfer primary role to p[abc];\n" +
-	indent1 + "\t- 'ais cluster set-primary p[abc] http://10.0.0.5:51080'\t- same, with direct URL of p[abc];\n" +
+	indent1 + "\t- 'ais cluster set-primary p[abc] http://10.0.0.5:51080 --yes'\t- use the direct URL and skip confirmation;\n" +
 	indent1 + "\tsame-cluster primary change with '--force':\n" +
 	indent1 + "\t- 'ais cluster set-primary p[abc] --force'\t- set p[abc] as primary, still subject to same-cluster validation;\n" +
 	indent1 + "\tcross-cluster force-join ('--force'):\n" +
@@ -114,6 +114,7 @@ var (
 		},
 		cmdPrimary: {
 			forceFlag,
+			yesFlag,
 		},
 		cmdJoin: {
 			roleFlag,
@@ -720,7 +721,7 @@ func setPrimaryHandler(c *cli.Context) error {
 				"  AIS_ENDPOINT=%s ais config cluster rebalance.enabled false",
 				smap.UUID, smap.Primary.ID(), smap.Primary.PubNet.URL, pid, toURL, toURL,
 			)
-			if !confirm(c, "The operation cannot be undone. Proceed?") {
+			if !flagIsSet(c, yesFlag) && !confirm(c, "The operation cannot be undone. Proceed?") {
 				return nil
 			}
 			return psetForce(c, pid, sname, toURL)
@@ -732,6 +733,9 @@ func setPrimaryHandler(c *cli.Context) error {
 		return incorrectUsageMsg(c, "%s is not a proxy", sname)
 	}
 	if force {
+		if !flagIsSet(c, yesFlag) && !confirm(c, "Force "+sname+" to become primary?") {
+			return nil
+		}
 		return psetForce(c, node.ID(), sname, toURL) // same cluster
 	}
 
@@ -745,15 +749,21 @@ func setPrimaryHandler(c *cli.Context) error {
 		return fmt.Errorf("%s is non-electable", sname)
 	}
 
+	if !flagIsSet(c, yesFlag) && !confirm(c, "Make "+sname+" the new primary?") {
+		return nil
+	}
 	if err := api.SetPrimary(apiBP, node.ID(), toURL, false /*force*/); err != nil {
 		return V(err)
 	}
 
-	actionDone(c, sname+" is now a new primary")
+	actionDone(c, sname+" is now the primary")
 	return nil
 }
 
 func parsePrimaryURL(c *cli.Context) (string, error) {
+	if err := errTailArgsContainFlag(c.Args()); err != nil {
+		return "", err
+	}
 	if c.NArg() > 2 {
 		return "", incorrectUsageMsg(c, "too many arguments")
 	}
@@ -784,7 +794,7 @@ func psetForce(c *cli.Context, pid, sname, toURL string) error {
 	if toURL != "" {
 		s = " (at " + toURL + ")"
 	}
-	actionDonef(c, "%s%s is now a new primary (set with force)", sname, s)
+	actionDonef(c, "%s%s is now the primary (set with force)", sname, s)
 	return nil
 }
 

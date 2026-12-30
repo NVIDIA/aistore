@@ -372,7 +372,7 @@ func etlInspectHandler(c *cli.Context) error {
 		return missingArgumentsError(c, c.Command.ArgsUsage)
 	}
 	if c.NArg() > 2 {
-		return incorrectUsageMsg(c, "too many arguments")
+		return incorrectUsageMsg(c, "", c.Args()[2:])
 	}
 	etlNameOrPipeline := c.Args().Get(0)
 	bckFrom, objNameOrTmpl, err := parseBckObjURI(c, c.Args().Get(1), true /*emptyObjnameOK*/)

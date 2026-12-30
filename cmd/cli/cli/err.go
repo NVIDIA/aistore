@@ -325,9 +325,11 @@ func cannotExecuteError(c *cli.Context, err error, bottomMessage string) *errUsa
 }
 
 func incorrectUsageMsg(c *cli.Context, fmtMsg string, args ...any) *errUsage {
-	const dfltMsg = "too many arguments or unrecognized (misplaced?) option '%+v'"
 	if fmtMsg == "" {
-		fmtMsg = dfltMsg
+		if err := errTailArgsContainFlag(c.Args()); err != nil {
+			return _errUsage(c, err.Error())
+		}
+		fmtMsg = "too many arguments: %v"
 	}
 	if len(args) == 0 {
 		debug.AssertFunc(func() bool { return !strings.Contains(fmtMsg, "%") })
