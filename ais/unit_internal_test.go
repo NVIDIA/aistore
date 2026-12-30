@@ -1147,6 +1147,70 @@ func TestRemaisFixupMerge(t *testing.T) {
 	}
 }
 
+// an older complete reply must not hide a missing entry at the cached version
+func TestRemaisFixupMixedVersions(t *testing.T) {
+	for _, stale := range []int32{1, 2} {
+		t.Run(fmt.Sprintf("stale-%d", stale), func(t *testing.T) {
+			var (
+				calls atomic.Int32
+				a     = &meta.RemAis{Alias: "a", UUID: "remote-a"}
+				b     = &meta.RemAis{Alias: "b", UUID: "remote-b"}
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				all := meta.RemAisVec{Ver: 2, A: []*meta.RemAis{b}}
+				if calls.Add(1) == stale {
+					all = meta.RemAisVec{Ver: 1, A: []*meta.RemAis{a, b}}
+				}
+				w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+				_ = json.NewEncoder(w).Encode(all)
+			}))
+			t.Cleanup(srv.Close)
+
+			p := newRestartedRemaisProxy(t, srv, time.Second, "a", "b")
+			p.remais.RemAisVec = meta.RemAisVec{Ver: 2, A: []*meta.RemAis{a}}
+			p.remais.partial.Store(true)
+			p.remaisRefreshOnce(&cmn.GCO.Get().ClusterConfig)
+			tassert.Fatalf(t, p.remais.Ver == 2 && !p.remais.partial.Load() && p.a2u("b") == b.UUID,
+				"expected complete v2, got %+v", p.remais.RemAisVec)
+		})
+	}
+}
+
+// a restarted target may have applied v8 without reaching the remote still known at v7
+func TestRemaisFixupOlderComplete(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		full int32 // first complete reply
+	}{
+		{"complete-first", 1},
+		{"empty-first", 2},
+		{"next-query", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				all := meta.RemAisVec{Ver: 8}
+				if calls.Add(1) == tc.full {
+					all.Ver = 7
+					all.A = []*meta.RemAis{{Alias: "remais", UUID: "remote"}}
+				}
+				w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+				_ = json.NewEncoder(w).Encode(all)
+			}))
+			t.Cleanup(srv.Close)
+
+			p := newRestartedRemaisProxy(t, srv, time.Second, "remais")
+			if tc.full > 2 {
+				resolveRemais(p)
+				p.remais.at.Store(0) // allow the next attempt
+			}
+			uuid := resolveRemais(p)
+			tassert.Fatalf(t, uuid == "remote" && p.remais.Ver == 7 && !p.remais.partial.Load(),
+				"expected complete v7, got %q at v%d", uuid, p.remais.Ver)
+		})
+	}
+}
+
 // restarted proxy: concurrent first requests must all resolve
 func TestRemaisFixupConcurrent(t *testing.T) {
 	var (

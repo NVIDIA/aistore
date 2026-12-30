@@ -26,9 +26,8 @@ import (
 )
 
 // remote AIS clusters (remais):
-// - target: applies attach/detach and other remais-related config changes via ais/backend,
-//   and records the applied config version (see t.remaisConfig)
-// - proxy: keeps local cache, and refreshes it from randomly selected target(s)
+// - target: records the applied config version even if some remotes were offline (see AISbp.Apply)
+// - proxy: checks configured aliases and merges target replies at the same version
 //
 // TODO:
 // * URL change under an existing alias (persistent set-config) skips refresh on every node:
@@ -36,6 +35,7 @@ import (
 //   - once fixed: reverseRemAis (the UUID path) to check cached URL as well
 // * removing (via set-config) the ais backend key leaves proxy caches stale:
 //   - t.remaisConfig installs an empty backend without recording the config version
+// * retry remotes skipped by the target at startup without waiting for a restart or config change
 
 const (
 	remaisRetries    = 7 // max number of attempts (see remaisPoll)
@@ -49,11 +49,10 @@ type (
 		mu      sync.RWMutex
 		in      atomic.Bool
 		partial atomic.Bool  // some of the configured remote clusters are missing
-		at      atomic.Int64 // last attempt to complete partial cache
+		at      atomic.Int64 // last adoption of a newer version or retry of a partial cache
 		want    int64        // newest requested backend config version, protected by mu
 	}
-	// polling context: exponential backoff, from short up to cplane-operation timeout
-	// (remaisRetries attempts add up to about 5x the latter)
+	// exponential backoff capped at cplane-operation, except for the initial startup delay
 	remaisPoll struct {
 		sleep    time.Duration // next sleep
 		maxsleep time.Duration
@@ -198,11 +197,12 @@ func (p *proxy) a2u(aliasOrUUID string) string {
 // a restarted proxy may see its first remote bucket long after startup
 // (cached listings cannot fall back to a remote HEAD)
 func (p *proxy) remaisVersionFixup() bool {
-	// NOTE: benign race (monotonic); TODO: consider atomic.Int64
+	if p.remais.partial.Load() {
+		p._remaisComplete()
+		return true
+	}
+	// TODO: synchronize the unlocked reads of remais.Ver here and in reverseRemAis
 	if p.remais.Ver != 0 {
-		if p.remais.partial.Load() {
-			p._remaisComplete()
-		}
 		return true
 	}
 	var ver int64
@@ -229,7 +229,8 @@ func (p *proxy) remaisVersionFixup() bool {
 
 	nlog.Infoln(p.String(), "remais fixup after restart")
 	p.remaisRefreshOnce(&config.ClusterConfig)
-	p._remaisWait(2 * config.Timeout.MaxKeepalive.D()) // the longest it can take (see remaisQuery)
+	// allow for one _remaisQuery (a background refresh may still be in backoff)
+	p._remaisWait(2 * config.Timeout.MaxKeepalive.D())
 	return true
 }
 
@@ -297,10 +298,11 @@ func (p *proxy) _getRemAisVec(si *meta.Snode, smap *smapX, refresh bool) (*meta.
 	return v, err
 }
 
-// query active targets one at a time, and stop at the first complete reply;
-// otherwise, merge incomplete replies that have the most recent version
-// (start no new call after max-keepalive, hence, 2 * max-keepalive total)
-func (p *proxy) _remaisQuery() (best *meta.RemAisVec, partial bool, err error) {
+// query active targets one at a time
+// - take the first complete reply at or above minVer
+// - otherwise, keep the newest partial reply and merge only at the same version
+// - start no new call after max-keepalive (each call can take another max-keepalive)
+func (p *proxy) _remaisQuery(minVer int64) (best *meta.RemAisVec, partial bool, err error) {
 	var (
 		cnt     int
 		smap    = p.owner.smap.get()
@@ -314,13 +316,13 @@ func (p *proxy) _remaisQuery() (best *meta.RemAisVec, partial bool, err error) {
 		switch {
 		case e != nil:
 			err = e
-		case hasAllRemais(all):
+		case all.Ver >= minVer && hasAllRemais(all):
 			return all, false, nil
 		case best == nil || all.Ver > best.Ver:
 			best = all
 		case all.Ver == best.Ver:
 			mergeRemais(best, all)
-			if hasAllRemais(best) {
+			if best.Ver >= minVer && hasAllRemais(best) {
 				return best, false, nil
 			}
 		}
@@ -406,13 +408,7 @@ func (p *proxy) qcluRemais(w http.ResponseWriter, r *http.Request, what string) 
 // refresh
 //
 
-// refresh local p.remais cache via intra-cluster call(s) to random targets:
-// - remaisRefresh:     upon config change; asynchronous, with retries
-// - remaisRefreshOnce: upon cache miss; synchronous, single attempt
-// NOTE:
-// - best-effort: provides eventual consistency for remote-AIS metadata
-
-// record the requested config version and retry until the cache catches up
+// on config change, record the requested version and retry in the background (see remaisPoll)
 func (p *proxy) remaisRefresh(newConfig *cmn.ClusterConfig) {
 	p.remais.mu.Lock()
 	p.remais.want = max(p.remais.want, newConfig.Version)
@@ -457,7 +453,7 @@ func (p *proxy) _remaisRetry(config *cmn.ClusterConfig) {
 	)
 	poll.init(p, config)
 	for poll.next() {
-		all, partial, err := p._remaisQuery()
+		all, partial, err := p._remaisQuery(max(over, requested))
 		if err != nil {
 			if poll.i > 1 {
 				nlog.Errorf("%s: failed to get remais (%d attempts)", p, poll.left())
@@ -490,7 +486,8 @@ func (p *proxy) _remaisRetry(config *cmn.ClusterConfig) {
 	}
 }
 
-// adopt whatever is newer than the cached version, without waiting for the requested one
+// on a miss or partial cache, try once to advance or complete the cache
+// (the requested config version may still be pending)
 func (p *proxy) remaisRefreshOnce(config *cmn.ClusterConfig) {
 	if !p.remais.in.CAS(false, true) {
 		return
@@ -500,10 +497,12 @@ func (p *proxy) remaisRefreshOnce(config *cmn.ClusterConfig) {
 		over int64
 		was  = p.remais.partial.Load()
 	)
-	all, partial, err := p._remaisQuery()
+	p.remais.mu.RLock()
+	over = p.remais.Ver
+	p.remais.mu.RUnlock()
+	all, partial, err := p._remaisQuery(over)
 	if err == nil {
 		p.remais.mu.Lock()
-		over = p.remais.Ver
 		warn = p._remaisAdopt(all, partial)
 		p.remais.mu.Unlock()
 	}
@@ -526,11 +525,15 @@ func (p *proxy) remaisRefreshOnce(config *cmn.ClusterConfig) {
 	}
 }
 
-// update the cache if `all` is newer; same version: add what's missing (is called under lock);
-// keep old/detached clusters to support access to existing ("cached") buckets,
-// i.e., the ability to resolve remote alias to Ns.UUID (see p.a2u)
+// under lock, replace with a newer version or fill gaps at the same version
+// keep detached clusters for offline alias resolution (see p.a2u)
 func (p *proxy) _remaisAdopt(all *meta.RemAisVec, partial bool) (warn string) {
 	switch {
+	case p.remais.Ver == 0 && partial && len(all.A) == 0:
+		// throttle retries without pinning an empty cache to the target's config version
+		p.remais.at.Store(mono.NanoTime())
+		p.remais.partial.Store(true)
+		return ""
 	case p.remais.Ver > all.Ver:
 		return ""
 	case p.remais.Ver == all.Ver:
