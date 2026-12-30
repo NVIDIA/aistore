@@ -1358,6 +1358,52 @@ func (t *target) receiveConfig(newConfig *globalConfig, msg *actMsgExt, payload 
 	return t.remaisConfig(oldConfig, newConfig, msg)
 }
 
+// apply remais-related config changes, if any
+func (t *target) remaisConfig(oldConfig *cmn.Config, newConfig *globalConfig, msg *actMsgExt) error {
+	if msg.Action == apc.ActAttachRemAis || msg.Action == apc.ActDetachRemAis {
+		return t.attachDetachRemAis(newConfig, msg)
+	}
+
+	if newConfig.Backend.EqualRemAIS(&oldConfig.Backend, t.String()) {
+		return nil
+	}
+	if aisConf := newConfig.Backend.Get(apc.AIS); aisConf != nil {
+		return t.attachDetachRemAis(newConfig, msg)
+	}
+	aisbp := backend.NewAIS(t, t.statsT, false)
+	t.bps[apc.AIS] = aisbp
+	t.rlbps[apc.AIS] = &rlbackend{Backend: aisbp, t: t}
+
+	return nil
+}
+
+// NOTE: apply the entire config: add new and update existing entries (remote clusters)
+func (t *target) attachDetachRemAis(newConfig *globalConfig, msg *actMsgExt) (err error) {
+	var (
+		aisbp   *backend.AISbp
+		aisConf = newConfig.Backend.Get(apc.AIS)
+	)
+	debug.Assert(aisConf != nil)
+	aisbp = t.aisbp()
+	return aisbp.Apply(aisConf, msg.Action, &newConfig.ClusterConfig)
+}
+
+// return in-memory info; when `refresh`, also check connectivity and get remote Smap(s)
+func (t *target) remaisInfo(refresh bool) meta.RemAisVec {
+	aisbp := t.aisbp()
+	if !refresh {
+		return aisbp.GetInfoInternal()
+	}
+	anyConf := cmn.GCO.Get().Backend.Get(apc.AIS)
+	if anyConf == nil {
+		return meta.RemAisVec{}
+	}
+	aisConf, ok := anyConf.(cmn.BackendConfAIS)
+	debug.Assert(ok)
+
+	return aisbp.GetInfo(aisConf)
+}
+
 // POST /v1/metasync
 func (t *target) metasyncPost(w http.ResponseWriter, r *http.Request) {
 	payload := make(msPayload)

@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/aistore/ais/backend"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
@@ -28,40 +27,39 @@ import (
 
 // remote AIS clusters (remais):
 // - target: applies attach/detach and other remais-related config changes via ais/backend,
-//   and records the applied config version
-// - proxy: keeps local cache, and refreshes it from a random target
+//   and records the applied config version (see t.remaisConfig)
+// - proxy: keeps local cache, and refreshes it from randomly selected target(s)
 //
 // TODO:
 // * URL change under an existing alias (persistent set-config) skips refresh on every node:
 //   - EqualRemAIS compares aliases and ignores their URL lists
-//   - t.remaisConfig and the proxy refresh both rely on this check
+//   - once fixed: reverseRemAis (the UUID path) to check cached URL as well
 // * removing (via set-config) the ais backend key leaves proxy caches stale:
-//   - t.remaisConfig installs an empty backend with appliedCfgVer == 0
-//   - proxies wait for the requested version, exhaust retries, and keep the removed clusters
-// * refresh gives up after remaisRetries attempts, with nothing to re-trigger it:
-//   - consider validating cached URL against cluster config in reverseRemAis (the UUID path)
-// * remaisRefreshOnce returns empty-handed when a background refresh is in flight
-// * applied config version does not capture content:
-//   - target skips a remote that is offline at apply time, and still records the version
-//   - proxies query other targets (see remaisQuery) but the target itself won't recover
-//     until the next restart or remais config change
-// * qcluRemais: one failing node fails the entire query; consider partial results
-// * return the current version and/or error
-// * make remais.Ver atomic
+//   - t.remaisConfig installs an empty backend without recording the config version
 
-//
-// proxy ------------------------------------------------------------------------------
-//
+const (
+	remaisRetries    = 7 // max number of attempts (see remaisPoll)
+	remaisMaxTargets = 3 // max number of targets to query per attempt
+)
 
-type remaisCache struct {
-	old []*meta.RemAis // to facilitate a2u resolution (and, therefore, offline access)
-	meta.RemAisVec
-	mu      sync.RWMutex
-	in      atomic.Bool
-	partial atomic.Bool  // some of the configured remote clusters are missing
-	at      atomic.Int64 // last attempt to complete partial cache
-	want    int64        // newest requested backend config version, protected by mu
-}
+type (
+	remaisCache struct {
+		old []*meta.RemAis // to facilitate a2u resolution (and, therefore, offline access)
+		meta.RemAisVec
+		mu      sync.RWMutex
+		in      atomic.Bool
+		partial atomic.Bool  // some of the configured remote clusters are missing
+		at      atomic.Int64 // last attempt to complete partial cache
+		want    int64        // newest requested backend config version, protected by mu
+	}
+	// polling context: exponential backoff, from short up to cplane-operation timeout
+	// (remaisRetries attempts add up to about 5x the latter)
+	remaisPoll struct {
+		sleep    time.Duration // next sleep
+		maxsleep time.Duration
+		i        int // current attempt, 1-based
+	}
+)
 
 //
 // attach, detach
@@ -203,7 +201,7 @@ func (p *proxy) remaisVersionFixup() bool {
 	// NOTE: benign race (monotonic); TODO: consider atomic.Int64
 	if p.remais.Ver != 0 {
 		if p.remais.partial.Load() {
-			p.remaisComplete()
+			p._remaisComplete()
 		}
 		return true
 	}
@@ -231,12 +229,12 @@ func (p *proxy) remaisVersionFixup() bool {
 
 	nlog.Infoln(p.String(), "remais fixup after restart")
 	p.remaisRefreshOnce(&config.ClusterConfig)
-	p.remaisWait(2 * config.Timeout.MaxKeepalive.D()) // the longest it can take (see remaisQuery)
+	p._remaisWait(2 * config.Timeout.MaxKeepalive.D()) // the longest it can take (see remaisQuery)
 	return true
 }
 
 // retry partial cache at most once per max-keepalive
-func (p *proxy) remaisComplete() {
+func (p *proxy) _remaisComplete() {
 	at, now := p.remais.at.Load(), mono.NanoTime()
 	if time.Duration(now-at) < cmn.Rom.MaxKeepalive() || !p.remais.at.CAS(at, now) {
 		return
@@ -245,7 +243,7 @@ func (p *proxy) remaisComplete() {
 }
 
 // wait for a concurrent refresh, if any, to populate the cache
-func (p *proxy) remaisWait(timeout time.Duration) {
+func (p *proxy) _remaisWait(timeout time.Duration) {
 	for total := time.Duration(0); total < timeout && p.remais.in.Load(); total += cos.PollSleepShort {
 		p.remais.mu.RLock()
 		ver := p.remais.Ver
@@ -302,7 +300,7 @@ func (p *proxy) _getRemAisVec(si *meta.Snode, smap *smapX, refresh bool) (*meta.
 // query active targets one at a time, and stop at the first complete reply;
 // otherwise, merge incomplete replies that have the most recent version
 // (start no new call after max-keepalive, hence, 2 * max-keepalive total)
-func (p *proxy) remaisQuery() (best *meta.RemAisVec, partial bool, err error) {
+func (p *proxy) _remaisQuery() (best *meta.RemAisVec, partial bool, err error) {
 	var (
 		cnt     int
 		smap    = p.owner.smap.get()
@@ -422,18 +420,6 @@ func (p *proxy) remaisRefresh(newConfig *cmn.ClusterConfig) {
 	p._remaisRetry(newConfig)
 }
 
-// polling context: exponential backoff, from short up to cplane-operation timeout
-// (remaisRetries attempts add up to about 5x the latter)
-const remaisRetries = 7
-
-const remaisMaxTargets = 3 // max number of targets to query per attempt
-
-type remaisPoll struct {
-	sleep    time.Duration // next sleep
-	maxsleep time.Duration
-	i        int // current attempt, 1-based
-}
-
 func (poll *remaisPoll) init(p *proxy, config *cmn.ClusterConfig) {
 	poll.maxsleep = config.Timeout.CplaneOperation.D()
 	poll.sleep = min(cos.PollSleepMedium, poll.maxsleep)
@@ -471,7 +457,7 @@ func (p *proxy) _remaisRetry(config *cmn.ClusterConfig) {
 	)
 	poll.init(p, config)
 	for poll.next() {
-		all, partial, err := p.remaisQuery()
+		all, partial, err := p._remaisQuery()
 		if err != nil {
 			if poll.i > 1 {
 				nlog.Errorf("%s: failed to get remais (%d attempts)", p, poll.left())
@@ -514,7 +500,7 @@ func (p *proxy) remaisRefreshOnce(config *cmn.ClusterConfig) {
 		over int64
 		was  = p.remais.partial.Load()
 	)
-	all, partial, err := p.remaisQuery()
+	all, partial, err := p._remaisQuery()
 	if err == nil {
 		p.remais.mu.Lock()
 		over = p.remais.Ver
@@ -598,54 +584,4 @@ func (p *proxy) _remaisDone() (ver, want int64) {
 	ver, want = p.remais.Ver, p.remais.want
 	p.remais.mu.RUnlock()
 	return ver, want
-}
-
-//
-// target --------------------------------------------------------------------------------
-//
-
-// apply remais-related config changes, if any
-func (t *target) remaisConfig(oldConfig *cmn.Config, newConfig *globalConfig, msg *actMsgExt) error {
-	if msg.Action == apc.ActAttachRemAis || msg.Action == apc.ActDetachRemAis {
-		return t.attachDetachRemAis(newConfig, msg)
-	}
-
-	if newConfig.Backend.EqualRemAIS(&oldConfig.Backend, t.String()) {
-		return nil
-	}
-	if aisConf := newConfig.Backend.Get(apc.AIS); aisConf != nil {
-		return t.attachDetachRemAis(newConfig, msg)
-	}
-	aisbp := backend.NewAIS(t, t.statsT, false)
-	t.bps[apc.AIS] = aisbp
-	t.rlbps[apc.AIS] = &rlbackend{Backend: aisbp, t: t}
-
-	return nil
-}
-
-// NOTE: apply the entire config: add new and update existing entries (remote clusters)
-func (t *target) attachDetachRemAis(newConfig *globalConfig, msg *actMsgExt) (err error) {
-	var (
-		aisbp   *backend.AISbp
-		aisConf = newConfig.Backend.Get(apc.AIS)
-	)
-	debug.Assert(aisConf != nil)
-	aisbp = t.aisbp()
-	return aisbp.Apply(aisConf, msg.Action, &newConfig.ClusterConfig)
-}
-
-// return in-memory info; when `refresh`, also check connectivity and get remote Smap(s)
-func (t *target) remaisInfo(refresh bool) meta.RemAisVec {
-	aisbp := t.aisbp()
-	if !refresh {
-		return aisbp.GetInfoInternal()
-	}
-	anyConf := cmn.GCO.Get().Backend.Get(apc.AIS)
-	if anyConf == nil {
-		return meta.RemAisVec{}
-	}
-	aisConf, ok := anyConf.(cmn.BackendConfAIS)
-	debug.Assert(ok)
-
-	return aisbp.GetInfo(aisConf)
 }
