@@ -90,6 +90,10 @@ const (
 	// s3 api request headers
 	S3HdrObjSrc = "x-amz-copy-source"
 
+	// conditional delete (canonical, for direct map access)
+	S3HdrIfMatchMtime = "X-Amz-If-Match-Last-Modified-Time"
+	S3HdrIfMatchSize  = "X-Amz-If-Match-Size"
+
 	// https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
 	S3UnsignedPayload  = "UNSIGNED-PAYLOAD"
 	S3HdrContentSHA256 = "x-amz-content-sha256"

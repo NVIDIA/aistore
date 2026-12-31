@@ -7,6 +7,7 @@ package s3
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -121,7 +122,55 @@ func JoinValidateOname(w http.ResponseWriter, r *http.Request, items []string) (
 	return
 }
 
-// reject unsupported object subresources and malformed query keys
+// validate DELETE query before redirecting; return abort = true if aborting multipart upload
+func CheckDeleteQuery(w http.ResponseWriter, r *http.Request, items []string) (abort, ok bool) {
+	raw := r.URL.RawQuery
+	if raw == "" {
+		return false, true
+	}
+	if strings.IndexByte(raw, ';') >= 0 {
+		WriteErr(w, r, ErrInfo{Err: errors.New("invalid semicolon separator in query"), Code: ErrCodeInvalidArgument})
+		return false, false
+	}
+	var version bool
+	for param := range strings.SplitSeq(raw, "&") {
+		key, value, _ := strings.Cut(param, "=")
+		sub, err := url.QueryUnescape(key)
+		if err == nil {
+			value, err = url.QueryUnescape(value)
+		}
+		if err == nil {
+			switch {
+			case sub == QparamVersionID && version, sub == QparamMptUploadID && abort:
+				err = fmt.Errorf("duplicate %s", sub)
+			case sub == QparamVersionID, sub == QparamMptUploadID:
+				err = apc.ValidateOpaqueID(sub, value)
+			}
+		}
+		if err != nil {
+			WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
+			return false, false
+		}
+		if sub == QparamVersionID {
+			version = true // defer 501 until after checking for duplicates
+			continue
+		}
+		if rejectObjSub(w, r, items, key, sub) {
+			return false, false
+		}
+		if sub == QparamMptUploadID {
+			abort = true
+		}
+	}
+	if version {
+		rejectObjSub(w, r, items, QparamVersionID, QparamVersionID)
+		return false, false
+	}
+	return abort, true
+}
+
+// reject unsupported object subresources, version-specific deletes, and malformed query keys;
+// reject escaped keys that are otherwise matched literally (e.g., escaped `uploadId` must not turn abort into delete)
 // (POST ?restore and ?select are rejected by proxy)
 func RejectObjSub(w http.ResponseWriter, r *http.Request, items []string, key string) bool {
 	sub, err := url.QueryUnescape(key)
@@ -129,6 +178,10 @@ func RejectObjSub(w http.ResponseWriter, r *http.Request, items []string, key st
 		WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
 		return true
 	}
+	return rejectObjSub(w, r, items, key, sub)
+}
+
+func rejectObjSub(w http.ResponseWriter, r *http.Request, items []string, key, sub string) bool {
 	switch sub {
 	case QparamACL, QparamAnnotation, QparamAttributes, QparamEncryption, QparamLegalHold,
 		QparamPart, QparamRename, QparamRetention, QparamTagging, QparamTorrent:
@@ -137,8 +190,25 @@ func RejectObjSub(w http.ResponseWriter, r *http.Request, items []string, key st
 			WriteErr(w, r, ErrInfo{Err: err, Status: http.StatusNotImplemented})
 		}
 		return true
+	case QparamVersionID:
+		if r.Method == http.MethodDelete {
+			err := cmn.NewErrUnsupp(r.Method, "object version")
+			WriteErr(w, r, ErrInfo{Err: err, Status: http.StatusNotImplemented})
+			return true
+		}
+		return rejectEscaped(w, r, key, sub)
+	case QparamMptUploadID, QparamMptUploads, QparamMptPartNo:
+		return rejectEscaped(w, r, key, sub)
 	}
 	return false
+}
+
+func rejectEscaped(w http.ResponseWriter, r *http.Request, key, sub string) bool {
+	if key == sub {
+		return false
+	}
+	WriteErr(w, r, ErrInfo{Err: fmt.Errorf("invalid query parameter %q (expecting %q)", key, sub), Code: ErrCodeInvalidArgument})
+	return true
 }
 
 // parse S3 `x-amz-copy-source` header => (bucket, object name, version ID)

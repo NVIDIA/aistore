@@ -82,8 +82,14 @@ func (p *proxy) redurl(r *http.Request, si *meta.Snode, smapVer int64, netIntra,
 		}
 		fallthrough
 	case !sign && special:
-		scheme, host, q := _preparse(nodeURL, r)
+		// keep the original query, same as fast path: re-encoding drops malformed parameters
+		scheme, host := _preparse(nodeURL)
+		q := qAlloc()
 		raw := p.qencode(q, started, sv)
+		qFree(q)
+		if r.URL.RawQuery != "" {
+			raw = r.URL.RawQuery + "&" + raw
+		}
 		u := url.URL{
 			Scheme:   scheme,
 			Host:     host,
@@ -106,7 +112,7 @@ func (p *proxy) redurl(r *http.Request, si *meta.Snode, smapVer int64, netIntra,
 	return out
 }
 
-func _preparse(nodeURL string, r *http.Request) (scheme, host string, q url.Values) {
+func _preparse(nodeURL string) (scheme, host string) {
 	scheme = "http"
 	if strings.HasPrefix(nodeURL, "https://") {
 		scheme = "https"
@@ -114,5 +120,5 @@ func _preparse(nodeURL string, r *http.Request) (scheme, host string, q url.Valu
 	} else {
 		host = strings.TrimPrefix(nodeURL, "http://")
 	}
-	return scheme, host, r.URL.Query()
+	return scheme, host
 }

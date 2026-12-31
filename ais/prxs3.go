@@ -10,6 +10,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,12 +70,30 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// reject before redirecting to a possibly older target
-	if len(apiItems) > 1 && r.URL.RawQuery != "" {
+	if len(apiItems) > 1 && r.URL.RawQuery != "" && r.Method != http.MethodDelete {
+		var (
+			mpt            bool
+			part, uploadID string
+		)
 		for param := range strings.SplitSeq(r.URL.RawQuery, "&") {
-			key, _, _ := strings.Cut(param, "=")
+			key, value, _ := strings.Cut(param, "=")
 			if s3.RejectObjSub(w, r, apiItems, key) {
 				return
 			}
+			if r.Method == http.MethodPut {
+				switch key {
+				case s3.QparamMptPartNo:
+					part, mpt = value, true
+				case s3.QparamMptUploadID:
+					uploadID, mpt = value, true
+				}
+			}
+		}
+		// incomplete UploadPart must never fall through to PutObject
+		if mpt && (part == "" || uploadID == "") {
+			err := errors.New("UploadPart requires both partNumber and uploadId")
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+			return
 		}
 	}
 
@@ -871,6 +890,10 @@ func (p *proxy) delObjS3(w http.ResponseWriter, r *http.Request, items []string)
 		s3.WriteErr(w, r, s3.ErrInfo{Err: errS3BckObj})
 		return
 	}
+	abort, ok := s3.CheckDeleteQuery(w, r, items)
+	if !ok {
+		return
+	}
 	bck := p.initByNameOnly(w, r, items[0] /*bucket*/)
 	if bck == nil {
 		return
@@ -885,13 +908,7 @@ func (p *proxy) delObjS3(w http.ResponseWriter, r *http.Request, items []string)
 		return
 	}
 
-	dpq := dpqAlloc()
-	defer dpqFree(dpq)
-	if err := dpq.parse(r.URL.RawQuery); err != nil {
-		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
-		return
-	}
-	if !dpq.has(s3.QparamMptUploadID) && s3.RejectObjDelete(w, r) {
+	if !abort && s3.RejectDeleteConds(w, r) {
 		return
 	}
 
@@ -1030,7 +1047,12 @@ func (p *proxy) s3Redirect(w http.ResponseWriter, r *http.Request, si *meta.Snod
 	bb.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
 	bb.WriteString("<Error><Code>TemporaryRedirect</Code><Message>Redirect</Message>")
 	bb.WriteString("<Endpoint>")
-	xmlEscAmp(bb, endpoint)
+	if strings.IndexByte(endpoint, '<') >= 0 || strings.IndexByte(endpoint, '>') >= 0 {
+		// (rare) raw angle brackets in the original query; html escapes are valid XML
+		bb.WriteString(html.EscapeString(endpoint))
+	} else {
+		xmlEscAmp(bb, endpoint)
+	}
 	bb.WriteString("</Endpoint>")
 	bb.WriteString("<Bucket>")
 	bb.WriteString(bucket)

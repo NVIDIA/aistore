@@ -7,13 +7,10 @@ package s3
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
-	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
@@ -63,36 +60,11 @@ func HasReadConds(rhdr http.Header) bool {
 		rhdr.Get(cos.HdrIfModifiedSince) != "" || rhdr.Get(cos.HdrIfUnmodifiedSince) != ""
 }
 
-// Reject a version-specific or conditional object deletion before any object IO.
-// Parse decoded query keys too, since dpq only recognizes literal versionId.
-func RejectObjDelete(w http.ResponseWriter, r *http.Request) bool {
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
-		return true
-	}
-	if ids, ok := q[QparamVersionID]; ok {
-		if len(ids) != 1 {
-			err := fmt.Errorf("duplicate %s", QparamVersionID)
-			WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
-			return true
-		}
-		if err := apc.ValidateOpaqueID(QparamVersionID, ids[0]); err != nil {
-			WriteErr(w, r, ErrInfo{Err: err, Code: ErrCodeInvalidArgument})
-			return true
-		}
-		err := cmn.NewErrUnsupp(r.Method, "object version deletion")
-		WriteErr(w, r, ErrInfo{Err: err, Status: http.StatusNotImplemented})
-		return true
-	}
-	return RejectDeleteConds(w, r)
-}
-
-// Reject unsupported delete conditions before any object IO.
+// reject conditional deletes (unsupported)
 func RejectDeleteConds(w http.ResponseWriter, r *http.Request) bool {
 	for _, hdr := range []string{
 		cos.HdrIfMatch, cos.HdrIfNoneMatch, cos.HdrIfModifiedSince, cos.HdrIfUnmodifiedSince,
-		"X-Amz-If-Match-Last-Modified-Time", "X-Amz-If-Match-Size",
+		cos.S3HdrIfMatchMtime, cos.S3HdrIfMatchSize,
 	} {
 		if _, ok := r.Header[hdr]; ok {
 			err := cmn.NewErrUnsupp(r.Method, hdr)

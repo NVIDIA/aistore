@@ -140,8 +140,8 @@ func (dpq *dpq) parse(rawQuery string) error {
 		} else {
 			query = "" // last iter
 		}
-		if k, v, ok := _dpqKeqV(key); ok {
-			key, value = k, v
+		if i := strings.IndexByte(key, '='); i > 0 {
+			key, value = key[:i], key[i+1:]
 		}
 
 		switch key {
@@ -246,13 +246,6 @@ func (dpq *dpq) parse(rawQuery string) error {
 	}
 
 	return nil
-}
-
-func _dpqKeqV(s string) (string, string, bool) {
-	if i := strings.IndexByte(s, '='); i > 0 {
-		return s[:i], s[i+1:], true
-	}
-	return s, "", false
 }
 
 func _unescape(s string) (string, error) {

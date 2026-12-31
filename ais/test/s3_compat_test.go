@@ -1377,6 +1377,22 @@ func TestS3ObjectSubresources(t *testing.T) {
 		return resp.Header.Get(cos.HdrETag), buf
 	}
 
+	for _, query := range []string{
+		"partNumber=1", "uploadId=abc", "partNumber=1;uploadId=abc",
+		"partNumber=1&uploadId=", "partNumber=&uploadId=abc",
+	} {
+		t.Run("incomplete-put/"+query, func(t *testing.T) {
+			const key = "incomplete-put"
+			request(t, http.MethodPut, key, data, http.StatusOK)
+			_, buf := request(t, http.MethodPut, key+"?"+query, "part", http.StatusBadRequest)
+			var s3Err aiss3.Error
+			tassert.CheckFatal(t, xml.Unmarshal(buf, &s3Err))
+			tassert.Errorf(t, s3Err.Code == aiss3.ErrCodeInvalidArgument, "unexpected error: %s", buf)
+			_, buf = request(t, http.MethodGet, key, "", http.StatusOK)
+			tassert.Errorf(t, string(buf) == data, "unexpected object: %q", buf)
+		})
+	}
+
 	t.Run("malformed-key", func(t *testing.T) {
 		const key = "malformed"
 		request(t, http.MethodPut, key, data, http.StatusOK)
@@ -1515,7 +1531,7 @@ func TestS3DeletePreconditions(t *testing.T) {
 		defer resp.Body.Close()
 		buf, err := io.ReadAll(resp.Body)
 		tassert.CheckFatal(t, err)
-		if resp.StatusCode == http.StatusNotImplemented {
+		if resp.StatusCode == http.StatusNotImplemented || (method == http.MethodDelete && resp.StatusCode == http.StatusBadRequest) {
 			tassert.Errorf(t, resp.Request.Response == nil, "unexpected redirect for %s %s", method, target)
 		}
 		return resp.StatusCode, resp.Header.Get(cos.HdrETag), string(buf)
@@ -1554,6 +1570,45 @@ func TestS3DeletePreconditions(t *testing.T) {
 			checkPresent(t, key)
 		})
 	}
+	for _, tc := range []struct{ name, query string }{
+		{"escaped-upload-id", "%75ploadId=999"},
+		{"bad upload id", "uploadId=%zz"}, // space in object name: redirect takes the slower path
+		{"duplicate-upload", "uploadId=1&uploadId=2"},
+		{"bad-separator", "q=1;versionId=999"},
+		{"bad-escape", "x-id=%zz"},
+		{"empty-version", "versionId="},
+		{"duplicate-version", "versionId=1&%76ersionId=2"},
+		{"bad-version", "versionId=%zz"},
+		{"long-version", "versionId=" + strings.Repeat("a", cos.KiB+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "/" + url.PathEscape(tc.name)
+			put(t, key, newData)
+			status, _, body := request(t, http.MethodDelete, bucketURL+key+"?"+tc.query, "", nil)
+			tassert.Errorf(t, status == http.StatusBadRequest, "expected 400, got %d: %s", status, body)
+			checkPresent(t, key)
+		})
+	}
+	t.Run("put-part-bad-upload-id", func(t *testing.T) {
+		key := "/" + url.PathEscape("put part") // (see "bad upload id" above)
+		put(t, key, newData)
+		status, _, body := request(t, http.MethodPut, bucketURL+key+"?partNumber=1&uploadId=%zz", oldData, nil)
+		tassert.Errorf(t, status == http.StatusBadRequest, "expected 400, got %d: %s", status, body)
+		checkPresent(t, key)
+	})
+	t.Run("abort-if-match", func(t *testing.T) {
+		const key = "/abort"
+		put(t, key, newData)
+		status, _, body := request(t, http.MethodPost, bucketURL+key+"?uploads", "", nil)
+		tassert.Fatalf(t, status == http.StatusOK, "initiate: %d: %s", status, body)
+		var result aiss3.InitiateMptUploadResult
+		tassert.CheckFatal(t, xml.Unmarshal([]byte(body), &result))
+		tassert.Fatal(t, result.UploadID != "", "missing upload ID")
+		u := bucketURL + key + "?uploadId=" + url.QueryEscape(result.UploadID)
+		status, _, body = request(t, http.MethodDelete, u, "", http.Header{cos.HdrIfMatch: {"*"}})
+		tassert.Errorf(t, status == http.StatusNoContent, "abort: %d: %s", status, body)
+		checkPresent(t, key)
+	})
 	t.Run("single-etag", func(t *testing.T) {
 		key := "/single-etag"
 		etag := replace(t, key)

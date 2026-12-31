@@ -51,6 +51,7 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
   * [PUT / GET / HEAD](#put--get--head)
   * [Conditional writes](#conditional-writes)
   * [Conditional reads](#conditional-reads)
+  * [Conditional and version-specific deletes](#conditional-and-version-specific-deletes)
   * [Range reads](#range-reads)
   * [Multipart uploads (aws CLI)](#multipart-uploads-with-aws-cli)
   * [Presigned requests](#presigned-s3-requests)
@@ -395,6 +396,13 @@ The object to evaluate:
 A cold GET that requests [blob download](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients) evaluates the conditions against backend HEAD metadata before downloading; when a condition needs a validator that the backend did not return, it falls back to a regular GET. As with any blob download, the request fails with HTTP 409 when the object is being written, and the response is cut short when the remote object changes during the download.
 
 Without these, GET does not consult the remote backend for an object in the cluster: a remote object updated out of band is not seen until the in-cluster copy is updated - see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates).
+
+### Conditional and version-specific deletes
+
+Not supported: AIStore returns HTTP 501 (`NotImplemented`) and does not delete anything.
+
+- DeleteObject: `versionId`, or any of the headers `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `x-amz-if-match-last-modified-time`, `x-amz-if-match-size`;
+- DeleteObjects: the same headers, or any entry with `VersionId`, `ETag`, `LastModifiedTime`, or `Size` - the entire request is rejected.
 
 ### Version IDs on reads
 
