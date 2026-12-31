@@ -95,9 +95,10 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	}))
 	defer rogue.Close()
 
-	// smapvote is intra-control only (target's: cluster members only) - get cluster-wide metadata from the primary
+	// build the fixture via public APIs (smapvote requires a node sender)
 	smap := tools.GetClusterMap(t, tools.GetPrimaryURL())
-	original := getForceJoinCluMeta(t, smap.Primary.ControlNet.URL)
+	bp := tools.BaseAPIParams(smap.Primary.URL(cmn.NetPublic))
+	original := getForceJoinCluMeta(t, bp, smap)
 	attack := &forceJoinCluMeta{}
 	err := jsoniter.Unmarshal(cos.MustMarshal(original), attack)
 	tassert.CheckFatal(t, err)
@@ -114,7 +115,6 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	attack.Config.Auth.ClientAuthRequired = false
 
 	// victim's Smap via primary (reverse): direct target access is denied with request (or client) auth
-	bp := tools.BaseAPIParams(smap.Primary.URL(cmn.NetPublic))
 	t.Cleanup(func() {
 		smap, err := api.GetNodeClusterMap(bp, victim.ID())
 		tassert.CheckFatal(t, err)
@@ -133,18 +133,19 @@ func testForceJoinAttack(t *testing.T, victim *meta.Snode, hdr http.Header) {
 	tassert.Fatalf(t, err != nil, "expected unauthenticated force-join to be rejected by %s", victim.StringEx())
 }
 
-func getForceJoinCluMeta(t *testing.T, nodeURL string) *forceJoinCluMeta {
-	bp := tools.BaseAPIParams(nodeURL)
-	bp.Method = http.MethodGet
-	req := api.AllocRp()
-	req.BaseParams = bp
-	req.Path = apc.URLPathDae.S
-	req.Query = url.Values{apc.QparamWhat: []string{apc.WhatSmapVote}}
-	out := &forceJoinCluMeta{}
-	_, err := req.DoReqAny(out)
-	api.FreeRp(req)
+func getForceJoinCluMeta(t *testing.T, bp api.BaseParams, smap *meta.Smap) *forceJoinCluMeta {
+	t.Helper()
+	bmd, err := api.GetBMD(bp)
 	tassert.CheckFatal(t, err)
-	return out
+	config, err := api.GetClusterConfig(bp)
+	tassert.CheckFatal(t, err)
+	if sig := config.Auth.Signature; sig != nil && !sig.IsRSA() {
+		sig.Key = "" // censored by the API; in CI, nodes get the key from env.AisAuthSecretKey
+	}
+	status, err := api.GetStatsAndStatus(bp, smap.Primary)
+	tassert.CheckFatal(t, err)
+	rmd := &meta.RMD{CluID: smap.UUID, Version: status.Cluster.RMD.Version}
+	return &forceJoinCluMeta{Smap: smap, BMD: bmd, RMD: rmd, Config: config}
 }
 
 func forceJoin(nodeURL string, cm *forceJoinCluMeta, hdr http.Header) error {

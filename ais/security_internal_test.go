@@ -1094,7 +1094,7 @@ func TestRenamedLBIntraTarget(t *testing.T) {
 		}
 		req = req.WithContext(context.WithValue(req.Context(), keyReqNet, net))
 		w := httptest.NewRecorder()
-		p.httpdaeget(w, req)
+		p.httpdaeget(w, req, q)
 		return w.Code
 	}
 
@@ -1899,6 +1899,67 @@ func TestProxyCtrlRequiresSender(t *testing.T) {
 		tassert.Errorf(t, w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), errNotIntraControl.Error()),
 			"%s %s: %d %s", tc.method, tc.path, w.Code, w.Body)
 	}
+}
+
+func TestProxyDaeCtrlGet(t *testing.T) {
+	p := newTestProxy(t, true /*requestAuthConfigured*/)
+	p.owner.config = &configOwner{globalFpath: filepath.Join(t.TempDir(), "config")}
+	p.owner.bmd = newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	p.owner.etl = newEtlMDOwnerPrx(cmn.GCO.Get())
+	p.owner.rmd = newRMDOwner(cmn.GCO.Get())
+	p.startup.cluster.Store(mono.NanoTime())
+	peer := newSnode("p2", apc.Proxy)
+	smap := p.owner.smap.get().clone()
+	smap.UUID = cos.GenUUID()
+	smap.Pmap[peer.ID()] = peer
+	p.owner.smap.put(smap)
+
+	get := func(what, ready string, sender *meta.Snode) *httptest.ResponseRecorder {
+		q := url.Values{apc.QparamWhat: []string{what}}
+		r := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
+		if ready != "" {
+			r.Header.Set(apc.HdrReadyToJoinClu, ready)
+		}
+		if sender != nil {
+			r.Header.Set(apc.HdrSenderID, sender.ID())
+			r.Header.Set(apc.HdrSenderName, sender.Name())
+		}
+		w := httptest.NewRecorder()
+		p.daeCtrlHandler(w, withReqNet(r, reqNetCtrl))
+		return w
+	}
+	for _, what := range append(revPubWhat[:], apc.WhatSmapVote, "", "unknown") {
+		w := get(what, "", nil)
+		tassert.Errorf(t, w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), errNotIntraControl.Error()),
+			"what=%q: %d %s", what, w.Code, w.Body)
+	}
+
+	// only the initial force-join readiness check has no sender
+	w := get(apc.WhatSmap, "true", nil)
+	tassert.Errorf(t, w.Code == http.StatusOK, "ready: %d %s", w.Code, w.Body)
+	w = get(apc.WhatSmap, "false", nil)
+	tassert.Errorf(t, w.Code == http.StatusBadRequest, "not ready: %d", w.Code)
+	w = get(apc.WhatSmap, "", peer)
+	tassert.Errorf(t, w.Code == http.StatusOK, "peer: %d %s", w.Code, w.Body)
+
+	// proxies may be joining, or restarted and not signing yet
+	expireSignVerifyGrace(&p.htrun)
+	p.startup.cluster.Store(1)
+	joining := newSnode("p3", apc.Proxy)
+	target := newSnode("t1", apc.Target)
+	for _, what := range []string{apc.WhatSnode, apc.WhatSmapVote} {
+		w = get(what, "true", nil)
+		tassert.Errorf(t, w.Code == http.StatusBadRequest, "what=%q: %d", what, w.Code)
+		w = get(what, "", target)
+		tassert.Errorf(t, w.Code == http.StatusBadRequest, "what=%q: %d", what, w.Code)
+		for _, sender := range []*meta.Snode{peer, joining} {
+			w = get(what, "", sender)
+			tassert.Errorf(t, w.Code == http.StatusOK && w.Body.Len() > 0, "%s: what=%q: %d %s", sender, what, w.Code, w.Body)
+		}
+	}
+	// all other queries: known senders are subject to the usual signature checks
+	w = get(apc.WhatBMD, "", peer)
+	tassert.Errorf(t, w.Code == http.StatusUnauthorized, "unsigned peer: %d", w.Code)
 }
 
 // first touch of a bucket named only in the batch body, before the primary supports intra-control forwarding

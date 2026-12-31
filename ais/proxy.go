@@ -2824,28 +2824,53 @@ func (p *proxy) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
 
 	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
 
-	// TODO:
-	// also validate intra-control GETs, accounting for primary startup and force-join
-	// (possibly different Smaps)
-	switch {
-	case isPub:
+	if isPub {
 		if err := p.checkAccess(w, r, nil, ace); err != nil {
 			return
 		}
-	case r.Method != http.MethodGet:
-		if !p.ensureIntraControl(w, r, p.owner.smap.get(), false /*onlyPrimary*/) {
+	}
+
+	var query url.Values
+	if r.Method == http.MethodGet {
+		query = r.URL.Query()
+	}
+	if !isPub {
+		if ecode, err := p.checkDaeCtrl(r, query.Get(apc.QparamWhat)); err != nil {
+			p.writeErr(w, r, err, ecode)
 			return
 		}
 	}
 
 	switch r.Method {
 	case http.MethodGet:
-		p.httpdaeget(w, r)
+		p.httpdaeget(w, r, query)
 	case http.MethodPut:
 		p.httpdaeput(w, r)
 	case http.MethodPost:
 		p.httpdaepost(w, r)
 	}
+}
+
+// what is empty for PUT and POST
+func (p *proxy) checkDaeCtrl(r *http.Request, what string) (int, error) {
+	switch what {
+	case apc.WhatSmap:
+		// _getSmapCheckReady calls a raw URL before it knows the destination
+		if cos.GetHdr(r.Header, apc.HdrReadyToJoinClu) == "true" &&
+			cos.GetHdr(r.Header, apc.HdrSenderID) == "" && cos.GetHdr(r.Header, apc.HdrSenderName) == "" {
+			return 0, nil
+		}
+	case apc.WhatSmapVote, apc.WhatSnode:
+		// startup, voting, force-join, node join: do not check signature - the calling proxy may be:
+		// - outside our Smap
+		// - in our Smap but restarted: not signing until cluster-started, or signing with a new key
+		sid, sname, prefix, err := p.parseSenderHdrs(r.Header)
+		if err == nil && prefix != meta.PnamePrefix {
+			err = &errInvIntraControl{si: p.si, sname: sname, sid: sid}
+		}
+		return 0, err
+	}
+	return p.checkIntra(r, p.owner.smap.get(), false /*onlyPrimary*/)
 }
 
 // remove renamed bucket from BMD (the last step of bucket rename)
@@ -2922,11 +2947,8 @@ func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 // Retrieve various cluster and node information based on the 'what' query parameter.
 // Supports multiple types: BMD (bucket metadata), NodeStatsAndStatus, SysInfo, Smap (cluster map), and more.
 // (compare w/ httpcluget)
-func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
-	var (
-		query = r.URL.Query()
-		what  = query.Get(apc.QparamWhat)
-	)
+func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Values) {
+	what := query.Get(apc.QparamWhat)
 	switch what {
 	case apc.WhatBMD:
 		if renamedBucket := query.Get(whatRenamedLB); renamedBucket != "" {
