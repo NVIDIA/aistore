@@ -19,8 +19,16 @@ from aistore.sdk.batch.extractor.archive_stream_extractor import ArchiveStreamEx
 from aistore.sdk.batch.multipart.multipart_decoder import MultipartDecoder
 from aistore.sdk.batch.types import MossIn, MossOut, MossResp
 from aistore.sdk.bucket import Bucket
+from aistore.sdk.namespace import Namespace
 from aistore.sdk.provider import Provider
-from aistore.sdk.const import QPARAM_COLOC
+from aistore.sdk.const import (
+    GB_BCK,
+    GB_IN,
+    GB_PROVIDER,
+    GB_UNAME,
+    QPARAM_COLOC,
+    QPARAM_NAMESPACE,
+)
 from aistore.sdk.enums import Colocation
 from aistore.sdk.errors import AISError, ErrBckNotFound
 from aistore.sdk.obj.object import Object
@@ -209,6 +217,25 @@ class TestBatch(unittest.TestCase):
         batch.add("file1.txt").add("file2.txt").add("file3.txt")
 
         self.assertEqual(len(batch), 3)
+
+    def test_batch_namespace_overrides(self):
+        """The default, an Object and an explicit bucket can select different namespaces."""
+        client = self.mock_request_client
+        default = Bucket("images", client, namespace=Namespace(name="train"))
+        other = Bucket("images", client, namespace=Namespace(name="eval"))
+        batch = Batch(client, bucket=default)
+        batch.add("sample").add(other.object("sample"))
+        batch.add("sample", bck="archive", provider=Provider.AMAZON.value)
+        batch.get(raw=True)
+
+        request = client.request.call_args.kwargs
+        self.assertEqual(request["params"][QPARAM_NAMESPACE], "@#train")
+        first, second, override = request["json"][GB_IN]
+        self.assertEqual(first[GB_UNAME], "ais/@#train/images/")
+        self.assertEqual(second[GB_UNAME], "ais/@#eval/images/")
+        self.assertEqual(override[GB_BCK], "archive")
+        self.assertEqual(override[GB_PROVIDER], Provider.AMAZON.value)
+        self.assertNotIn(GB_UNAME, override)
 
     def test_batch_add_with_bck_provider_override(self):
         """Test that add() accepts a per-call bck/provider for string object

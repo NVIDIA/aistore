@@ -11,6 +11,7 @@ from unittest.mock import patch
 from aistore.sdk.batch.errors import BatchTruncatedError
 from aistore.sdk.errors import AISError
 from aistore.sdk.const import GB_IN, GB_MISSING_FILES_DIR
+from aistore.sdk.namespace import Namespace
 
 from tests.integration import REMOTE_SET
 from tests.integration.sdk.parallel_test_base import ParallelTestBase
@@ -19,6 +20,31 @@ from tests.utils import case_matrix
 
 class TestBatch(ParallelTestBase):  # pylint: disable=too-many-public-methods
     """Integration tests for Batch API with various modes and configurations."""
+
+    def test_batch_preserves_namespace(self):
+        """Read the same key from a named bucket and its global namesake."""
+        global_bucket = self._create_bucket() if REMOTE_SET else self.bucket
+        scoped = self.client.bucket(
+            global_bucket.name, namespace=Namespace(name="train")
+        )
+        scoped.create()
+        self.addCleanup(scoped.delete, missing_ok=True)
+        key = "dir/sample"
+        global_bucket.object(key).get_writer().put_content(b"global")
+        obj = scoped.object(key)
+        obj.get_writer().put_content(b"train")
+
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                batch = self.client.batch(bucket=scoped, streaming_get=streaming)
+                batch.add(key)
+                batch.add(
+                    key, bck=global_bucket.name, provider=global_bucket.provider.value
+                )
+                batch.add(obj)
+                self.assertEqual(
+                    [data for _, data in batch.get()], [b"train", b"global", b"train"]
+                )
 
     @case_matrix([(True, False), (False, False), (False, True)])
     def test_close_batch_before_iteration(self, case):
