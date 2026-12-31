@@ -43,12 +43,13 @@ class ObjectGroup(AISSource):
 
     Args:
         bck (Bucket): Bucket the objects belong to
-        obj_names (list[str], optional): List of object names to include in this collection
+        obj_names (list[str], optional): Non-empty object names. The group copies the list.
         obj_range (ObjectRange, optional): Range defining which object names in the bucket should be included
         obj_template (str, optional): String argument to pass as template value directly to api
 
     Raises:
-        ValueError: If the selection is empty or more than one selection is provided.
+        ValueError: The selection is empty, contains invalid names or combines multiple selectors.
+        TypeError: The supplied obj_range is not an ObjectRange.
     """
 
     def __init__(
@@ -66,16 +67,17 @@ class ObjectGroup(AISSource):
             raise ValueError(
                 "ObjectGroup accepts one and only one of: obj_names, obj_range, or obj_template"
             )
-        if (obj_names is not None and not obj_names) or obj_template == "":
-            raise ValueError("Object selection must not be empty")
-        if obj_range and not isinstance(obj_range, ObjectRange):
-            raise TypeError("obj_range must be of type ObjectRange")
-
-        if obj_range:
+        if obj_range is not None:
+            if not isinstance(obj_range, ObjectRange):
+                raise TypeError("obj_range must be of type ObjectRange")
+            if not str(obj_range):
+                raise ValueError("Object selection must not be empty")
             self._obj_collection = obj_range
-        elif obj_names:
+        elif obj_names is not None:
             self._obj_collection = ObjectNames(obj_names)
-        elif obj_template:
+        else:
+            if not obj_template:
+                raise ValueError("Object selection must not be empty")
             self._obj_collection = ObjectTemplate(obj_template)
 
     @property

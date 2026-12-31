@@ -18,12 +18,16 @@ class ObjectRange(ObjectCollection):
 
     Args:
         prefix (str): Prefix contained in all names of objects
-        min_index (int): Starting index in the name of objects
-        max_index (int): Last index in the name of all objects
+        min_index (int, optional): Non-negative start. Omit both indices for a prefix selection.
+        max_index (int, optional): Inclusive end. Must be at least min_index.
         pad_width (int, optional): Left-pad indices with zeros up to the width provided, e.g. pad_width = 3 will
             transform 1 to 001
-        step (int, optional): Size of iterator steps between each item
+        step (int, optional): Positive integer increment between items
         suffix (str, optional): Suffix at the end of all object names
+
+    Raises:
+        InvalidObjectRangeIndex: Invalid bounds, padding width or step.
+        ValueError: A suffix was supplied without indices.
     """
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -39,14 +43,12 @@ class ObjectRange(ObjectCollection):
         self._prefix = prefix
         self._step = step
         self._suffix = suffix
-        self._validate_indices(min_index, max_index, pad_width)
-        min_set = isinstance(min_index, int)
+        self._validate_indices(min_index, max_index, pad_width, step)
+        min_set = min_index is not None
         if self._suffix and not min_set:
             raise ValueError("Suffix cannot be used without indices")
         self._min_index = str(min_index).zfill(pad_width) if min_set else None
-        self._max_index = (
-            str(max_index).zfill(pad_width) if isinstance(min_index, int) else None
-        )
+        self._max_index = str(max_index).zfill(pad_width) if min_set else None
 
     @classmethod
     def from_string(cls, range_string: str):
@@ -74,21 +76,24 @@ class ObjectRange(ObjectCollection):
         return cls(prefix, min_index, max_index, pad_width, step, suffix)
 
     @staticmethod
-    def _validate_indices(min_index, max_index, pad_width):
+    def _validate_indices(min_index, max_index, pad_width, step):
         """
-        Validate inclusive index bounds and the padding width.
+        Validate the step, inclusive bounds and padding width.
 
         Raises:
             InvalidObjectRangeIndex: If the indices passed to the range are not valid
         """
-        indices = [isinstance(min_index, int), isinstance(max_index, int)]
-        if not all(indices):
-            if any(indices):
-                raise InvalidObjectRangeIndex(
-                    "Provide both min_index and max_index or neither"
-                )
+        if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+            raise InvalidObjectRangeIndex("Step must be a positive integer")
+        if min_index is None and max_index is None:
             return
-
+        if any(
+            isinstance(i, bool) or not isinstance(i, int)
+            for i in (min_index, max_index)
+        ):
+            raise InvalidObjectRangeIndex("Provide two integer indices or neither")
+        if min_index < 0:
+            raise InvalidObjectRangeIndex("Indices must be non-negative")
         if min_index > max_index:
             raise InvalidObjectRangeIndex(
                 f"{min_index} must be less than or equal to {max_index}"

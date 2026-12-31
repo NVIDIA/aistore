@@ -55,10 +55,16 @@ class TestObjectGroup(unittest.TestCase):
         self.expected_value["objnames"] = self.obj_names
 
     def test_object_group_parameters(self):
-        for selection in ({"obj_names": []}, {"obj_template": ""}):
+        for selection in (
+            {"obj_names": []},
+            {"obj_template": ""},
+            {"obj_range": ObjectRange("")},
+        ):
             with self.subTest(selection=selection):
                 with self.assertRaisesRegex(ValueError, "selection must not be empty"):
                     ObjectGroup(self.mock_bck, **selection)
+        with self.assertRaises(TypeError):
+            ObjectGroup(self.mock_bck, obj_range="")
         self.mock_bck.make_request.assert_not_called()
 
         obj_names = ["list", "of", "names"]
@@ -104,6 +110,15 @@ class TestObjectGroup(unittest.TestCase):
             http_method,
             action,
             value=expected_value,
+        )
+
+    def test_delete_uses_original_names(self):
+        self.obj_names.clear()
+        self.object_group_test_helper(
+            self.object_group.delete,
+            HTTP_METHOD_DELETE,
+            ACT_DELETE_OBJECTS,
+            {"objnames": ["obj-1", "obj-2"]},
         )
 
     def test_delete(self):

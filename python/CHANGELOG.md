@@ -8,6 +8,10 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 
 ### Compatibility changes
 
+- **BREAKING**: Pass integer bounds and a positive integer step to `ObjectRange`.
+  Omit both bounds for a prefix. Use a non-empty list or tuple of non-empty strings
+  for `ObjectNames` and `Bucket.objects(obj_names=...)`. Convert other iterables to a
+  list before creating the selection.
 - **BREAKING**: `Bucket.list_objects()`, `list_all_objects()`, `list_objects_iter()`,
   and `list_all_objects_iter()` now pass `start_after` to the server. This enables
   S3 and Google Cloud Storage range starts and `start_after` for inventory listings (`inventory_name` or
@@ -34,6 +38,12 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 
 ### Fixed
 
+- `ObjectRange` rejects invalid bounds instead of silently selecting the whole prefix.
+  `ObjectRange.from_string()` rejects a zero step.
+- `Bucket.objects()` rejects an empty prefix-only range such as `ObjectRange("")`.
+- `Bucket.objects()` copies the object names so later changes to the input list
+  do not change the selection.
+- `str(ObjectNames(...))` returns the selected names as a string.
 - `Bucket.write_dataset()` no longer treats empty secondary files and falsy labels (such as
   class `0`) as missing attributes.
 - `Object.props` and `ObjectReader.attributes` preserve commas in custom metadata values.

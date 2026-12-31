@@ -75,6 +75,20 @@ class TestObjectRange(unittest.TestCase):
                 pad_width=pad_width,
             )
 
+    @cases(("1", "3"), (1.5, 2.5), (True, 3), (0, True), (1, "3"), (-1, 2), (None, "2"))
+    def test_invalid_bounds_cannot_select_a_prefix(self, bounds):
+        with self.assertRaises(InvalidObjectRangeIndex):
+            ObjectRange("logs/", *bounds)
+
+    @cases(0, -1, True, 1.5, "2")
+    def test_invalid_step(self, step):
+        for bounds in ((), (0, 4)):
+            with (
+                self.subTest(bounds=bounds),
+                self.assertRaises(InvalidObjectRangeIndex),
+            ):
+                ObjectRange("logs/", *bounds, step=step)
+
     def test_iter(self):
         object_range = ObjectRange(
             prefix=self.prefix,

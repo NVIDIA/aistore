@@ -74,13 +74,16 @@ class TestObjectGroupOps(ParallelTestBase):
 
     def test_delete(self):
         self._create_small_objects()
-        object_group = self.bucket.objects(obj_names=self._get_obj_names()[1:])
+        keep, *names = self._get_obj_names()
+        object_group = self.bucket.objects(obj_names=names)
+        # Reusing the input list must not expand the pending delete.
+        names.append(keep)
         job_id = object_group.delete()
         result = self.client.job(job_id).wait(timeout=TEST_TIMEOUT)
         self.assertTrue(result.success)
         existing_objects = self.bucket.list_objects(prefix=self.obj_prefix).entries
         self.assertEqual(1, len(existing_objects))
-        self.assertEqual(self._get_obj_names()[0], existing_objects[0].name)
+        self.assertEqual(keep, existing_objects[0].name)
 
     @unittest.skipIf(
         not REMOTE_SET,

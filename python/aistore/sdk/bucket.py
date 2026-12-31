@@ -1113,12 +1113,16 @@ class Bucket(AISSource):
         Factory constructor for multiple objects belonging to this bucket.
 
         Args:
-            obj_names (List[str]): Names of objects to include in the group
+            obj_names (List[str]): Non-empty object names. The group copies the list.
             obj_range (ObjectRange): Range of objects to include in the group
             obj_template (str): String template defining objects to include in the group
 
         Returns:
             The ObjectGroup created
+
+        Raises:
+            ValueError: The selection is empty, contains invalid names or combines multiple selectors.
+            TypeError: The supplied obj_range is not an ObjectRange.
         """
         return ObjectGroup(
             bck=self,
