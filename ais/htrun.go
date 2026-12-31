@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/internal/mux"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
@@ -279,62 +280,33 @@ func (h *htrun) markNodeStarted() {
 }
 
 func (h *htrun) regNetHandlers(networkHandlers []networkHandler) {
-	var (
-		path   string
-		config = cmn.GCO.Get()
-	)
-
-	// debug (n/a in production)
-	for r, nh := range debug.Handlers() {
-		handlePub(r, nh)
-	}
-
+	config := cmn.GCO.Get()
 	debug.Assert(config.HostNet.UseIntraControl, "see LocalConfig.Validate()")
-	for _, nh := range networkHandlers {
-		var (
-			reg     bool
-			hasCtrl = nh.net.isSet(accessNetIntraControl)
-			hasData = nh.net.isSet(accessNetIntraData)
-		)
+	pub, ctrl, data := g.netServ.pub.mux, g.netServ.control.mux, g.netServ.data.mux
 
-		if nh.r[0] == '/' { // absolute path
-			path = nh.r
-		} else {
-			path = cos.JoinW0(apc.Version, nh.r)
-		}
-
-		debug.Assert(nh.net != 0)
-
-		if nh.net.isSet(accessNetPublic) {
-			handlePub(path, nh.h)
-			reg = true
-		}
-
-		if hasCtrl {
-			handleControl(path, nh.h)
-			reg = true
-		}
-
-		if hasData {
-			if config.HostNet.UseIntraData {
-				handleData(path, nh.h)
-				reg = true
-			} else if !hasCtrl {
-				// Intra-data collapses to intra-control when a separate
-				// intra-data listener is not configured.
-				handleControl(path, nh.h)
-				reg = true
-			}
-		}
-
-		debug.Assert(reg, nh.r, nh.net)
+	for r, nh := range debug.Handlers() {
+		pub.HandleFunc(r, nh)
 	}
-
-	// common Prometheus
+	for _, nh := range networkHandlers {
+		debug.Assert(nh.net&accessNetAll != 0, nh.r, nh.net)
+		path := nh.r
+		if path[0] != '/' {
+			path = cos.JoinW0(apc.Version, path)
+		}
+		if nh.net.isSet(accessNetPublic) {
+			pub.HandleFunc(path, nh.h)
+		}
+		// register only once when control and data share a listener
+		hasData := nh.net.isSet(accessNetIntraData)
+		if nh.net.isSet(accessNetIntraControl) || (hasData && !config.HostNet.UseIntraData) {
+			ctrl.HandleFunc(path, nh.h)
+		}
+		if hasData && config.HostNet.UseIntraData {
+			data.HandleFunc(path, nh.h)
+		}
+	}
 	if handler := h.statsT.PromHandler(); handler != nil {
-		nh := networkHandler{r: "/" + apc.Metrics, h: handler.ServeHTTP}
-		path := nh.r // absolute
-		handlePub(path, nh.h)
+		pub.HandleFunc("/"+apc.Metrics, handler.ServeHTTP)
 	}
 }
 
@@ -342,7 +314,7 @@ func (h *htrun) regNetHandlers(networkHandlers []networkHandler) {
 // - pick addresses
 // - decide effective IP family
 // - initialize effective networking state (do not mutate config)
-// - init net servers/muxers
+// - init net servers and muxes
 // see also: docs/networking.md
 func (h *htrun) initPhase1(config *cmn.Config) {
 	var (
@@ -479,20 +451,17 @@ func (h *htrun) initPhase1(config *cmn.Config) {
 	}
 
 	// pub-net
-	muxers := newMuxers(tracing.IsEnabled())
-	g.netServ.pub = &netServer{muxers: muxers, sndRcvBufSize: tcpbuf, useIPv6: useIPv6, reqNet: reqNetPub}
+	g.netServ.pub = &netServer{mux: mux.New(tracing.NewTraceableHandler), sndRcvBufSize: tcpbuf, useIPv6: useIPv6, reqNet: reqNetPub}
 
 	// intra-control
 	debug.Assert(config.HostNet.UseIntraControl, "see LocalNetConfig.Validate")
-	muxers = newMuxers(false /*enableTracing*/)
-	g.netServ.control = &netServer{muxers: muxers, sndRcvBufSize: ctlbuf, lowLatencyToS: true, useIPv6: useIPv6, reqNet: reqNetCtrl}
+	g.netServ.control = &netServer{mux: mux.New(nil), sndRcvBufSize: ctlbuf, lowLatencyToS: true, useIPv6: useIPv6, reqNet: reqNetCtrl}
 
 	// intra-data
 	g.netServ.data = g.netServ.control
 	if config.HostNet.UseIntraData {
 		// is separately configured
-		muxers = newMuxers(false /*enableTracing*/)
-		g.netServ.data = &netServer{muxers: muxers, sndRcvBufSize: tcpbuf, useIPv6: useIPv6, reqNet: reqNetData}
+		g.netServ.data = &netServer{mux: mux.New(nil), sndRcvBufSize: tcpbuf, useIPv6: useIPv6, reqNet: reqNetData}
 	}
 
 	// since v5.0
@@ -768,7 +737,7 @@ func (h *htrun) _listen(pubExtra meta.NetInfo, logger *log.Logger, tlsConf *tls.
 	debug.Assert(pubExtra.Port == h.si.PubNet.Port, "expecting the same TCP port for all multi-home interfaces")
 	debug.Assert(g.netServ.pub.reqNet == reqNetPub)
 	server := &netServer{
-		muxers:        g.netServ.pub.muxers,
+		mux:           g.netServ.pub.mux,
 		sndRcvBufSize: g.netServ.pub.sndRcvBufSize,
 		useIPv6:       useIPv6, // in fact, expecting the same TCP port _and_ the same IP family as PubNet
 		reqNet:        reqNetPub,

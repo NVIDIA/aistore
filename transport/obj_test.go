@@ -33,7 +33,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/aistore/3rdparty/golang/mux"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
@@ -75,7 +74,7 @@ func (*dummyStatsTracker) SetFlag(string, cos.NodeStateFlags)                   
 func (*dummyStatsTracker) SetClrFlag(string, cos.NodeStateFlags, cos.NodeStateFlags) {}
 
 var (
-	objmux   *mux.ServeMux
+	objmux   *http.ServeMux
 	duration time.Duration // test duration
 )
 
@@ -103,7 +102,7 @@ func TestMain(t *testing.M) {
 	sc := transport.Init(&dummyStatsTracker{}, nil, nil, false /*useIPv6*/)
 	go sc.Run()
 
-	objmux = mux.NewServeMux(false /*enableTracing*/)
+	objmux = http.NewServeMux()
 	path := transport.ObjURLPath("")
 	objmux.HandleFunc(path, transport.RxAnyStream)
 	objmux.HandleFunc(path+"/", transport.RxAnyStream)

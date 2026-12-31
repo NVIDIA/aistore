@@ -36,33 +36,6 @@ type global struct {
 
 var g global
 
-func handlePub(path string, handler func(http.ResponseWriter, *http.Request)) {
-	for _, v := range htverbs {
-		g.netServ.pub.muxers[v].HandleFunc(path, handler)
-		if !cos.IsLastB(path, '/') {
-			g.netServ.pub.muxers[v].HandleFunc(path+"/", handler)
-		}
-	}
-}
-
-func handleControl(path string, handler func(http.ResponseWriter, *http.Request)) {
-	for _, v := range htverbs {
-		g.netServ.control.muxers[v].HandleFunc(path, handler)
-		if !cos.IsLastB(path, '/') {
-			g.netServ.control.muxers[v].HandleFunc(path+"/", handler)
-		}
-	}
-}
-
-func handleData(path string, handler func(http.ResponseWriter, *http.Request)) {
-	for _, v := range htverbs {
-		g.netServ.data.muxers[v].HandleFunc(path, handler)
-		if !cos.IsLastB(path, '/') {
-			g.netServ.data.muxers[v].HandleFunc(path+"/", handler)
-		}
-	}
-}
-
 //
 // intra-clients
 //

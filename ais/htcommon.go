@@ -24,7 +24,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/NVIDIA/aistore/3rdparty/golang/mux"
+	"github.com/NVIDIA/aistore/ais/internal/mux"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/certloader"
@@ -158,12 +158,10 @@ type (
 		checkAll   bool
 	}
 
-	httpMuxers map[string]*mux.ServeMux // by http.Method
-
 	// http server and http runner (common for proxy and target)
 	netServer struct {
 		s             *http.Server
-		muxers        httpMuxers
+		mux           *mux.Mux
 		sndRcvBufSize int
 		sync.Mutex
 		lowLatencyToS bool
@@ -175,11 +173,6 @@ type (
 
 	nlogWriter struct{}
 )
-
-var htverbs = [...]string{
-	http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
-	http.MethodDelete, http.MethodOptions, http.MethodTrace,
-}
 
 ///////////////
 // bargsPool & callArgsPool
@@ -390,29 +383,23 @@ func isSelfJoin(r *http.Request) bool {
 	return r.Method == http.MethodPost && r.URL.Path == apc.URLPathCluAutoReg.S
 }
 
+var _ http.Handler = (*netServer)(nil)
+
 // dispatch request to the handler with the closest matching URL
 func (server *netServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case server.reqNet != reqNetPub:
-		// intra-cluster listener
-		server.muxers._serveHTTP(w, r)
-
-	case isSelfJoin(r):
-		// self-join: remove intra-cluster headers
-		delete(r.Header, apc.HdrSenderID)
-		delete(r.Header, apc.HdrSenderName)
-		server.muxers._serveHTTP(w, r)
-
-	default:
-		// pub listener: reject spoofed intra-cluster header
-		// (and note: apc.HdrSenderName cannot stand alone)
-		if v := cos.GetHdr(r.Header, apc.HdrSenderID); v != "" {
+	if server.reqNet == reqNetPub {
+		if isSelfJoin(r) {
+			// self-join may arrive on pub: remove intra-cluster headers (don't reject)
+			delete(r.Header, apc.HdrSenderID)
+			delete(r.Header, apc.HdrSenderName)
+		} else if v := cos.GetHdr(r.Header, apc.HdrSenderID); v != "" {
+			// reject spoofed intra-cluster headers (HdrSenderName cannot stand alone)
 			err := fmt.Errorf("unexpected intra-cluster header on pub: '%s=%s'", apc.HdrSenderID, v)
 			cmn.WriteErr(w, r, err, http.StatusForbidden)
 			return
 		}
-		server.muxers._serveHTTP(w, r)
 	}
+	server.mux.ServeHTTP(w, r)
 }
 
 const (
@@ -593,31 +580,6 @@ func (server *netServer) shutdown(config *cmn.Config) {
 		nlog.Warningln("http server shutdown err:", err)
 	}
 	cancel()
-}
-
-////////////////
-// httpMuxers //
-////////////////
-
-// interface guard
-var (
-	_ http.Handler = (*netServer)(nil)
-)
-
-func newMuxers(enableTracing bool) httpMuxers {
-	m := make(httpMuxers, len(htverbs))
-	for _, v := range htverbs {
-		m[v] = mux.NewServeMux(enableTracing)
-	}
-	return m
-}
-
-func (m httpMuxers) _serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if sm, ok := m[r.Method]; ok {
-		sm.ServeHTTP(w, r)
-		return
-	}
-	cmn.WriteErr405(w, r)
 }
 
 /////////////////

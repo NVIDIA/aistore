@@ -25,6 +25,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/NVIDIA/aistore/ais/internal/mux"
 	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -257,15 +258,15 @@ func TestLsoMappedRegistration(t *testing.T) {
 	})
 	prev := g.netServ
 	t.Cleanup(func() { g.netServ = prev })
-	g.netServ.pub = &netServer{muxers: newMuxers(false)}
-	g.netServ.control = &netServer{muxers: newMuxers(false)}
-	g.netServ.data = &netServer{muxers: newMuxers(false)}
+	g.netServ.pub = &netServer{mux: mux.New(nil)}
+	g.netServ.control = &netServer{mux: mux.New(nil)}
+	g.netServ.data = &netServer{mux: mux.New(nil)}
 	p := &proxy{}
 	p.statsT = mock.NewStatsTracker()
 	p.initRecvHandlers() // must not register the public bucket route twice
 	for _, srv := range []*netServer{g.netServ.pub, g.netServ.control} {
 		r := httptest.NewRequest(http.MethodGet, "/v1/buckets/bucket", http.NoBody)
-		_, pattern := srv.muxers[http.MethodGet].Handler(r)
+		_, pattern := srv.mux.Match(r.URL.Path)
 		tassert.Fatalf(t, pattern == "/v1/buckets/", "bucket handler missing: pattern=%q", pattern)
 	}
 }

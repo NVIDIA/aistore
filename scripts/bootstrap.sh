@@ -75,7 +75,7 @@ run_tests() {
 
 AISTORE_PATH="$(cd "$(dirname "$0")/../"; pwd -P)" ## NOTE: this assumes `bootstrap.sh` itself is one level below
 SCRIPTS_DIR=${AISTORE_PATH}/scripts
-EXTERNAL_SRC_REGEX=".*\(venv\|build\|3rdparty\|dist\|.idea\|.vscode\)/.*"
+EXTERNAL_SRC_REGEX=".*\(venv\|build\|dist\|.idea\|.vscode\)/.*"
 
 source ${SCRIPTS_DIR}/utils.sh
 source ${SCRIPTS_DIR}/python_utils.sh

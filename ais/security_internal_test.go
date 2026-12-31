@@ -27,6 +27,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/internal/mux"
 	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
@@ -1698,8 +1699,8 @@ func TestForwardToPrimary(t *testing.T) {
 	var gotBody []byte
 	prev := g.netServ.pub
 	t.Cleanup(func() { g.netServ.pub = prev })
-	g.netServ.pub = &netServer{muxers: newMuxers(false), reqNet: reqNetPub}
-	handlePub("/", func(_ http.ResponseWriter, r *http.Request) {
+	g.netServ.pub = &netServer{mux: mux.New(nil), reqNet: reqNetPub}
+	g.netServ.pub.mux.HandleFunc("/", func(_ http.ResponseWriter, r *http.Request) {
 		got = r
 		gotBody, _ = io.ReadAll(r.Body)
 	})

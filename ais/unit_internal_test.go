@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/internal/mux"
 	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
@@ -53,6 +54,7 @@ import (
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/tools/tassert"
+	"github.com/NVIDIA/aistore/transport"
 	"github.com/NVIDIA/aistore/volume"
 	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
@@ -2320,5 +2322,109 @@ func TestTargetHealthPrimaryOnly(t *testing.T) {
 		if w.Code != http.StatusOK || heard != (sid == testPrimaryID) {
 			t.Errorf("ping from %s: status %d, heard %t", sid, w.Code, heard)
 		}
+	}
+}
+
+//
+// http mux --------------------------------------------------------
+//
+
+func TestHTTPMuxStreams(t *testing.T) {
+	prev := g.netServ
+	useData := cmn.GCO.Get().HostNet.UseIntraData
+	t.Cleanup(func() {
+		g.netServ = prev
+		config := cmn.GCO.BeginUpdate()
+		config.HostNet.UseIntraData = useData
+		cmn.GCO.CommitUpdate(config)
+	})
+
+	for _, separate := range []bool{false, true} {
+		config := cmn.GCO.BeginUpdate()
+		config.HostNet.UseIntraData = separate
+		cmn.GCO.CommitUpdate(config)
+		g.netServ.pub = &netServer{mux: mux.New(nil)}
+		g.netServ.control = &netServer{mux: mux.New(nil)}
+		g.netServ.data = g.netServ.control
+		if separate {
+			g.netServ.data = &netServer{mux: mux.New(nil)}
+		}
+		mockTarget.initRecvHandlers()
+
+		// data-only route nested under a control route
+		const obj = "/v1/etl/_object/b/o"
+		_, ctrl := g.netServ.control.mux.Match(obj)
+		_, data := g.netServ.data.mux.Match(obj)
+		tassert.Fatalf(t, data == "/v1/etl/_object/", "data route: %q", data)
+		if separate {
+			tassert.Fatalf(t, ctrl == "/v1/etl/", "control route: %q", ctrl)
+		} else {
+			tassert.Fatalf(t, ctrl == data, "collapsed route: %q", ctrl)
+		}
+
+		for _, name := range []string{"", "rebalance", "ack-123"} {
+			p := transport.ObjURLPath(name)
+			_, pattern := g.netServ.pub.mux.Match(p)
+			tassert.Fatalf(t, pattern == "/", "public stream route: %q", pattern)
+			want := transport.ObjURLPath("")
+			if name != "" {
+				want += "/"
+			}
+			for _, srv := range []*netServer{g.netServ.control, g.netServ.data} {
+				_, pattern = srv.mux.Match(p)
+				tassert.Fatalf(t, pattern == want, "%s: got %q, want %q", p, pattern, want)
+			}
+		}
+	}
+}
+
+// go test ./ais -run '^$' -bench '^BenchmarkHTTPMux$' -benchmem -count=5
+func BenchmarkHTTPMux(b *testing.B) {
+	prev := g.netServ
+	b.Cleanup(func() { g.netServ = prev })
+	h := &htrun{statsT: mock.NewStatsTracker()}
+	h.initPhase1(cmn.GCO.Get())
+
+	// proxy public and target control routes, with no-op handlers
+	var routes []networkHandler
+	add := func(net netAccess, paths ...string) {
+		for _, path := range paths {
+			fn := func(w http.ResponseWriter, _ *http.Request) {
+				if w != nil {
+					w.Header().Set("Route", path)
+				}
+			}
+			routes = append(routes, networkHandler{r: path, net: net, h: fn})
+		}
+	}
+	add(accessNetPublic, apc.Reverse, apc.Cluster, apc.Daemon, apc.Buckets, apc.Objects,
+		apc.Download, apc.ETL, apc.Tokens, apc.Health, apc.ML, "/s3", "/gs", "/az", "/ais", "/", apc.Sort, "/metrics")
+	add(accessNetIntraControl, apc.Buckets, apc.Objects, apc.Daemon, apc.Metasync, apc.Health,
+		apc.Xactions, apc.EC, apc.Vote, apc.Txn, apc.ObjStream, apc.Download, apc.ETL, apc.ML, "/")
+	h.regNetHandlers(routes)
+
+	pub, ctrl := g.netServ.pub, g.netServ.control
+	for _, tc := range []struct {
+		srv                      *netServer
+		name, method, path, want string
+	}{
+		{pub, "health", http.MethodGet, "/v1/health", apc.Health},
+		{pub, "object", http.MethodGet, "/v1/objects/train/images/shard-00000042.tar", apc.Objects},
+		{pub, "long", http.MethodGet, "/v1/objects/train/" + strings.Repeat("x", 256), apc.Objects},
+		{pub, "s3", http.MethodPut, "/s3/train/images/shard-00000042.tar", "/s3"},
+		{ctrl, "stream", http.MethodPut, "/v1/objstream/rebalance", apc.ObjStream},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			r := httptest.NewRequest(tc.method, tc.path, http.NoBody)
+			w := httptest.NewRecorder()
+			tc.srv.ServeHTTP(w, r)
+			if got := w.Header().Get("Route"); got != tc.want {
+				b.Fatalf("%s: got %q, want %q", tc.path, got, tc.want)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				tc.srv.ServeHTTP(nil, r)
+			}
+		})
 	}
 }

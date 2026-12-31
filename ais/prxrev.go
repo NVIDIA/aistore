@@ -359,7 +359,7 @@ func (p *proxy) forwardHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL.Path = path
 	r.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, apc.URLPathForward.S)
-	g.netServ.pub.muxers._serveHTTP(w, r)
+	g.netServ.pub.mux.ServeHTTP(w, r)
 }
 
 // accept a single hop from another proxy to the current primary
