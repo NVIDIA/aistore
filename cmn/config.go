@@ -2685,12 +2685,15 @@ const censoredVal = "**********"
 func (Censored) String() string   { return censoredVal }
 func (Censored) GoString() string { return "Censored(*)" }
 
-func (c *AuthConf) PublicClone() (out AuthConf) {
+func (c *AuthConf) PublicClone() AuthConf { return c.hideKey(censoredVal) }
+func (c *AuthConf) PeerClone() AuthConf   { return c.hideKey("") } // peers keep their own key
+
+func (c *AuthConf) hideKey(val Censored) (out AuthConf) {
 	out = *c
 	// only hide shared secret, not public key
 	if out.Signature != nil && !out.Signature.IsRSA() {
 		sig := *out.Signature
-		sig.Key = censoredVal
+		sig.Key = val
 		out.Signature = &sig
 	}
 	return out

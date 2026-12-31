@@ -1502,18 +1502,21 @@ func (h *htrun) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Val
 	case apc.WhatBMD:
 		body = h.owner.bmd.get()
 	case apc.WhatSmapVote:
-		// intra-control only (primary startup, force-join): carries the full cluster config
+		// primary startup and force-join: caller may be outside the local Smap
 		if net := _reqNet(r); net != reqNetCtrl {
 			h.writeErr(w, r, errReqNet(h, reqNetCtrl, net), http.StatusForbidden)
 			return
 		}
-		var err error
-		body, err = h.cluMeta(cmetaFillOpt{htext: htext, skipPrimeTime: true})
+		cm, err := h.cluMeta(cmetaFillOpt{htext: htext, skipPrimeTime: true})
 		if err != nil {
 			nlog.Errorln("clu-meta failure:", err)
 		} else {
+			if cm.Config != nil {
+				cm.Config.Auth = cm.Config.Auth.PeerClone()
+			}
 			w.Header().Set(apc.HdrNodeVersion, cmn.VersionAIStore)
 		}
+		body = cm
 	case apc.WhatSnode:
 		body = h.siWithFlags(h.owner.smap.get())
 	case apc.WhatLog:

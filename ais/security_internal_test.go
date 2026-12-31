@@ -30,6 +30,7 @@ import (
 	"github.com/NVIDIA/aistore/ais/internal/mux"
 	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -1038,40 +1039,71 @@ func _setAuth(auth *cmn.AuthConf) {
 	cmn.Rom.Set(&config.ClusterConfig)
 }
 
-// smapvote is intra-control only (carries the full cluster config)
 func TestSmapVoteSecret(t *testing.T) {
 	const secret = "smapvote-test-secret"
 
 	co := mockTarget.owner.config
 	t.Cleanup(func() { mockTarget.owner.config = co })
-
 	tco := &configOwner{globalFpath: filepath.Join(t.TempDir(), "config")}
-	clone := &globalConfig{ClusterConfig: cmn.GCO.Get().ClusterConfig}
-	clone.Auth.Signature = &cmn.AuthSignatureConf{Method: "HS256", Key: cmn.Censored(secret)}
-	clone.Version = 1
-	tassert.CheckFatal(t, tco.persist(clone, nil))
 	mockTarget.owner.config = tco
 
-	for _, net := range []reqNet{reqNetPub, reqNetData, reqNetCtrl} {
-		t.Run(reqNetName(net), func(t *testing.T) {
-			q := url.Values{apc.QparamWhat: []string{apc.WhatSmapVote}}
-			req := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
-			req = req.WithContext(context.WithValue(req.Context(), keyReqNet, net))
-			w := httptest.NewRecorder()
-			mockTarget.htrun.httpdaeget(w, req, q, mockTarget)
-			if net != reqNetCtrl {
-				tassert.Fatalf(t, w.Code == http.StatusForbidden, "expected status 403, got %d: %s", w.Code, w.Body.String())
-				tassert.Fatalf(t, !strings.Contains(w.Body.String(), secret), "secret in the response: %s", w.Body.String())
-				return
-			}
-			tassert.Fatalf(t, w.Code == http.StatusOK, "expected status 200, got %d: %s", w.Code, w.Body.String())
-			cm := &cluMeta{}
-			tassert.CheckFatal(t, jsoniter.Unmarshal(w.Body.Bytes(), cm))
-			tassert.Fatalf(t, cm.Config != nil && cm.Config.Auth.Signature != nil, "missing auth signature in %s", w.Body.String())
-			got := string(cm.Config.Auth.Signature.Key)
-			tassert.Fatalf(t, got == secret, "expected key %q, got %q", secret, got)
-		})
+	get := func(net reqNet) *cluMeta {
+		t.Helper()
+		q := url.Values{apc.QparamWhat: []string{apc.WhatSmapVote}}
+		req := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
+		w := httptest.NewRecorder()
+		mockTarget.htrun.httpdaeget(w, withReqNet(req, net), q, mockTarget)
+		tassert.Fatalf(t, !strings.Contains(w.Body.String(), secret), "secret in %s response", reqNetName(net))
+		if net != reqNetCtrl {
+			tassert.Fatalf(t, w.Code == http.StatusForbidden, "expected status 403, got %d", w.Code)
+			return nil
+		}
+		tassert.Fatalf(t, w.Code == http.StatusOK, "expected status 200, got %d", w.Code)
+		cm := &cluMeta{}
+		tassert.CheckFatal(t, jsoniter.Unmarshal(w.Body.Bytes(), cm))
+		return cm
 	}
+	tassert.Fatalf(t, get(reqNetCtrl).Config == nil, "unexpected config before initialization")
+
+	clone := &globalConfig{ClusterConfig: cmn.GCO.Get().ClusterConfig}
+	clone.UUID, clone.Version = cos.GenUUID(), 2
+	clone.Auth.Signature = &cmn.AuthSignatureConf{Method: "HS256", Key: secret}
+	tassert.CheckFatal(t, tco.persist(clone, nil))
+	get(reqNetPub)
+	get(reqNetData)
+	cfg := get(reqNetCtrl).Config
+	tassert.Fatalf(t, cfg != nil && cfg.Auth.Signature != nil, "missing auth signature")
+	sig := cfg.Auth.Signature
+	tassert.Fatalf(t, sig.Method == "HS256" && sig.Key == "", "expected HMAC method without key")
+
+	// primary startup and same-cluster force-join
+	local, err := tco.get()
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, local.Auth.Signature.Key == secret, "persisted key changed")
+	prev := &cmn.Config{ClusterConfig: local.ClusterConfig}
+	prev.Version--
+	next := cfg.smapVoteConfig(prev)
+	tassert.Fatalf(t, next.Version == cfg.Version && next.Auth.Signature.Key == secret, "lost version or local key")
+	tassert.Fatalf(t, cfg.Auth.Signature.Key == "", "force-join would forward the local key")
+
+	// force-join to a different cluster with an independently provisioned key
+	const dstKey = "destination-test-key"
+	t.Setenv(env.AisAuthPublicKey, "")
+	t.Setenv(env.AisAuthSecretKey, dstKey)
+	prev.UUID = cos.GenUUID()
+	next = cfg.smapVoteConfig(prev)
+	tassert.Fatalf(t, next.Auth.Signature.Key == "", "unexpected key in destination config")
+	provider, err := tok.NewStaticKeyProvider(&next.Auth)
+	tassert.CheckFatal(t, err)
+	key, err := provider.ResolveKey(t.Context(), jwt.New(jwt.SigningMethodHS256))
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, bytes.Equal(key.([]byte), []byte(dstKey)), "expected destination key from environment")
+
+	clone.Auth.Signature = &cmn.AuthSignatureConf{Method: "RS256", Key: "test-public-key"}
+	tassert.CheckFatal(t, tco.persist(clone, nil))
+	cfg = get(reqNetCtrl).Config
+	tassert.Fatalf(t, cfg != nil && cfg.Auth.Signature != nil && *cfg.Auth.Signature == *clone.Auth.Signature,
+		"RSA public key changed")
 }
 
 // what=bmd&renamedlb=<bucket>: intra-control only, from a target, to the primary
@@ -1875,6 +1907,26 @@ func TestForwardToPrimary(t *testing.T) {
 		w := httptest.NewRecorder()
 		dst.forwardHandler(w, r)
 		tassert.Errorf(t, w.Code >= http.StatusBadRequest && got == nil, "sender %v: %d", si, w.Code)
+	}
+}
+
+func TestSetConfigDecodeError(t *testing.T) {
+	p := newTestProxy(t, false)
+	p.owner.rmd = newRMDOwner(cmn.GCO.Get())
+	p.startup.cluster.Store(mono.NanoTime())
+
+	for _, tc := range []struct{ body, want string }{
+		{`{"action":"set-config","value":{"auth":{"signature":{"key":"test-secret"`, "invalid cluster action JSON"},
+		{`{"action":"set-config","value":{"auth":{"signature":{"key":["test-secret"]}}}}`, "invalid set-config value"},
+	} {
+		for _, net := range []reqNet{reqNetPub, reqNetCtrl} {
+			r := httptest.NewRequest(http.MethodPut, apc.URLPathClu.S, strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			p.cluputMsg(w, withReqNet(r, net))
+			tassert.Errorf(t, w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), tc.want),
+				"%s: expected %q, status %d", reqNetName(net), tc.want, w.Code)
+			tassert.Errorf(t, !strings.Contains(w.Body.String(), "test-secret"), "config value in error response")
+		}
 	}
 }
 

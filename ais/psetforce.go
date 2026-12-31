@@ -348,7 +348,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 
 	// 7. update cluMeta in memory (= destination)
 	nlog.Infoln(act, "(7) update clu-meta in mem")
-	if err := cmn.GCO.Update(&ncm.Config.ClusterConfig); err != nil {
+	if err := cmn.GCO.Update(ncm.Config.smapVoteConfig(cmn.GCO.Get())); err != nil {
 		// rollback #1
 		nlog.Errorln(act, "rollback #1", err)
 		cm.metasync(p, aimsg, true)
@@ -760,7 +760,7 @@ func (h *htrun) _commitForceJoin(w http.ResponseWriter, r *http.Request, msg *ac
 	}
 
 	// update cluMeta in mem (= destination, brute force)
-	nconfig := &ncm.Config.ClusterConfig
+	nconfig := ncm.Config.smapVoteConfig(cmn.GCO.Get())
 	if err := cmn.GCO.Update(nconfig); err != nil {
 		err = fmt.Errorf("%s failed to update config %s: %w", _cfjtag, nconfig.String(), err)
 		debug.AssertNoErr(err)

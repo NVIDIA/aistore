@@ -656,7 +656,7 @@ func daeGetWhat(bp api.BaseParams, what string) error {
 	return reqParams.DoRequest()
 }
 
-// smapvote is intra-control only (carries the full cluster config, including auth.signature.key)
+// smapvote is intra-control only
 func TestAuthSmapVoteSecret(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
 

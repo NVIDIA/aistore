@@ -55,13 +55,13 @@ func (p *proxy) _clu(w http.ResponseWriter, r *http.Request, isPub bool) {
 	case http.MethodPut:
 		if !p.ClusterStarted() {
 			// TODO: may require preventive return from assorted paths (see e.g. xstatusOne)
-			nlog.Warningln("cluster not started:", r.Method, r.URL.RawQuery)
+			nlog.Warningln("cluster not started:", r.Method, r.URL.Path)
 		}
 		p.httpcluput(w, r, isPub)
 	case http.MethodDelete:
 		if !p.ClusterStarted() {
 			// TODO: ditto
-			nlog.Warningln("cluster not started:", r.Method, r.URL.RawQuery)
+			nlog.Warningln("cluster not started:", r.Method, r.URL.Path)
 		}
 		p.httpcludel(w, r, isPub)
 	default:
@@ -473,8 +473,14 @@ func (p *proxy) httpcluput(w http.ResponseWriter, r *http.Request, isPub bool) {
 }
 
 func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
-	msg, err := p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
+	body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
+		return
+	}
+	// decoder errors may include fragments of a set-config request
+	msg := &apc.ActMsg{}
+	if err := jsoniter.Unmarshal(body, msg); err != nil {
+		p.writeErrMsg(w, r, "invalid cluster action JSON")
 		return
 	}
 	// must be primary to execute all the rest actions
@@ -502,7 +508,7 @@ func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
 	case apc.ActSetConfig:
 		toUpdate := &cmn.ConfigToSet{}
 		if err := cos.MorphMarshal(msg.Value, toUpdate); err != nil {
-			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			p.writeErrf(w, r, "invalid %s value", msg.Action)
 			return
 		}
 		query := r.URL.Query()

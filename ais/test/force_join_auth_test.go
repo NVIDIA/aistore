@@ -139,9 +139,7 @@ func getForceJoinCluMeta(t *testing.T, bp api.BaseParams, smap *meta.Smap) *forc
 	tassert.CheckFatal(t, err)
 	config, err := api.GetClusterConfig(bp)
 	tassert.CheckFatal(t, err)
-	if sig := config.Auth.Signature; sig != nil && !sig.IsRSA() {
-		sig.Key = "" // censored by the API; in CI, nodes get the key from env.AisAuthSecretKey
-	}
+	config.Auth = config.Auth.PeerClone()
 	status, err := api.GetStatsAndStatus(bp, smap.Primary)
 	tassert.CheckFatal(t, err)
 	rmd := &meta.RMD{CluID: smap.UUID, Version: status.Cluster.RMD.Version}

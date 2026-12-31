@@ -57,6 +57,20 @@ func (config *globalConfig) version() int64 { return config.Version }
 func (config *globalConfig) uuid() string   { return config.UUID }
 func (*globalConfig) jit(p *proxy) revs     { g, _ := p.owner.config.get(); return g }
 
+// keep the local shared secret within the same cluster only.
+// force-join forwards the original smapvote to other nodes.
+func (config *globalConfig) smapVoteConfig(local *cmn.Config) *cmn.ClusterConfig {
+	sig, prev := config.Auth.Signature, local.Auth.Signature
+	if config.UUID != local.UUID || sig == nil || sig.Key != "" || !sig.IsHMAC() ||
+		prev == nil || prev.Key == "" || !prev.IsHMAC() {
+		return &config.ClusterConfig
+	}
+	clone, s := config.ClusterConfig, *sig
+	s.Key = prev.Key
+	clone.Auth.Signature = &s
+	return &clone
+}
+
 func (config *globalConfig) marshal() []byte {
 	if config.encoded != nil {
 		return config.encoded

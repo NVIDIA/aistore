@@ -896,7 +896,7 @@ func (p *proxy) discoverMeta(smap *smapX) {
 			} else {
 				nlog.Infoln(p.String(), "override local", config.String(), "with", cm.Config.String())
 			}
-			cmn.GCO.Update(&cm.Config.ClusterConfig)
+			cmn.GCO.Update(cm.Config.smapVoteConfig(config))
 		}
 		p.owner.config.Unlock()
 	}

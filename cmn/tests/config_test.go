@@ -309,6 +309,18 @@ func TestValidateMpath(t *testing.T) {
 	}
 }
 
+func TestAuthConfClones(t *testing.T) {
+	auth := cmn.AuthConf{Signature: &cmn.AuthSignatureConf{Method: "HS256", Key: "test-key"}}
+	pub, peer := auth.PublicClone(), auth.PeerClone()
+	tassert.Errorf(t, pub.Signature.Key == "**********", "expected masked public key field")
+	tassert.Errorf(t, peer.Signature.Key == "", "expected empty peer key field")
+	tassert.Errorf(t, auth.Signature.Key == "test-key", "changed original signature")
+
+	auth.Signature.Method = "RS256"
+	pub, peer = auth.PublicClone(), auth.PeerClone()
+	tassert.Errorf(t, *pub.Signature == *auth.Signature && *peer.Signature == *auth.Signature, "changed RSA public key")
+}
+
 func TestAuthConfValidateFailure(t *testing.T) {
 	tests := []struct {
 		auth cmn.AuthConf
