@@ -406,7 +406,7 @@ func (server *netServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		// pub listener: reject spoofed intra-cluster header
 		// (and note: apc.HdrSenderName cannot stand alone)
-		if v := r.Header.Get(apc.HdrSenderID); v != "" {
+		if v := cos.GetHdr(r.Header, apc.HdrSenderID); v != "" {
 			err := fmt.Errorf("unexpected intra-cluster header on pub: '%s=%s'", apc.HdrSenderID, v)
 			cmn.WriteErr(w, r, err, http.StatusForbidden)
 			return

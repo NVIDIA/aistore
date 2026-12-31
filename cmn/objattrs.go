@@ -442,8 +442,8 @@ func ETagToHeader(oah cos.OAH, hdr http.Header) {
 }
 
 func CksumFromHeader(hdr http.Header) *cos.Cksum {
-	if ty := hdr.Get(apc.HdrObjCksumType); ty != "" {
-		return cos.NewCksum(ty, hdr.Get(apc.HdrObjCksumVal))
+	if ty := cos.GetHdr(hdr, apc.HdrObjCksumType); ty != "" {
+		return cos.NewCksum(ty, cos.GetHdr(hdr, apc.HdrObjCksumVal))
 	}
 	return nil
 }
@@ -453,7 +453,7 @@ func CksumFromHeader(hdr http.Header) *cos.Cksum {
 func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
 	cksum = CksumFromHeader(hdr)
 
-	if at := hdr.Get(apc.HdrObjAtime); at != "" {
+	if at := cos.GetHdr(hdr, apc.HdrObjAtime); at != "" {
 		atime, err := s2UnixNano(at)
 		if err != nil {
 			debug.AssertNoErr(err)
@@ -466,7 +466,7 @@ func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
 		debug.AssertNoErr(err) // Content-Length is already parsed and validated
 		oa.Size = size
 	}
-	if v := hdr.Get(apc.HdrObjVersion); v != "" {
+	if v := cos.GetHdr(hdr, apc.HdrObjVersion); v != "" {
 		oa.Ver = new(v)
 	}
 

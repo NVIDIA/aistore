@@ -654,7 +654,7 @@ func etlTxnBegin(c *txnCln, initMsg etl.InitMsg) (podMap etl.PodMap, err error) 
 		debug.Func(func() {
 			debug.Assert(c.uuid == res.header.Get(apc.HdrXactionID), "expected xid", c.uuid, "got", res.header.Get(apc.HdrXactionID))
 		})
-		cos.MustMarshalFromString(res.header.Get(apc.HdrETLPodInfo), &podInfo)
+		cos.MustMarshalFromString(cos.GetHdr(res.header, apc.HdrETLPodInfo), &podInfo)
 		podMap[res.si.ID()] = podInfo
 	}
 	freeBcastRes(results)

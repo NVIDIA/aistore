@@ -129,9 +129,9 @@ const (
 	HdrPromoteNamesNum  = HdrPrefixAIS + "Promote-Names-Num"
 
 	// ETL
-	HdrETLPodInfo      = HdrPrefixAIS + "ETL-Pod-Info" // serialized etl.Info
+	HdrETLPodInfo      = HdrPrefixAIS + "Etl-Pod-Info" // serialized etl.Info
 	HdrDirectPutLength = HdrPrefixAIS + "Direct-Put-Length"
-	// ETL → AIS retry contract: emitted by the ETL webserver alongside HTTP 503
+	// ETL => AIS retry contract: emitted by the ETL webserver alongside HTTP 503
 	// to signal that the ETL bailed on a transient direct-put failure without
 	// trying locally (one-shot body case). AIS retries the whole PUT against
 	// the replayable LOM-backed source. See ext/etl/communicator.go.

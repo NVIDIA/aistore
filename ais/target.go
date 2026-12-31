@@ -947,8 +947,8 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 	}
 
 	var (
-		blob    = cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload))
-		thresh  = r.Header.Get(apc.HdrBlobThreshold)
+		blob    = cos.IsParseBool(cos.GetHdr(r.Header, apc.HdrBlobDownload))
+		thresh  = cos.GetHdr(r.Header, apc.HdrBlobThreshold)
 		s3conds = dpq.s3conds(r.Header)
 	)
 	// regular GET handles version selection
@@ -967,7 +967,7 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		goi.atime = time.Now().UnixNano()
 		goi.ltime = mono.NanoTime()
 		if dpq.sys.ptime != "" {
-			if d := ptLatency(goi.atime, dpq.sys.ptime, r.Header.Get(apc.HdrSenderIsPrimary)); d > 0 {
+			if d := ptLatency(goi.atime, dpq.sys.ptime, cos.GetHdr(r.Header, apc.HdrSenderIsPrimary)); d > 0 {
 				t.statsT.Add(stats.GetRedirLatency, d)
 			}
 		}
@@ -1155,7 +1155,7 @@ func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom
 	{
 		poi.atime = time.Now().UnixNano()
 		if dpq.sys.ptime != "" {
-			if d := ptLatency(poi.atime, dpq.sys.ptime, r.Header.Get(apc.HdrSenderIsPrimary)); d > 0 {
+			if d := ptLatency(poi.atime, dpq.sys.ptime, cos.GetHdr(r.Header, apc.HdrSenderIsPrimary)); d > 0 {
 				t.statsT.Add(stats.PutRedirLatency, d)
 			}
 		}
@@ -1507,7 +1507,7 @@ func (t *target) putApndArch(r *http.Request, lom *core.LOM, started int64, dpq 
 			filename = rel
 		}
 	}
-	if s := r.Header.Get(apc.HdrPutApndArchFlags); s != "" {
+	if s := cos.GetHdr(r.Header, apc.HdrPutApndArchFlags); s != "" {
 		var errV error
 		if flags, errV = strconv.ParseInt(s, 10, 64); errV != nil {
 			return http.StatusBadRequest,

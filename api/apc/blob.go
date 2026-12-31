@@ -8,7 +8,6 @@ package apc
 import (
 	"fmt"
 	"net/http"
-	"net/textproto"
 	"strconv"
 	"time"
 
@@ -40,12 +39,9 @@ type BlobMsg struct {
 
 // in re LatestVer, see also: `QparamLatestVer`, 'versioning.validate_warm_get'
 
-// using textproto.CanonicalMIMEHeaderKey() to check presence -
-// if a given key is present and is an empty string, it's an error
+// distinguish absent headers from explicitly empty values (invalid)
 func (msg *BlobMsg) FromHeader(hdr http.Header) error {
-	canWorkers := textproto.CanonicalMIMEHeaderKey(HdrBlobWorkers)
-	valWorkers, okw := hdr[canWorkers]
-	if okw {
+	if valWorkers, ok := hdr[HdrBlobWorkers]; ok {
 		// single value
 		nw, err := strconv.ParseInt(valWorkers[0], 10, 16)
 		if err != nil {
@@ -57,9 +53,7 @@ func (msg *BlobMsg) FromHeader(hdr http.Header) error {
 		msg.NumWorkers = int(nw)
 	}
 
-	canChunkSz := textproto.CanonicalMIMEHeaderKey(HdrBlobChunk)
-	valChunkSz, okz := hdr[canChunkSz]
-	if okz {
+	if valChunkSz, ok := hdr[HdrBlobChunk]; ok {
 		// single value
 		chunk, err := cos.ParseSize(valChunkSz[0], "")
 		if err != nil {
@@ -68,9 +62,7 @@ func (msg *BlobMsg) FromHeader(hdr http.Header) error {
 		msg.ChunkSize = chunk
 	}
 
-	canTimeout := textproto.CanonicalMIMEHeaderKey(HdrBlobReadTimeout)
-	valTimeout, okt := hdr[canTimeout]
-	if okt {
+	if valTimeout, ok := hdr[HdrBlobReadTimeout]; ok {
 		// single value
 		d, err := time.ParseDuration(valTimeout[0])
 		if err != nil {

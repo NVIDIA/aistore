@@ -112,13 +112,13 @@ func RxAnyStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// intra-cluster security
+	senderID := cos.GetHdr(r.Header, apc.HdrSenderID)
 	if g.verify != nil {
-		sessID, err := strconv.ParseInt(r.Header.Get(apc.HdrSessID), 10, 64)
+		sessID, err := strconv.ParseInt(cos.GetHdr(r.Header, apc.HdrSessID), 10, 64)
 		if err != nil {
 			cmn.WriteErr(w, r, err, http.StatusBadRequest)
 			return
 		}
-		senderID := r.Header.Get(apc.HdrSenderID)
 		if err := g.verify(trname, sessID, senderID, r); err != nil {
 			cmn.WriteErr(w, r, err, http.StatusForbidden)
 			return
@@ -127,7 +127,7 @@ func RxAnyStream(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		config = cmn.GCO.Get()
-		it     = &iterator{handler: h, sid: r.Header.Get(apc.HdrSenderID)}
+		it     = &iterator{handler: h, sid: senderID}
 	)
 	debug.Assert(config.Transport.IdleTeardown > 0, "invalid config ", config.Transport)
 	it.initBody(w, r)
@@ -167,7 +167,7 @@ func (it *iterator) initBody(w http.ResponseWriter, r *http.Request) {
 	if tout := cmn.Rom.RxTimeout(); !it.handler.skipRxTimeout && tout > 0 {
 		it.initRx(w, r.Body, tout)
 	}
-	if compressionType := r.Header.Get(apc.HdrCompress); compressionType != "" {
+	if compressionType := cos.GetHdr(r.Header, apc.HdrCompress); compressionType != "" {
 		debug.Assert(compressionType == apc.LZ4Compression)
 		it.lz4 = lz4.NewReader(it.body)
 		it.body = it.lz4

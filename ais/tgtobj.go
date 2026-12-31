@@ -2038,8 +2038,8 @@ func newErrGetTxSevere(err error, lom *core.LOM, tag string) error {
 
 func (a *apndOI) do(r *http.Request) (packedHdl string, ecode int, err error) {
 	var (
-		cksumValue    = r.Header.Get(apc.HdrObjCksumVal)
-		cksumType     = r.Header.Get(apc.HdrObjCksumType)
+		cksumValue    = cos.GetHdr(r.Header, apc.HdrObjCksumVal)
+		cksumType     = cos.GetHdr(r.Header, apc.HdrObjCksumType)
 		contentLength = r.Header.Get(cos.HdrContentLength)
 	)
 	if contentLength != "" {

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/NVIDIA/aistore/cmn/debug"
 )
 
 // this source contains standard and 3rd party HTTP headers
@@ -107,6 +109,15 @@ const (
 	AzCksumHeader   = "Content-MD5"
 	AzVersionHeader = HdrETag
 )
+
+// like http.Header.Get for an already canonical key
+func GetHdr(hdr http.Header, key string) string {
+	debug.AssertFunc(func() bool { return key == http.CanonicalHeaderKey(key) }, key)
+	if v := hdr[key]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
 
 // parse HdrAccept for ContentMsgPack
 // e.g.: "application/json", "application/msgpack;q=0.5", "application/msgpack, */*"
