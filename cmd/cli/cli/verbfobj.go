@@ -191,6 +191,10 @@ func (p *uparams) do(c *cli.Context) error {
 	close(u.errCh)
 
 	if u.showProgress {
+		// a failed PUT may have read only part of the file
+		if !u.barSize.Completed() {
+			u.barSize.Abort(true)
+		}
 		u.progress.Wait()
 		fmt.Fprint(c.App.Writer, u.errSb.String())
 	}
@@ -243,7 +247,7 @@ func (p *uparams) _putOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, 
 		SkipVC:     skipVC,
 	}
 	if isTout {
-		putArgs.BaseParams.Client.Timeout = longClientTimeout
+		extendTimeout(&putArgs.BaseParams)
 	}
 
 	// encode special symbols
@@ -251,6 +255,18 @@ func (p *uparams) _putOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, 
 
 	_, err = api.PutObject(&putArgs)
 	return
+}
+
+// extend client timeout to retry PUT
+// - do not modify the shared client
+// - zero timeout means no timeout
+func extendTimeout(bp *api.BaseParams) {
+	if t := bp.Client.Timeout; t == 0 || t >= longClientTimeout {
+		return
+	}
+	client := *bp.Client
+	client.Timeout = longClientTimeout
+	bp.Client = &client
 }
 
 func (p *uparams) _a2aOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, skipVC bool) error {
@@ -298,16 +314,19 @@ func (p *uparams) _a2aOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, 
 func (u *uctx) run(c *cli.Context, p *uparams, fobj fobj) {
 	fh, bar, err := u.init(c, fobj)
 	if err == nil {
-		updateBar := func(n int, _ error) {
-			if !u.showProgress {
-				return
-			}
-			u.barSize.IncrBy(n)
-			if bar != nil {
-				bar.IncrBy(n)
-			}
+		var reader cos.ReadOpenCloser = fh
+		if u.showProgress {
+			reader = newRocCb(fh, func(n int, _ error) {
+				u.barSize.IncrBy(n)
+				if bar != nil {
+					bar.IncrBy(n)
+				}
+			})
 		}
-		u.do(c, p, fobj, fh, updateBar)
+		u.do(c, p, fobj, reader)
+		if bar != nil && !bar.Completed() {
+			bar.Abort(true)
+		}
 	}
 	u.fini(c, p, fobj)
 }
@@ -315,16 +334,10 @@ func (u *uctx) run(c *cli.Context, p *uparams, fobj fobj) {
 func (u *uctx) init(c *cli.Context, fobj fobj) (fh *cos.FileHandle, bar *mpb.Bar, err error) {
 	fh, err = cos.NewFileHandle(fobj.path)
 	if err != nil {
-		str := fmt.Sprintf("Failed to open %q: %v\n", fobj.path, err)
-		if u.showProgress {
-			u.errSb.WriteString(str)
-		} else {
-			fmt.Fprint(c.App.Writer, str)
-		}
-		u.errCount.Inc()
+		u.failed(c, fobj.path, fmt.Sprintf("Failed to open %q: %v\n", fobj.path, err))
 		return nil, nil, err
 	}
-	if !u.showProgress || !u.verbose {
+	if !u.showProgress || !u.verbose || fobj.size == 0 {
 		return fh, nil, nil
 	}
 
@@ -347,20 +360,19 @@ func (u *uctx) init(c *cli.Context, fobj fobj) (fh *cos.FileHandle, bar *mpb.Bar
 	return fh, bar, nil
 }
 
-func (u *uctx) do(c *cli.Context, p *uparams, fobj fobj, fh *cos.FileHandle, updateBar func(int, error)) {
+func (u *uctx) do(c *cli.Context, p *uparams, fobj fobj, reader cos.ReadOpenCloser) {
 	var (
-		err         error
-		skipVC      = flagIsSet(c, skipVerCksumFlag)
-		countReader = newRocCb(fh, updateBar /*progress callback*/, 0)
-		iters       = 1
-		isTout      bool
+		err    error
+		skipVC = flagIsSet(c, skipVerCksumFlag)
+		iters  = 1
+		isTout bool
 	)
 	iters += parseRetriesFlag(c, putRetriesFlag, false /*warn*/)
 
 	switch p.wop.verb() {
 	case "PUT":
 		for i := range iters {
-			err = p._putOne(c, fobj, countReader, skipVC, isTout)
+			err = p._putOne(c, fobj, reader, skipVC, isTout)
 			if err == nil {
 				if i > 0 {
 					fmt.Fprintf(c.App.Writer, "[#%d] %s - done.\n", i+1, fobj.path)
@@ -373,18 +385,18 @@ func (u *uctx) do(c *cli.Context, p *uparams, fobj fobj, fh *cos.FileHandle, upd
 				fmt.Fprintln(c.App.ErrWriter, s)
 				briefPause(1)
 
-				ffh, errO := fh.OpenDup()
+				r, errO := reader.Open()
 				if errO != nil {
 					fmt.Fprintf(c.App.ErrWriter, "failed to reopen %s: %v\n", fobj.path, errO)
 					break
 				}
-				countReader = newRocCb(ffh, updateBar /*progress callback*/, 0)
-				isTout = cos.IsErrClientTimeout(err)
+				reader = r
+				isTout = isTout || cos.IsErrClientTimeout(err)
 			}
 		}
 	case "APPEND":
 		// TODO: retry as well
-		err = p._a2aOne(c, fobj, countReader, skipVC)
+		err = p._a2aOne(c, fobj, reader, skipVC)
 	default:
 		debug.Func(func() { debug.Assert(false, p.wop.verb()) }) // "ARCHIVE"
 		actionWarnf(c, "%q "+NIY, p.wop.verb())
@@ -393,16 +405,22 @@ func (u *uctx) do(c *cli.Context, p *uparams, fobj fobj, fh *cos.FileHandle, upd
 	if err != nil {
 		e := stripErr(err)
 		str := fmt.Sprintf("Failed to %s %s => %s: %v\n", p.wop.verb(), fobj.path, p.bck.Cname(fobj.dstName), e)
-		if u.showProgress {
-			u.errSb.WriteString(str)
-		} else {
-			fmt.Fprint(c.App.ErrWriter, str)
-		}
-		u.errCount.Inc()
-		u.errCh <- fobj.path
+		u.failed(c, fobj.path, str)
 	} else if u.verbose && !u.showProgress && !p.dryRun {
 		fmt.Fprintf(c.App.Writer, "%s -> %s\n", fobj.path, fobj.dstName) // needed?
 	}
+}
+
+func (u *uctx) failed(c *cli.Context, path, msg string) {
+	if u.showProgress {
+		u.mx.Lock()
+		u.errSb.WriteString(msg)
+		u.mx.Unlock()
+	} else {
+		fmt.Fprint(c.App.ErrWriter, msg)
+	}
+	u.errCount.Inc()
+	u.errCh <- path
 }
 
 func (u *uctx) fini(c *cli.Context, p *uparams, f fobj) {
@@ -433,10 +451,9 @@ func (u *uctx) fini(c *cli.Context, p *uparams, f fobj) {
 
 func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.FileInfo) error {
 	var (
-		reader   cos.ReadOpenCloser
 		progress *mpb.Progress
 		bars     []*mpb.Bar
-		cksum    *cos.Cksum
+		fileSize = finfo.Size()
 	)
 	if flagIsSet(c, dryRunFlag) {
 		// resulting message printed upon return
@@ -447,8 +464,7 @@ func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.File
 		return err
 	}
 
-	// Multipart upload path
-	fileSize := finfo.Size()
+	// multipart upload
 	if flagIsSet(c, chunkSizeFlag) {
 		chunkSize, err := parseSizeFlag(c, chunkSizeFlag)
 		if err != nil {
@@ -467,37 +483,31 @@ func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.File
 		}
 	}
 
-	// Regular single file upload path
+	// single PUT
 	fh, err := cos.NewFileHandle(path)
 	if err != nil {
 		return err
 	}
-	reader = fh
-	if flagIsSet(c, progressFlag) {
-		// setup progress bar
-		args := barArgs{barType: sizeArg, barText: objName, total: finfo.Size()}
-		progress, bars = simpleBar(args)
-
-		cb := func(n int, _ error) { bars[0].IncrBy(n) }
-		reader = newRocCb(fh, cb, 0)
-	}
-
 	putArgs := api.PutArgs{
 		BaseParams: apiBP,
 		Bck:        bck,
 		ObjName:    objName,
-		Reader:     reader,
+		Reader:     fh,
+		Size:       uint64(fileSize),
 		Cksum:      cksum,
 		SkipVC:     flagIsSet(c, skipVerCksumFlag),
 	}
-	// encode special symbols
+	if fileSize > 0 && flagIsSet(c, progressFlag) {
+		progress, bars = simpleBar(barArgs{barType: sizeArg, barText: objName, total: fileSize})
+		cb := func(n int, _ error) { bars[0].IncrBy(n) }
+		putArgs.Reader = newRocCb(fh, cb)
+	}
+
 	var warned bool
 	putArgs.ObjName = warnEscapeObjName(c, putArgs.ObjName, &warned)
 
-	iters := 1
-	iters += parseRetriesFlag(c, putRetriesFlag, true /*warn*/)
-
-	for i := range iters {
+	retries := parseRetriesFlag(c, putRetriesFlag, true /*warn*/)
+	for i := 0; ; i++ {
 		_, err = api.PutObject(&putArgs)
 		if err == nil {
 			if i > 0 {
@@ -505,28 +515,32 @@ func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.File
 			}
 			break
 		}
-
-		if e, ok := err.(*cmn.ErrCreateHreq); ok {
-			return e
+		if _, ok := err.(*cmn.ErrCreateHreq); ok || i == retries {
+			break
 		}
 
-		e := stripErr(err)
-		if i < iters-1 {
-			s := fmt.Sprintf("[#%d] %s: %v - retrying...", i+1, path, e)
-			fmt.Fprintln(c.App.ErrWriter, s)
-			briefPause(1)
-
-			if cos.IsErrClientTimeout(err) {
-				putArgs.BaseParams.Client.Timeout = longClientTimeout
-			}
-			putArgs.Reader, err = fh.Open()
+		fmt.Fprintf(c.App.ErrWriter, "[#%d] %s: %v - retrying...\n", i+1, path, stripErr(err))
+		briefPause(1)
+		if cos.IsErrClientTimeout(err) {
+			extendTimeout(&putArgs.BaseParams)
+		}
+		// reopen through the progress wrapper, if any
+		putArgs.Reader, err = putArgs.Reader.Open()
+		if err != nil {
+			break
 		}
 	}
 	if progress != nil {
+		if err != nil {
+			bars[0].Abort(true)
+		} else {
+			bars[0].SetTotal(fileSize, true)
+		}
 		progress.Wait()
 	}
-
-	actionDonef(c, "PUT %q => %s\n", path, bck.Cname(objName))
+	if err == nil {
+		actionDonef(c, "PUT %q => %s\n", path, bck.Cname(objName))
+	}
 	return err
 }
 
@@ -581,7 +595,7 @@ func putAppendChunks(c *cli.Context, bck cmn.Bck, objName string, r io.Reader, c
 				pi.printProgress(int64(n))
 			}
 
-			reader = newRocCb(fh, readCb, 0)
+			reader = newRocCb(fh, readCb)
 		}
 		if i == 0 {
 			// overwrite, if exists

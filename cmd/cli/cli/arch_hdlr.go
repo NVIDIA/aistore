@@ -407,6 +407,8 @@ func a2aRegular(c *cli.Context, a *archput) error {
 	var (
 		reader   cos.ReadOpenCloser
 		progress *mpb.Progress
+		bars     []*mpb.Bar
+		fileSize = a.src.finfo.Size()
 	)
 	if flagIsSet(c, dryRunFlag) {
 		// resulting message printed upon return
@@ -417,20 +419,10 @@ func a2aRegular(c *cli.Context, a *archput) error {
 		return err
 	}
 	reader = fh
-	if flagIsSet(c, progressFlag) {
-		fi, err := fh.Stat()
-		if err != nil {
-			return err
-		}
-		// setup progress bar
-		var (
-			bars []*mpb.Bar
-			args = barArgs{barType: sizeArg, barText: a.dst.oname, total: fi.Size()}
-		)
-		progress, bars = simpleBar(args)
-
+	if fileSize > 0 && flagIsSet(c, progressFlag) {
+		progress, bars = simpleBar(barArgs{barType: sizeArg, barText: a.dst.oname, total: fileSize})
 		cb := func(n int, _ error) { bars[0].IncrBy(n) }
-		reader = newRocCb(fh, cb, 0)
+		reader = newRocCb(fh, cb)
 	}
 	putArgs := api.PutArgs{
 		BaseParams: apiBP,
@@ -438,7 +430,7 @@ func a2aRegular(c *cli.Context, a *archput) error {
 		ObjName:    a.dst.oname,
 		Reader:     reader,
 		Cksum:      nil,
-		Size:       uint64(a.src.finfo.Size()),
+		Size:       uint64(fileSize),
 		SkipVC:     flagIsSet(c, skipVerCksumFlag),
 	}
 	putApndArchArgs := api.PutApndArchArgs{
@@ -454,6 +446,9 @@ func a2aRegular(c *cli.Context, a *archput) error {
 	}
 	err = api.PutApndArch(&putApndArchArgs)
 	if progress != nil {
+		if err != nil {
+			bars[0].Abort(true)
+		}
 		progress.Wait()
 	}
 	return err
@@ -605,7 +600,9 @@ loop:
 
 				name := fmt.Sprintf("%s%s", name, ext)
 				sgl := mm.NewSGL(fileSize * int64(fileCnt))
-				defer sgl.Free()
+				// net/http may still read the body after PutObject returns
+				rdr := memsys.NewGuardReader(sgl)
+				defer rdr.Free()
 
 				if err := genOne(sgl, ext, i*fileCnt, (i+1)*fileCnt, fileCnt, int(fileSize), fileExts, format, outFnameTemplate); err != nil {
 					return err
@@ -614,7 +611,8 @@ loop:
 					BaseParams: apiBP,
 					Bck:        bck,
 					ObjName:    name,
-					Reader:     sgl,
+					Reader:     rdr,
+					Size:       uint64(sgl.Size()),
 					SkipVC:     true,
 				}
 				_, err := api.PutObject(&putArgs)

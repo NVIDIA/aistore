@@ -8,11 +8,10 @@ package cli
 import (
 	"fmt"
 	"io"
-	"math"
 	"os"
 
+	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/debug"
 
 	"github.com/urfave/cli"
 )
@@ -22,10 +21,10 @@ const (
 )
 
 type rocCb struct {
-	roc           cos.ROCS
-	cb            func(int, error)
-	readBytes     int // bytes read since last `Open`.
-	reportedBytes int // vs reopen
+	roc       cos.ROCS
+	cb        func(int, error)
+	reported  *atomic.Int64 // max bytes reported so far; shared across reopens (redirect, retry)
+	readBytes int64         // current position
 }
 
 // interface guard
@@ -38,21 +37,18 @@ var (
 // rocCb //
 ///////////
 
-func newRocCb(roc cos.ROCS, readCb func(int, error), reportedBytes int) *rocCb {
-	return &rocCb{
-		roc:           roc,
-		cb:            readCb,
-		reportedBytes: reportedBytes,
-	}
+func newRocCb(roc cos.ROCS, readCb func(int, error)) *rocCb {
+	return &rocCb{roc: roc, cb: readCb, reported: atomic.NewInt64(0)}
 }
 
 func (r *rocCb) Read(p []byte) (n int, err error) {
 	n, err = r.roc.Read(p)
-	debug.Assert(r.readBytes < math.MaxInt-n)
-	r.readBytes += n
-	if delta := r.readBytes - r.reportedBytes; delta > 0 {
-		r.cb(delta, err)
-		r.reportedBytes += delta
+	r.readBytes += int64(n)
+	for prev := r.reported.Load(); r.readBytes > prev; prev = r.reported.Load() {
+		if r.reported.CAS(prev, r.readBytes) {
+			r.cb(int(r.readBytes-prev), err)
+			break
+		}
 	}
 	return n, err
 }
@@ -62,13 +58,17 @@ func (r *rocCb) Open() (cos.ReadOpenCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newRocCb(roc2, r.cb, r.reportedBytes), nil
+	return &rocCb{roc: roc2, cb: r.cb, reported: r.reported}, nil
 }
 
 func (r *rocCb) Close() error { return r.roc.Close() }
 
 func (r *rocCb) Seek(offset int64, whence int) (int64, error) {
-	return r.roc.Seek(offset, whence)
+	pos, err := r.roc.Seek(offset, whence)
+	if err == nil {
+		r.readBytes = pos
+	}
+	return pos, err
 }
 
 //

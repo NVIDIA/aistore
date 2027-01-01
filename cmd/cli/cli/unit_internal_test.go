@@ -1588,3 +1588,35 @@ func TestBpropsFilterExtraOCI(t *testing.T) {
 	tassert.Fatalf(t, bpropsFilterExtra(c, "extra.oci.region"), "expected OCI extra props to be included")
 	tassert.Fatalf(t, !bpropsFilterExtra(c, "extra.aws.profile"), "expected non-OCI extra props to be excluded")
 }
+
+// redirect and retry both reopen the original reader: must not report the same bytes twice
+func TestProgressReopen(t *testing.T) {
+	const size = 64 * cos.KiB
+	path := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(path, make([]byte, size), cos.PermRWR); err != nil {
+		t.Fatal(err)
+	}
+	fh, err := cos.NewFileHandle(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		reported int64
+		orig     = newRocCb(fh, func(n int, _ error) { reported += int64(n) })
+	)
+	defer orig.Close()
+	for _, n := range []int64{size / 2, size} { // interrupted, retried
+		r, err := orig.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.CopyN(io.Discard, r, n)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reported != n {
+			t.Fatalf("reported %d, expected %d", reported, n)
+		}
+	}
+}

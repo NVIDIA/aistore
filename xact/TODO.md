@@ -97,28 +97,49 @@ Goal: one mechanism for backend throttling; retain distinct handling for other r
 
 ## Disproportionate wait times for small jobs
 
-In [arc_test.in](../cmd/cli/test/arc_test.in), each `ais archive bucket` command reads at most
-three 11-byte objects. On a local two-target cluster, the four commands that wait for completion
-took 37s in total (8.9–9.5s each), including the expected failure on a missing object.
-The command without `--wait` or `--timeout` returned in 0.1s after submission.
+Waiting for any job that idles before finishing takes at least 8s, no matter how small the job is.
+The cost comes from the common code (`xact/api*`, `xact/demand.go`, `api/xaction.go`) and applies to all
+kinds with `Idles: true` in [xact.Table](api_table.go): archive, copy-objects, etl-objects, EC get, put, and
+respond, put-copies, download, list, get-batch, and shard-index-demand.
 
-- [The CLI](../cmd/cli/cli/arch_hdlr.go) waits for the shared archive xaction to go idle.
-  Another request for the same bucket pair can extend the wait and contribute unrelated errors.
-- [DemandBase.IsIdle](demand.go) requires `max(MaxKeepalive() + 1s, 4s)` since the last
-  pending work item completed (6s with `timeout.max_keepalive=5s`).
-- [snapsIdle.check](api_wait.go) requires two consecutive idle observations.
-  [pollAny](../api/xaction.go) waits another `MinPollTime` (2s) after the first.
+With `timeout.max_keepalive=5s`, the minimum is 6s + 2s:
 
-Investigate waiting for a specific work item by its ID (WID). Currently, `api.ArchiveMultiObj`
-returns only the job ID. For archive, report success only after the designated target accounts for all peer sends and finalizes the shard
-(see [XactArch.finishWI](xs/archive.go)).
-Preserve per-request errors, aborts and timeouts. An existing destination object alone cannot
-prove that an overwrite succeeded.
+- [DemandBase.IsIdle](demand.go): `max(MaxKeepalive() + 1s, 4s)` since the last pending work item completed;
+  grows with `timeout.max_keepalive`
+- [snapsIdle.check](api_wait.go): two consecutive idle observations, `MinPollTime` (2s) apart
+- [pollAny](../api/xaction.go): in addition, the interval between polls grows with the specified timeout: up to 1s for
+  the default 1m, 9s for 10m, and `MaxProbingFreq` (30s) at most. A longer timeout delays the first idle observation
+- [WaitForXaction](../api/xaction.go) selects the idle condition by kind: all callers pay, including CLI `--wait` and tests
 
-Test overlapping requests on the same bucket pair, a slow peer and a failed overwrite.
-Measure time from finalization to CLI return separately from
-[data mover teardown](#data-mover-finish-without-the-receive-side-quiesce).
-Avoid shortening the idle window globally or increasing cluster-wide polling for large jobs.
+E.g. local playground run (three 3-byte objects, three local targets):
+
+| Command | Waits for | Time |
+| --- | --- | --- |
+| `ais archive bucket --list ... --wait` | idle | 9.0s |
+| `ais cp --list ... --wait` | idle | 8.1s |
+| `ais cp --list ... --timeout 10m` | idle | 11.5s |
+| `ais cp BUCKET BUCKET --wait` | finished | 2.0s |
+
+It adds up: the four waiting commands in [arc_test.in](../cmd/cli/test/arc_test.in) take 37s in total.
+
+Correctness: the job is shared. Another request with the same source and destination buckets can extend the wait
+and contribute unrelated errors.
+
+Direction:
+
+- wait for a specific work item by its ID (WID) rather than for the shared job to go idle; start with archive,
+  copy-objects, and etl-objects. Currently, the respective APIs return only the job ID
+- complete a work item only when all its participants are done; e.g., for archive: after the designated target
+  accounts for all peer sends and finalizes the shard (see [XactArch.finishWI](xs/archive.go))
+- kinds with no client-visible work item (EC, put-copies): consider reporting the number of pending work items in
+  the snapshot, to tell "nothing to do" from "idle long enough". A zero count on one target does not prove that
+  other targets have nothing in flight
+- preserve per-request errors, aborts, and timeouts. An existing destination object alone does not prove that an
+  overwrite succeeded
+- do not shorten the idle window globally, and do not increase cluster-wide polling for large jobs
+
+Test overlapping requests with the same source and destination, a slow peer, and a failed overwrite.
+Measure separately from [data mover teardown](#data-mover-finish-without-the-receive-side-quiesce), which adds its own wait.
 
 ## Data mover: finish without the receive-side quiesce
 
