@@ -219,6 +219,8 @@ S3 requests for an object name that ends with a slash (`a/`), including the enco
 
 This includes zero-size "directory marker" objects that some S3 clients create (and probe for) to represent empty directories. AIS does not need them: list objects with prefix and delimiter instead.
 
+**Known limitation.** After you delete the last key under `p/ab0/` in an AIS bucket, a listing with `prefix=p/ab&delimiter=/` may still return `p/ab0/` in `CommonPrefixes`. To check whether any keys remain, list with `prefix=p/ab0/` and omit the delimiter.
+
 ---
 
 ### Checksum considerations

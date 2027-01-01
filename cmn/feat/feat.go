@@ -39,7 +39,7 @@ const (
 	DontAllowPassingFQNtoETL  // do not allow passing fully-qualified name of a locally stored object to (local) ETL containers
 	IgnoreLimitedCoexistence  // run in presence of "limited coexistence" type conflicts (same as e.g. CopyBckMsg.Force but globally)
 	S3PresignedRequest        // pass-through client-signed (presigned) S3 requests for subsequent authentication by S3
-	DontOptimizeVirtualDir    // when prefix doesn't end with '/' and is a subdirectory: don't assume there are no _prefixed_ obj names
+	DontOptimizeVirtualDir    // no effect since v5.3. Use a trailing slash to list a virtual directory directly
 	DisableColdGET            // disable cold-GET (from remote bucket)
 	StreamingColdGET          // write and transmit cold-GET content back to user in parallel, without _finalizing_ in-cluster object
 	S3ReverseProxy            // intra-cluster communications: instead of regular HTTP redirects reverse-proxy S3 API calls to designated targets

@@ -6,11 +6,14 @@
 package fs_test
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -231,5 +234,85 @@ func TestWalkPrefix(t *testing.T) {
 		tassert.CheckFatal(t, fs.WalkPrefix(opts, test.prefix))
 		sort.Strings(got)
 		tassert.Errorf(t, reflect.DeepEqual(got, test.want), "prefix %q: got %v, want %v", test.prefix, got, test.want)
+	}
+}
+
+// keep the directory and its prefixed siblings on the same mountpath
+func TestWalkBckPrefix(t *testing.T) {
+	bck := cmn.Bck{Name: "name", Provider: apc.AIS}
+	fs.NewTestMFS(mock.NewIOS())
+	mi, err := fs.AddTestMpath(t.TempDir(), "daeID")
+	tassert.CheckFatal(t, err)
+	bdir := mi.MakePathCT(&bck, fs.ObjCT)
+
+	// shortened (FNTL) name at the bucket root: original name may have the prefix
+	short := fs.ShortenFntl("long-name")
+	tassert.CheckFatal(t, cos.CreateDir(bdir))
+	tassert.CheckFatal(t, os.WriteFile(filepath.Join(bdir, short), nil, cos.PermRWR))
+
+	for _, dir := range []string{"", "p/q/"} {
+		for _, name := range []string{"ab-1", "ab/x", "ab/y/z", "ab0/w", "ac", "other/file"} {
+			fqn := filepath.Join(bdir, dir+name)
+			tassert.CheckFatal(t, cos.CreateDir(filepath.Dir(fqn)))
+			tassert.CheckFatal(t, os.WriteFile(fqn, nil, cos.PermRWR))
+		}
+		for _, test := range []struct {
+			prefix string
+			want   []string
+		}{
+			{"ab", []string{"ab-1", "ab/x", "ab/y/z", "ab0/w"}},
+			{"ab/", []string{"ab/x", "ab/y/z"}},
+			{"ab-", []string{"ab-1"}},
+			{"ab-1/x", nil},
+			{"missing/x", nil},
+		} {
+			var got []string
+			opts := &fs.WalkBckOpts{WalkOpts: fs.WalkOpts{
+				Bck: bck, CTs: []string{fs.ObjCT}, Sorted: true, Prefix: dir + test.prefix,
+				Callback: func(fqn string, _ fs.DirEntry) error {
+					got = append(got, fqn[len(bdir)+1:])
+					return nil
+				},
+			}}
+			tassert.CheckFatal(t, fs.WalkBck(opts))
+			for i := range test.want {
+				test.want[i] = dir + test.want[i]
+			}
+			if !strings.Contains(opts.Prefix, "/") {
+				test.want = append([]string{short}, test.want...)
+			}
+			tassert.Errorf(t, reflect.DeepEqual(got, test.want), "prefix %q: got %v, want %v", opts.Prefix, got, test.want)
+		}
+	}
+}
+
+// compare a directory, a partial name and a miss in the same wide parent
+func BenchmarkWalkPrefix(b *testing.B) {
+	bck := cmn.Bck{Name: "name", Provider: apc.AIS}
+	fs.NewTestMFS(mock.NewIOS())
+	mi, err := fs.AddTestMpath(b.TempDir(), "daeID")
+	tassert.CheckFatal(b, err)
+	root := mi.MakePathCT(&bck, fs.ObjCT)
+	tassert.CheckFatal(b, cos.CreateDir(filepath.Join(root, "p/q/ab")))
+	for i := range 64 {
+		tassert.CheckFatal(b, os.WriteFile(filepath.Join(root, "p/q/ab", strconv.Itoa(i)), nil, cos.PermRWR))
+	}
+	for i := range 10000 {
+		name := fmt.Sprintf("p/q/other-%08x", uint32(i)*2654435761)
+		tassert.CheckFatal(b, os.WriteFile(filepath.Join(root, name), nil, cos.PermRWR))
+	}
+	for _, prefix := range []string{"p/q/ab/", "p/q/ab", "p/q/a", "p/q/missing", "p/q/other-"} {
+		b.Run(prefix, func(b *testing.B) {
+			opts := &fs.WalkOpts{
+				Mi: mi, Bck: bck, CTs: []string{fs.ObjCT}, Sorted: true, Prefix: prefix,
+				Callback: func(string, fs.DirEntry) error { return nil },
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := fs.Walk(opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

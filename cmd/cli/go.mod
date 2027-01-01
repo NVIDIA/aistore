@@ -3,7 +3,7 @@ module github.com/NVIDIA/aistore/cmd/cli
 go 1.27
 
 require (
-	github.com/NVIDIA/aistore v1.5.3-0.20270101203658-dc0f570f9ec3
+	github.com/NVIDIA/aistore v1.5.3-0.20270101215032-9b015575d285
 	github.com/fatih/color v1.19.0
 	github.com/json-iterator/go v1.1.12
 	github.com/onsi/ginkgo/v2 v2.40.2

@@ -1,8 +1,8 @@
 github.com/BurntSushi/toml v1.5.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
 github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
-github.com/NVIDIA/aistore v1.5.3-0.20270101203658-dc0f570f9ec3 h1:Jf48663Xtunog7pi7xmzohstKGpxACL0DxgCTFNgJd0=
-github.com/NVIDIA/aistore v1.5.3-0.20270101203658-dc0f570f9ec3/go.mod h1:WeP5atHyzrDRWKN98QNVY/W+PolwWWspXbfSIk8Mpgg=
+github.com/NVIDIA/aistore v1.5.3-0.20270101215032-9b015575d285 h1:9Fh22teEoV/VqBgk762b43Ku44SNnC4mFm6QV4vZTiU=
+github.com/NVIDIA/aistore v1.5.3-0.20270101215032-9b015575d285/go.mod h1:WeP5atHyzrDRWKN98QNVY/W+PolwWWspXbfSIk8Mpgg=
 github.com/OneOfOne/xxhash v1.2.8 h1:31czK/TI9sNkxIKfaUfGlU47BAxQ0ztGgd9vPyqimf8=
 github.com/OneOfOne/xxhash v1.2.8/go.mod h1:eZbhyaAYD41SGSSsnmcpxVoRiQ/MPUTjUdIIOT9Um7Q=
 github.com/VividCortex/ewma v1.1.1/go.mod h1:2Tkkvm3sRDVXaiyucHiACn4cqf7DpdyLvmxzcbUokwA=

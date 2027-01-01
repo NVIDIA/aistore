@@ -76,7 +76,6 @@ const (
 	lsWantOnlyRemoteProps
 
 	// list objects without recursion (POSIX-wise).
-	// see related feature flag: feat.DontOptimizeVirtualDir
 	LsNoRecursion
 
 	// bidirectional (remote <-> in-cluster) diff requires remote metadata-capable (`HasVersioningMD`) buckets;

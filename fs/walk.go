@@ -8,7 +8,6 @@ package fs
 import (
 	"errors"
 	iofs "io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/cmn/feat"
 
 	"github.com/karrick/godirwalk"
 )
@@ -42,7 +40,7 @@ type (
 		Callback    walkFunc
 		Bck         cmn.Bck
 		Dir         string
-		Prefix      string
+		Prefix      string // sorted walk: match object names; use a trailing slash to walk a directory directly
 		CTs         []string
 		Sorted      bool // Ignored when using stdlib implementation (always sorted).
 		IncludeDirs bool // When true, directories are sent to workCh (for heap sorting) along with files.
@@ -89,7 +87,7 @@ func Walk(opts *WalkOpts) error {
 // walk the entire bucket (opts.Bck, opts.CTs) and visit only:
 // - directories on the way to (or under) `prefix`, and the files therein;
 // - root-level shortened (FNTL) names - callers must check those after resolving the original name
-// (compare w/ WalkOpts.Prefix that walks bdir/prefix only)
+// (compare w/ sorted WalkOpts.Prefix that matches on-disk names only)
 func WalkPrefix(opts *WalkOpts, prefix string) error {
 	if prefix == "" {
 		return Walk(opts)
@@ -148,20 +146,10 @@ func resolveFQNs(opts *WalkOpts) (fqns []string, err error) {
 }
 
 func _join(bdir, prefix string) string {
-	if cos.IsLastB(prefix, filepath.Separator) {
-		// easy choice: is the sub-directory to walk
-		// (ie., not walking the entire parent - just this one)
-		return bdir + cos.PathSeparator + prefix
-	}
-	if !cmn.Rom.Features().IsSet(feat.DontOptimizeVirtualDir) {
-		sub := bdir + cos.PathSeparator + prefix
-		// uneasy choice: if `sub` is an actual directory we further assume
-		// (unless user says otherwise via feature flag)
-		// _not_ to have the names that contain it as a prefix substring
-		// (as in: "subdir/foo" and "subdir_bar")
-		if finfo, err := os.Lstat(sub); err == nil && finfo.IsDir() {
-			return sub
-		}
+	// a trailing slash selects a directory; otherwise match the last component in its parent
+	dir, _ := filepath.Split(prefix)
+	if dir != "" {
+		return bdir + cos.PathSeparator + dir
 	}
 	return bdir
 }

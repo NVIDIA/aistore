@@ -507,9 +507,9 @@ var (
 	// prefix (to match)
 	listObjPrefixFlag = cli.StringFlag{
 		Name: "prefix",
-		Usage: "List objects with names starting with the specified prefix, e.g.:\n" +
-			indent4 + "\t'--prefix a/b/c' - list virtual directory a/b/c and/or objects from the virtual directory\n" +
-			indent4 + "\ta/b that have their names (relative to this directory) starting with the letter 'c'",
+		Usage: "List objects with names that start with the specified prefix, e.g.:\n" +
+			indent4 + "\t'--prefix a/b/c'\t- match a/b/c-1, a/b/c/d, and a/b/c0/x;\n" +
+			indent4 + "\t'--prefix a/b/c/'\t- list only the virtual directory a/b/c/ (trailing slash skips the parent scan);",
 	}
 	getObjPrefixFlag = cli.StringFlag{
 		Name: listObjPrefixFlag.Name,

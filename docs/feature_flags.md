@@ -62,7 +62,7 @@ The validation occurs both at the cluster level and when setting bucket properti
 | `Do-not-Allow-Passing-FQN-to-ETL` | `etl,security` | do not allow passing fully-qualified name of a locally stored object to (local) ETL containers |
 | `Ignore-LimitedCoexistence-Conflicts` | `ops,integrity-` | run in presence of "limited coexistence" type conflicts |
 | `S3-Presigned-Request(*)` | `s3,security,compat` | pass-through client-signed (presigned) S3 requests for subsequent authentication by S3 |
-| `Do-not-Optimize-Listing-Virtual-Dirs` | `overhead` | when prefix doesn't end with '/' and is a subdirectory: don't assume there are no _prefixed_ object names |
+| `Do-not-Optimize-Listing-Virtual-Dirs` | `deprecated` | no effect since v5.3. Use a trailing slash to list a virtual directory directly |
 | `Disable-Cold-GET` | `perf,integrity-` | do not perform [cold GET](/docs/overview.md#existing-datasets) request when using remote bucket |
 | `Streaming-Cold-GET` | `perf,integrity-` | write and transmit cold-GET content back to user in parallel, without _finalizing_ in-cluster object |
 | `S3-Reverse-Proxy` | `s3,net,ops` | use reverse proxy calls instead of HTTP-redirect for S3 API |
@@ -123,7 +123,7 @@ LZ4-Frame-Checksum                   lz4                    checksum lz4 frames 
 Do-not-Allow-Passing-FQN-to-ETL      etl,security           do not allow passing fully-qualified name of a locally stored object to (local) ETL containers
 Ignore-LimitedCoexistence-Conflicts  ops,integrity-         run in presence of _limited coexistence_ type conflicts (same as e.g. CopyBckMsg.Force but globally)
 S3-Presigned-Request                 s3,security,compat     (*) pass-through client-signed (presigned) S3 requests for subsequent authentication by S3
-Do-not-Optimize-Listing-Virtual-Dirs overhead               when prefix doesn't end with '/' and is a subdirectory: don't assume there are no _prefixed_ obj names
+Do-not-Optimize-Listing-Virtual-Dirs deprecated             no effect since v5.3. Use a trailing slash to list a virtual directory directly
 Disable-Cold-GET                     perf,integrity-        disable cold-GET (from remote bucket)
 Streaming-Cold-GET                   perf,integrity-        write and transmit cold-GET content back to user in parallel, without _finalizing_ in-cluster object
 S3-Reverse-Proxy                     s3,net,ops             intra-cluster communications: instead of regular HTTP redirects reverse-proxy S3 API calls to designated targets
@@ -173,7 +173,7 @@ LZ4-Frame-Checksum                   lz4                    checksum lz4 frames 
 Do-not-Allow-Passing-FQN-to-ETL      etl,security           do not allow passing fully-qualified name of a locally stored object to (local) ETL containers
 Ignore-LimitedCoexistence-Conflicts  ops,integrity-         run in presence of _limited coexistence_ type conflicts (same as e.g. CopyBckMsg.Force but globally)
 S3-Presigned-Request                 s3,security,compat     (*) pass-through client-signed (presigned) S3 requests for subsequent authentication by S3
-Do-not-Optimize-Listing-Virtual-Dirs overhead               when prefix doesn't end with '/' and is a subdirectory: don't assume there are no _prefixed_ obj names
+Do-not-Optimize-Listing-Virtual-Dirs deprecated             no effect since v5.3. Use a trailing slash to list a virtual directory directly
 Disable-Cold-GET                     perf,integrity-        disable cold-GET (from remote bucket)
 Streaming-Cold-GET                   perf,integrity-        write and transmit cold-GET content back to user in parallel, without _finalizing_ in-cluster object
 S3-Reverse-Proxy                     s3,net,ops             intra-cluster communications: instead of regular HTTP redirects reverse-proxy S3 API calls to designated targets

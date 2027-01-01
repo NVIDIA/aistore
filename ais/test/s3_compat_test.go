@@ -436,6 +436,45 @@ func TestS3ListObjectsMaxKeysNextPage(t *testing.T) {
 		"max-keys=0: expected an empty, non-truncated response")
 }
 
+// an exact directory match contributes a common prefix only while it contains keys
+func TestS3ListObjectsPrefix(t *testing.T) {
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: "test-s3-prefix-" + trand.String(6), Provider: apc.AIS}
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	for _, name := range []string{"p/ab-1", "p/ab/sub/file", "p/ab0"} {
+		reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: 16, CksumType: cos.ChecksumNone})
+		tassert.CheckFatal(t, err)
+		_, err = api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: name, Reader: reader})
+		tassert.CheckFatal(t, err)
+	}
+
+	cfg, err := config.LoadDefaultConfig(t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)), config.WithRegion(env.AwsDefaultRegion()))
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
+	client := s3.NewFromConfig(cfg)
+	check := func(want int) {
+		t.Helper()
+		out, err := client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+			Bucket: aws.String(bck.Name), Prefix: aws.String("p/ab"), Delimiter: aws.String("/"),
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(out.Contents) == 2 && aws.ToString(out.Contents[0].Key) == "p/ab-1" &&
+			aws.ToString(out.Contents[1].Key) == "p/ab0", "expected both siblings, got %v", out.Contents)
+		tassert.Fatalf(t, len(out.CommonPrefixes) == want, "got %d common prefixes, expected %d", len(out.CommonPrefixes), want)
+		if want != 0 {
+			tassert.Fatalf(t, aws.ToString(out.CommonPrefixes[0].Prefix) == "p/ab/", "expected p/ab/")
+		}
+	}
+	check(1)
+	tassert.CheckFatal(t, api.DeleteObject(bp, bck, "p/ab/sub/file"))
+	check(0)
+}
+
 func TestS3ListMultipartUploadsPages(t *testing.T) {
 	var (
 		proxyURL = tools.GetPrimaryURL()

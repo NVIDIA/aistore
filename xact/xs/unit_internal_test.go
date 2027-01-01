@@ -840,3 +840,24 @@ func TestAbortBckErr(t *testing.T) {
 		})
 	}
 }
+
+// prefix names a virtual directory: S3 (delimiter=/) vs native
+func TestCheckDirNoRecurs(t *testing.T) {
+	for _, test := range []struct {
+		prefix, dir string
+		flags       uint64
+		add, skip   bool
+	}{
+		{"ab", "ab", apc.LsIsS3, true, true},
+		{"ab/", "ab", apc.LsIsS3, false, false},
+		{"ab", "ab0", apc.LsIsS3, true, true},
+		{"ab", "ab", 0, false, false},
+		{"ab", "ab0", 0, true, true},
+	} {
+		msg := &apc.LsoMsg{Prefix: test.prefix, Flags: test.flags | apc.LsNoRecursion}
+		add, err := checkDirNoRecurs(msg, test.dir)
+		if add != test.add || (err == filepath.SkipDir) != test.skip {
+			t.Errorf("prefix %q, dir %q, flags %#x: got (%t, %v)", test.prefix, test.dir, test.flags, add, err)
+		}
+	}
+}

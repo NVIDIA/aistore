@@ -2906,8 +2906,8 @@ func TestLsoNoRecursion_NonExistingAndPartialPrefixes(t *testing.T) {
 		},
 		{
 			name:   "prefix_is_not_dir_boundary",
-			prefix: "alpha/b", // matches alpha/beta/... but isn't "alpha/b/"
-			want:   nil,
+			prefix: "alpha/b",
+			want:   map[string]bool{"alpha/beta/": true},
 		},
 		{
 			name:   "existing_dir_prefix_with_slash",

@@ -896,9 +896,19 @@ func (r *LsoXact) validateCb(fqn string, de fs.DirEntry) error {
 	}
 
 	// no recursion: check nesting level to decide whether to skip walking into this directory
-	// (the directory entry itself will be filtered in r.cb using the same CheckDirNoRecurs logic)
-	_, errN := cmn.CheckDirNoRecurs(r.walk.wi.msg.Prefix, ct.ObjectName())
+	// (the directory entry itself will be filtered in r.cb using the same checkDirNoRecurs logic)
+	_, errN := checkDirNoRecurs(r.walk.wi.msg, ct.ObjectName())
 	return errN
+}
+
+// given prefix "ab" and directory "ab/":
+// - S3 (delimiter=/): add "ab/" to the results; do not recurse
+// - native: list the directory
+func checkDirNoRecurs(msg *apc.LsoMsg, dirName string) (addDirEntry bool, _ error) {
+	if msg.IsFlagSet(apc.LsIsS3) && dirName == msg.Prefix {
+		return true, filepath.SkipDir
+	}
+	return cmn.CheckDirNoRecurs(msg.Prefix, dirName)
 }
 
 func (r *LsoXact) cb(fqn string, de fs.DirEntry) error {
@@ -911,7 +921,8 @@ func (r *LsoXact) cb(fqn string, de fs.DirEntry) error {
 		dirName := ct.ObjectName()
 
 		// Filter: only add directories that should be listed as entries
-		addDirEntry, _ := cmn.CheckDirNoRecurs(r.walk.wi.msg.Prefix, dirName)
+		msg := r.walk.wi.msg
+		addDirEntry, _ := checkDirNoRecurs(msg, dirName)
 		if !addDirEntry {
 			return nil // not a direct child of prefix, skip
 		}
@@ -922,13 +933,24 @@ func (r *LsoXact) cb(fqn string, de fs.DirEntry) error {
 		dirName += cos.PathSeparator
 
 		// start-after: same as objects
-		if dirName <= r.walk.wi.lsmsg().StartAfter {
+		if dirName <= msg.StartAfter {
 			return nil
 		}
 
 		// Deduplicate: heap output is sorted, so duplicates from different mountpaths are adjacent
 		if dirName == r.walk.lastDir {
 			return nil // skip duplicate
+		}
+		// S3: deleting the last key can leave an empty directory on this mountpath
+		// TODO: skip empty siblings (e.g., "ab0/" for prefix "ab") without recursively checking each directory
+		if msg.IsFlagSet(apc.LsIsS3) && ct.ObjectName() == msg.Prefix {
+			_, empty, err := fs.IsDirEmpty(fqn)
+			if err != nil && !cos.IsNotExist(err) {
+				return err
+			}
+			if empty || err != nil {
+				return nil
+			}
 		}
 		r.walk.lastDir = dirName
 

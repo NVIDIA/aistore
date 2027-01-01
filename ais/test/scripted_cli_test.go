@@ -407,6 +407,17 @@ func TestSpecialSymbols(t *testing.T) {
 	tassert.CheckFatal(t, err)
 }
 
+// list all names that start with a given prefix when the prefix is also a virtual directory
+func TestListPrefixUsingScript(t *testing.T) {
+	cmd := exec.Command("./scripts/ls-prefix.sh")
+
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		t.Logf("%s", out)
+	}
+	tassert.CheckFatal(t, err)
+}
+
 // 'ais start rebalance --cleanup' against a cluster with rejoin-induced misplacements
 func TestRebalanceCleanupUsingScript(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, Long: true})

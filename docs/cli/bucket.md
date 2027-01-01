@@ -426,9 +426,9 @@ OPTIONS:
                           the maximum is defined by the corresponding backend; see also '--max-pages' and '--paged' (default: 0)
    --paged                List objects page by page - one page at a time (see also '--page-size' and '--limit')
                           note: recommended for use with very large buckets
-   --prefix value         List objects with names starting with the specified prefix, e.g.:
-                          '--prefix a/b/c' - list virtual directory a/b/c and/or objects from the virtual directory
-                          a/b that have their names (relative to this directory) starting with the letter 'c'
+   --prefix value         List objects with names that start with the specified prefix, e.g.:
+                          '--prefix a/b/c'   - match a/b/c-1, a/b/c/d, and a/b/c0/x;
+                          '--prefix a/b/c/'  - list only the virtual directory a/b/c/ (trailing slash skips the parent scan);
    --props value          Comma-separated list of object properties including name, size, version, copies, and more; e.g.:
                           --props all
                           --props name,size,cached
@@ -469,7 +469,7 @@ OPTIONS:
 | --- | --- | --- | --- |
 | `--regex` | `string` | regular expression to match and select items in question | `""` |
 | `--template` | `string` | template for matching object names, e.g.: 'shard-{900..999}.tar' | `""` |
-| `--prefix` | `string` | list objects matching a given prefix | `""` |
+| `--prefix` | `string` | list matching names. Use a [trailing slash](#with-prefix) to list a virtual directory directly | `""` |
 | `--page-size` | `int` | maximum number of names per page (0 - the maximum is defined by the corresponding backend) | `0` |
 | `--props` | `string` | comma-separated list of object properties including name, size, version, copies, EC data and parity info, custom metadata, location and more; to include all properties, type '--props all' (default: "name,size") | `"name,size"` |
 | `--limit` | `int` | limit object name count (0 - unlimited) | `0` |
@@ -602,7 +602,11 @@ shard-1.tar	16.00KiB	1
 
 #### With prefix
 
-List objects which match given prefix.
+**Use a trailing slash when listing a virtual directory.** For example, `ais ls ais://bucket_name --prefix images/` starts directly in `images/` on each AIS mountpath. This avoids scanning the parent, which can contain millions of entries.
+
+Without the trailing slash, `--prefix images` also matches names such as `images-1.tar` and `images2026/part.tar`. For a nested prefix such as `train/images`, AIS scans the entries in `train/` and descends only into matching directories.
+
+To match the beginning of a file name, omit the slash.
 
 ```console
 $ ais ls ais://bucket_name --prefix "shard-1"

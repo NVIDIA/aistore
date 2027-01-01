@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -64,12 +65,21 @@ func (godir) walk(fqns []string, opts *WalkOpts) error {
 		Unsorted:      !opts.Sorted,
 		ScratchBuffer: scratch,
 	}
+	_, prefix := filepath.Split(opts.Prefix)
 	for _, fqn := range fqns {
 		var err1 error
-		if opts.Sorted {
-			err1 = WalkSorted(fqn, gOpts)
-		} else {
+		switch {
+		case !opts.Sorted:
 			err1 = godirwalk.Walk(fqn, gOpts)
+		case prefix == "":
+			err1 = WalkSorted(fqn, gOpts)
+		default:
+			parent := filepath.Clean(fqn)
+			var children godirwalk.Dirents
+			children, err1 = readDirPrefix(parent, prefix, scratch)
+			if err1 == nil {
+				err1 = walkChildren(parent, children, gOpts)
+			}
 		}
 		if err1 == nil || cos.IsNotExist(err1) {
 			continue
@@ -139,6 +149,47 @@ func _walkSorted(fqn string, de *godirwalk.Dirent, gOpts *godirwalk.Options) err
 		}
 		return err
 	}
+	return walkChildren(fqn, children, gOpts)
+}
+
+// scan the parent once; e.g., "ab" must include "ab-1", "ab/x" and "ab0/y" in that order.
+// the parent itself isn't a match, including for non-recursive listings.
+// - include shortened (FNTL) names: callers must check those after resolving the original name
+// - TODO: shortened names are stored at the bucket root - not visited when prefix contains '/'
+func readDirPrefix(parent, prefix string, scratch []byte) (godirwalk.Dirents, error) {
+	fi, err := os.Lstat(parent)
+	if err != nil {
+		if cos.IsErrNotDir(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, nil
+	}
+	sc, err := godirwalk.NewScannerWithScratchBuffer(parent, scratch)
+	if err != nil {
+		return nil, err
+	}
+	var children godirwalk.Dirents
+	for sc.Scan() {
+		if name := sc.Name(); !strings.HasPrefix(name, prefix) && !IsShortFntl(name) {
+			continue
+		}
+		de, err := sc.Dirent()
+		if err != nil {
+			_ = sc.Close()
+			return nil, err
+		}
+		children = append(children, de)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return children, nil
+}
+
+func walkChildren(fqn string, children godirwalk.Dirents, gOpts *godirwalk.Options) error {
 	slices.SortFunc(children, cmpDirent)
 
 	for _, child := range children {

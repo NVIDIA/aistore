@@ -15,7 +15,6 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -31,7 +30,7 @@ func prefixCreateFiles(t *testing.T, proxyURL string, bck cmn.Bck, cksumType str
 
 	// Create specific files to test corner cases.
 	var (
-		extraNames = []string{"dir/obj01", "dir/obj02", "dir/obj03", "dir1/dir2/obj04", "dir1/dir2/obj05"}
+		extraNames = []string{"dir-obj", "dir/obj01", "dir/obj02", "dir/obj03", "dir1/dir2/obj04", "dir1/dir2/obj05"}
 		fileNames  = make([]string, 0, objCnt)
 		wg         = &sync.WaitGroup{}
 		errCh      = make(chan error, objCnt+len(extraNames))
@@ -113,12 +112,6 @@ func prefixLookupDefault(t *testing.T, proxyURL string, bck cmn.Bck, fileNames [
 
 func prefixLookupCornerCases(t *testing.T, proxyURL string, bck cmn.Bck, objNames []string, mode *lsoMode) {
 	tlog.Logln("Testing corner cases")
-
-	if bck.IsRemoteAIS() {
-		tools.EnableRemAisFeatures(t, feat.DontOptimizeVirtualDir)
-	} else {
-		tools.EnableClusterFeatures(t, feat.DontOptimizeVirtualDir)
-	}
 
 	tests := []struct {
 		title  string
