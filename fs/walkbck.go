@@ -18,6 +18,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const mpathQueueSize = 100
+
 // provides default low-level `jogger` to traverse a bucket - a poor-man's joggers of sorts
 // for those (very few) clients that don't have their own custom implementation
 

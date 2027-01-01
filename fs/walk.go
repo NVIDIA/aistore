@@ -1,32 +1,31 @@
 // Package fs provides mountpath and FQN abstractions and methods to resolve/map stored content
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  */
 package fs
 
 import (
+	"cmp"
+	"context"
 	"errors"
+	"fmt"
 	iofs "io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/memsys"
 
 	"github.com/karrick/godirwalk"
 )
 
-const (
-	// Determines the threshold of error count which will result in halting
-	// the walking operation.
-	errThreshold = 1000
-
-	// Determines the buffer size of the mpath worker queue.
-	mpathQueueSize = 100
-)
+const errThreshold = 1000 // soft errors per walk
 
 type (
 	DirEntry interface {
@@ -42,8 +41,8 @@ type (
 		Dir         string
 		Prefix      string // sorted walk: match object names; use a trailing slash to walk a directory directly
 		CTs         []string
-		Sorted      bool // Ignored when using stdlib implementation (always sorted).
-		IncludeDirs bool // When true, directories are sent to workCh (for heap sorting) along with files.
+		Sorted      bool // walk in object name order
+		IncludeDirs bool // include directories in the heap merge (WalkBck)
 	}
 
 	errCallbackWrapper struct {
@@ -51,37 +50,83 @@ type (
 	}
 
 	walkDirWrapper struct {
-		ucb func(string, DirEntry) error // user-provided callback
-		dir string                       // root pathname
+		ucb walkFunc // user-provided callback
+		dir string   // root pathname
 		errCallbackWrapper
-	}
-
-	walker interface {
-		walk(fqn []string, opts *WalkOpts) error
-		mpathChildren(opts *WalkOpts) ([]string, error)
 	}
 )
 
-// NOTE:
-// ErrWalkStopped is a control-flow sentinel used to halt walking.
-// Must not be wrapped (compare by `==`) and must not escape fs.walk().
-var ErrWalkStopped = errors.New("fs.walk stopped")
+// interface guard
+var _ DirEntry = (*godirwalk.Dirent)(nil)
 
-// /////////////////////////////////
-// HARDCODED TO GODIRWALK IMPLEMENTATION FOR BETTER MEMORY EFFICIENCY (15-30%)
-// TO SWITCH TO STANDARD LIBRARY VERSION:
-// REPLACE WITH: var useWalker walker = &stdlib{}
-// IN wd.wcb() REPLACE PathErrToAction and godirwalk.Halt
-// WITH PathWalkError and err
-// /////////////////////////////////
-var useWalker walker = &godir{}
+// stop Walk without returning an error (compare by equality, never wrap)
+var ErrWalkStopped = errors.New("fs.walk stopped")
 
 func Walk(opts *WalkOpts) error {
 	fqns, err := resolveFQNs(opts)
 	if err != nil {
 		return err
 	}
-	return useWalker.walk(fqns, opts)
+	ew := &errCallbackWrapper{}
+	scratch, slab := memsys.PageMM().AllocSize(memsys.DefaultBufSize)
+	gOpts := &godirwalk.Options{
+		ErrorCallback: ew.pathErrToAction,
+		Callback:      opts.cb,
+		Unsorted:      !opts.Sorted,
+		ScratchBuffer: scratch,
+	}
+	_, prefix := filepath.Split(opts.Prefix)
+	for _, fqn := range fqns {
+		var err1 error
+		switch {
+		case !opts.Sorted:
+			err1 = godirwalk.Walk(fqn, gOpts)
+		case prefix == "":
+			err1 = opts.walkDirSorted(filepath.Clean(fqn), gOpts)
+		default:
+			err1 = opts.walkDirPrefix(filepath.Clean(fqn), prefix, gOpts)
+		}
+		if err1 == nil || cos.IsNotExist(err1) {
+			continue
+		}
+		if cmn.IsErrMpathNotFound(err1) {
+			nlog.Errorln(err1) // mountpath is getting detached or disabled
+			continue
+		}
+		if err1 == ErrWalkStopped {
+			break
+		}
+		if cmn.IsErrAborted(err1) {
+			// preserve an earlier failure
+			if err == nil {
+				err = err1
+			}
+			continue
+		}
+		if err1 != context.Canceled && !cmn.IsErrObjNought(err1) {
+			nlog.Errorln(err1)
+		}
+		err = err1
+	}
+	slab.Free(scratch)
+	return err
+}
+
+// skip object-level errors up to the threshold
+func (ew *errCallbackWrapper) pathErrToAction(_ string, err error) godirwalk.ErrorAction {
+	switch {
+	case err == ErrWalkStopped, cmn.IsErrBucketLevel(err), ew.counter.Load() > errThreshold:
+		return godirwalk.Halt
+	case cmn.IsErrObjLevel(err):
+		ew.counter.Inc()
+		return godirwalk.SkipNode
+	default:
+		return godirwalk.Halt
+	}
+}
+
+func (opts *WalkOpts) cb(fqn string, de *godirwalk.Dirent) error {
+	return opts.Callback(fqn, de)
 }
 
 // walk the entire bucket (opts.Bck, opts.CTs) and visit only:
@@ -122,6 +167,102 @@ func WalkPrefix(opts *WalkOpts, prefix string) error {
 	return Walk(&scoped)
 }
 
+// WalkSorted walks the tree in the order of object names ("a.json" before "a/b")
+func WalkSorted(root string, gOpts *godirwalk.Options) error {
+	return walkSortedRoot(root, "", gOpts)
+}
+
+func walkSortedRoot(root, prefix string, gOpts *godirwalk.Options) error {
+	if len(gOpts.ScratchBuffer) < godirwalk.MinimumScratchBufferSize {
+		gOpts.ScratchBuffer = make([]byte, godirwalk.MinimumScratchBufferSize)
+	}
+	root = filepath.Clean(root)
+	de, err := godirwalk.NewDirent(root)
+	if err != nil {
+		if prefix != "" && cos.IsErrNotDir(err) {
+			return nil // a prefix component is an object on this mountpath
+		}
+		return err
+	}
+	if !de.IsDir() {
+		return errWalkRoot(root, prefix)
+	}
+	switch err := _walkSorted(root, de, gOpts); err {
+	case nil, filepath.SkipDir:
+		return nil
+	default:
+		return err
+	}
+}
+
+// prefix "abc/" and object "abc": nothing to walk; otherwise, the root must be a directory
+func errWalkRoot(root, prefix string) error {
+	if prefix != "" {
+		return nil
+	}
+	return fmt.Errorf("cannot walk non-directory: %s", root)
+}
+
+func _walkSorted(fqn string, de *godirwalk.Dirent, gOpts *godirwalk.Options) error {
+	if err := gOpts.Callback(fqn, de); err != nil {
+		if err == filepath.SkipDir {
+			return err
+		}
+		if gOpts.ErrorCallback(fqn, err) == godirwalk.SkipNode {
+			return nil
+		}
+		return err
+	}
+	if !de.IsDir() {
+		return nil
+	}
+	children, err := godirwalk.ReadDirents(fqn, gOpts.ScratchBuffer)
+	if err != nil {
+		if gOpts.ErrorCallback(fqn, err) == godirwalk.SkipNode {
+			return nil
+		}
+		return err
+	}
+	return walkChildren(fqn, children, gOpts)
+}
+
+func walkChildren(fqn string, children godirwalk.Dirents, gOpts *godirwalk.Options) error {
+	slices.SortFunc(children, cmpDirent)
+
+	for _, child := range children {
+		err := _walkSorted(filepath.Join(fqn, child.Name()), child, gOpts)
+		switch {
+		case err == nil:
+		case err != filepath.SkipDir:
+			return err
+		case !child.IsDir():
+			return nil // skip the remaining siblings
+		}
+	}
+	return nil
+}
+
+// sort a directory as its name with a trailing '/'
+func cmpDirent(a, b *godirwalk.Dirent) int {
+	an, bn := a.Name(), b.Name()
+	n := min(len(an), len(bn))
+	if c := strings.Compare(an[:n], bn[:n]); c != 0 {
+		return c
+	}
+	return cmp.Compare(_nextByte(an, n, a.IsDir()), _nextByte(bn, n, b.IsDir()))
+}
+
+func _nextByte(name string, n int, isDir bool) int {
+	switch {
+	case n < len(name):
+		return int(name[n])
+	case isDir:
+		return '/'
+	default:
+		return -1
+	}
+}
+
 func resolveFQNs(opts *WalkOpts) (fqns []string, err error) {
 	switch {
 	case opts.Dir != "":
@@ -129,15 +270,7 @@ func resolveFQNs(opts *WalkOpts) (fqns []string, err error) {
 		fqns = append(fqns, opts.Dir)
 	case opts.Bck.Name != "":
 		debug.Assert(len(opts.CTs) > 0)
-		// one bucket
-		for _, ct := range opts.CTs {
-			bdir := opts.Mi.MakePathCT(&opts.Bck, ct)
-			if opts.Prefix != "" {
-				fqns = append(fqns, _join(bdir, opts.Prefix))
-			} else {
-				fqns = append(fqns, bdir)
-			}
-		}
+		fqns = opts.appendCTPaths(fqns, &opts.Bck)
 	default: // all buckets
 		debug.Assert(len(opts.CTs) > 0)
 		fqns, err = allMpathCTpaths(opts)
@@ -145,17 +278,21 @@ func resolveFQNs(opts *WalkOpts) (fqns []string, err error) {
 	return
 }
 
-func _join(bdir, prefix string) string {
-	// a trailing slash selects a directory; otherwise match the last component in its parent
-	dir, _ := filepath.Split(prefix)
-	if dir != "" {
-		return bdir + cos.PathSeparator + dir
+// a trailing slash selects a directory, otherwise match the last component in its parent
+func (opts *WalkOpts) appendCTPaths(fqns []string, bck *cmn.Bck) []string {
+	dir, _ := filepath.Split(opts.Prefix)
+	for _, ct := range opts.CTs {
+		root := opts.Mi.MakePathCT(bck, ct)
+		if dir != "" {
+			root += cos.PathSeparator + dir
+		}
+		fqns = append(fqns, root)
 	}
-	return bdir
+	return fqns
 }
 
 func allMpathCTpaths(opts *WalkOpts) (fqns []string, err error) {
-	children, erc := useWalker.mpathChildren(opts)
+	children, erc := mpathChildren(opts)
 	if erc != nil {
 		return nil, erc
 	}
@@ -170,20 +307,33 @@ func allMpathCTpaths(opts *WalkOpts) (fqns []string, err error) {
 		if err := bck.ValidateName(); err != nil {
 			continue
 		}
-		for _, ct := range opts.CTs {
-			bdir := opts.Mi.MakePathCT(&bck, ct)
-			if opts.Prefix != "" {
-				fqns = append(fqns, _join(bdir, opts.Prefix))
-			} else {
-				fqns = append(fqns, bdir)
-			}
+		fqns = opts.appendCTPaths(fqns, &bck)
+	}
+	return
+}
+
+func mpathChildren(opts *WalkOpts) (children []string, err error) {
+	var (
+		fqn           = opts.Mi.MakePathBck(&opts.Bck)
+		scratch, slab = memsys.PageMM().AllocSize(memsys.DefaultBufSize)
+	)
+
+	children, err = godirwalk.ReadDirnames(fqn, scratch)
+	slab.Free(scratch)
+	if err != nil {
+		if cos.IsNotExist(err) {
+			err = nil
 		}
+		return
+	}
+	if opts.Sorted {
+		slices.Sort(children)
 	}
 	return
 }
 
 func AllMpathBcks(opts *WalkOpts) (bcks []cmn.Bck, err error) {
-	children, erc := useWalker.mpathChildren(opts)
+	children, erc := mpathChildren(opts)
 	if erc != nil {
 		return nil, erc
 	}
@@ -198,23 +348,15 @@ func AllMpathBcks(opts *WalkOpts) (bcks []cmn.Bck, err error) {
 	return
 }
 
-////////////////////
-// WalkDir & walkDirWrapper - non-recursive walk
-////////////////////
-
-// NOTE: using Go filepath.WalkDir
-// pros: lexical deterministic order; cons: reads the entire directory
+// visit regular files in lexical order, non-recursively
 func WalkDir(dir string, ucb func(string, DirEntry) error) error {
 	wd := &walkDirWrapper{dir: dir, ucb: ucb}
 	return filepath.WalkDir(dir, wd.wcb)
 }
 
-// wraps around user callback to implement default error handling and skipping.
 func (wd *walkDirWrapper) wcb(path string, de iofs.DirEntry, err error) error {
 	if err != nil {
-		// Walk and WalkDir share the same error-processing logic
-		// IF USING THE STANDARD LIBRARY: REPLACE WITH PathWalkError AND err
-		if path != wd.dir && wd.PathErrToAction(path, err) != godirwalk.Halt {
+		if path != wd.dir && wd.pathErrToAction(path, err) != godirwalk.Halt {
 			err = nil
 		}
 		return err
@@ -225,6 +367,5 @@ func (wd *walkDirWrapper) wcb(path string, de iofs.DirEntry, err error) error {
 	if !de.Type().IsRegular() {
 		return nil
 	}
-	// user callback
 	return wd.ucb(path, de)
 }

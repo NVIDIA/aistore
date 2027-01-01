@@ -43,12 +43,6 @@ The second option is the current default.
 | --- | --- |
 | `nethttp`| Use [net/http](https://pkg.go.dev/net/http) for intra-cluster transport (the default is [fasthttp](https://github.com/valyala/fasthttp)) |
 
-## fs.Walk from the standard library
-
-| build tag | comment |
-| --- | --- |
-| `stdlibwalk`| Instead of [godirwalk](https://github.com/karrick/godirwalk) use `filepath.WalkDir` from the standard library |
-
 ## ETL
 
 | build tag | comment |

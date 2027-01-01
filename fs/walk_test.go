@@ -263,7 +263,9 @@ func TestWalkBckPrefix(t *testing.T) {
 			{"ab", []string{"ab-1", "ab/x", "ab/y/z", "ab0/w"}},
 			{"ab/", []string{"ab/x", "ab/y/z"}},
 			{"ab-", []string{"ab-1"}},
+			{"ab-1/", nil},
 			{"ab-1/x", nil},
+			{"ab-1/x/", nil},
 			{"missing/x", nil},
 		} {
 			var got []string
@@ -286,8 +288,39 @@ func TestWalkBckPrefix(t *testing.T) {
 	}
 }
 
+// an object on one mountpath must not mask a directory on another
+func TestWalkBckPrefixAcrossMountpaths(t *testing.T) {
+	bck := cmn.Bck{Name: "name", Provider: apc.AIS}
+	fs.NewTestMFS(mock.NewIOS())
+	var want string
+	for _, name := range []string{"a", "a/b/c"} {
+		mi, err := fs.AddTestMpath(t.TempDir(), "daeID")
+		tassert.CheckFatal(t, err)
+		fqn := mi.MakePathFQN(&bck, fs.ObjCT, name)
+		tassert.CheckFatal(t, cos.CreateDir(filepath.Dir(fqn)))
+		tassert.CheckFatal(t, os.WriteFile(fqn, nil, cos.PermRWR))
+		if name == "a/b/c" {
+			want = fqn
+		}
+	}
+
+	var got []string
+	err := fs.WalkBck(&fs.WalkBckOpts{WalkOpts: fs.WalkOpts{
+		Bck: bck, CTs: []string{fs.ObjCT}, Sorted: true, Prefix: "a/b/",
+		Callback: func(fqn string, _ fs.DirEntry) error {
+			got = append(got, fqn)
+			return nil
+		},
+	}})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(got) == 1 && got[0] == want, "got %q, expected %q", got, want)
+}
+
 // compare a directory, a partial name and a miss in the same wide parent
-func BenchmarkWalkPrefix(b *testing.B) {
+func BenchmarkWalkPrefix(b *testing.B)     { benchmarkWalkPrefix(b, 10_000) }
+func BenchmarkWalkPrefix100K(b *testing.B) { benchmarkWalkPrefix(b, 100_000) }
+
+func benchmarkWalkPrefix(b *testing.B, count int) {
 	bck := cmn.Bck{Name: "name", Provider: apc.AIS}
 	fs.NewTestMFS(mock.NewIOS())
 	mi, err := fs.AddTestMpath(b.TempDir(), "daeID")
@@ -297,7 +330,7 @@ func BenchmarkWalkPrefix(b *testing.B) {
 	for i := range 64 {
 		tassert.CheckFatal(b, os.WriteFile(filepath.Join(root, "p/q/ab", strconv.Itoa(i)), nil, cos.PermRWR))
 	}
-	for i := range 10000 {
+	for i := range count {
 		name := fmt.Sprintf("p/q/other-%08x", uint32(i)*2654435761)
 		tassert.CheckFatal(b, os.WriteFile(filepath.Join(root, name), nil, cos.PermRWR))
 	}
