@@ -77,7 +77,7 @@ $ s3cmd get s3://mybucket/$longname ./downloaded-file.md
 #
 # 1. Upload a file with an extremely long object name
 #
-$ ais put README.md mybucket/$longname
+$ ais put README.md ais://mybucket/$longname
 
 #
 # 2. List objects with a specific prefix
@@ -92,12 +92,12 @@ size             16.84KiB
 #
 # 3. Get object properties
 #
-$ ais show mybucket/$longname
+$ ais object show ais://mybucket/$longname
 
 #
 # 4. Download the object
 #
-$ ais get mybucket/$longname ./downloaded-file.md
+$ ais get ais://mybucket/$longname ./downloaded-file.md
 ```
 
 The `name` above is abbreviated for display; the response contains the complete original object name.

@@ -832,7 +832,7 @@ AIS clusters can be attached to each other, forming a global namespace of all in
 
 ```console
 # attach a remote AIS cluster with alias `teamZ`
-$ ais cluster attach teamZ=http://cluster.ais.org:51080
+$ ais cluster remote-attach teamZ=http://cluster.ais.org:51080
 Remote cluster (teamZ=http://cluster.ais.org:51080) successfully attached
 
 # Verify the attachment

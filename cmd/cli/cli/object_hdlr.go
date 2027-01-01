@@ -212,6 +212,7 @@ var (
 			archpathGetFlag,
 			cksumFlag,
 			forceFlag,
+			unitsFlag,
 			encodeObjnameFlag,
 		},
 		cmdMptCreate: {

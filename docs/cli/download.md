@@ -56,7 +56,7 @@ OPTIONS:
                         - 'ais show bucket BUCKET versioning'
                         - 'ais bucket props set BUCKET versioning'
                         - 'ais start rebalance'
-                        - 'ais ls --check-versions'
+                        - 'ais ls --diff'
    timeout            Maximum time to wait for a job to finish; if omitted: wait forever or until Ctrl-C;
                       valid time units: ns, us (or µs), ms, s (default), m, h
    units              Show statistics and/or parse command-line specified sizes using one of the following units of measurement:
@@ -129,7 +129,7 @@ If the `DESTINATION` bucket doesn't exist, a new bucket with the default propert
 Download object `ubuntu-18.04.1-desktop-amd64.iso` from the specified HTTP location and saves it in `ubuntu` bucket, named as `ubuntu-18.04.1.iso`
 
 ```bash
-$ ais create ubuntu
+$ ais create ais://ubuntu
 ubuntu bucket created
 
 $ ais start download http://releases.ubuntu.com/18.04.1/ubuntu-18.04.1-desktop-amd64.iso ais://ubuntu/ubuntu-18.04.1.iso
@@ -151,7 +151,7 @@ ubuntu-18.04.1.iso	1.82GiB	1
 Download all objects in the range from `gs://lpr-vision/imagenet/imagenet_train-000000.tgz` to `gs://lpr-vision/imagenet/imagenet_train-000140.tgz` and saves them in `local-lpr` bucket, inside `imagenet` subdirectory.
 
 ```bash
-$ ais create local-lpr
+$ ais create ais://local-lpr
 "local-lpr" bucket created
 $ ais start download "gs://lpr-vision/imagenet/imagenet_train-{000000..000140}.tgz" ais://local-lpr/imagenet/
 QdwOYMAqg
@@ -209,9 +209,9 @@ Download all objects in the range from `gs://lpr-vision/imagenet/imagenet_train-
 Since each target can make only 1 concurrent connection we only see 4 files being downloaded (started on a cluster with 4 targets).
 
 ```bash
-$ ais create local-lpr
+$ ais create ais://local-lpr
 local-lpr bucket created
-$ ais start download "gs://lpr-vision/imagenet/imagenet_train-{000000..000140}.tgz" ais://local-lpr/imagenet/ --conns=1
+$ ais start download "gs://lpr-vision/imagenet/imagenet_train-{000000..000140}.tgz" ais://local-lpr/imagenet/ --max-conns=1
 QdwOYMAqg
 $ ais show job download QdwOYMAqg --progress
 Files downloaded:                              0/141 [-------------------------------------------------------------]  0 %

@@ -963,8 +963,8 @@ The command is 'ais cluster download-logs' or, same, 'ais log get cluster'.
 NAME:
    ais cluster download-logs - Download log archives from all clustered nodes (one TAR.GZ per node),
    e.g.:
-      - 'ais download-logs /tmp/www'      - save log archives to /tmp/www directory
-      - 'ais download-logs --severity w'  - errors and warnings to /tmp directory
+      - 'ais cluster download-logs /tmp/www'      - save log archives to /tmp/www directory
+      - 'ais cluster download-logs --severity w'  - errors and warnings to /tmp directory
    see related:
       - 'ais log get --help'
 

@@ -288,6 +288,9 @@ func listObjects(c *cli.Context, bck cmn.Bck, prefix string, listArch, printEmpt
 			return fmt.Errorf("flag %s only applies to remote backends that maintain at least some form of versioning information (have: %s)",
 				qflprn(diffFlag), bck.String())
 		}
+		if flagIsSet(c, listCachedFlag) {
+			return fmt.Errorf(errFmtExclusive, qflprn(diffFlag), qflprn(listCachedFlag))
+		}
 		if flagIsSet(c, listNotCachedFlag) {
 			return fmt.Errorf(errFmtExclusive, qflprn(diffFlag), qflprn(listNotCachedFlag))
 		}
@@ -298,10 +301,6 @@ func listObjects(c *cli.Context, bck cmn.Bck, prefix string, listArch, printEmpt
 	}
 
 	if flagIsSet(c, listCachedFlag) {
-		if flagIsSet(c, diffFlag) {
-			actionWarn(c, "checking remote versions may take some time...\n")
-			briefPause(1)
-		}
 		if flagIsSet(c, listNotCachedFlag) {
 			return fmt.Errorf(errFmtExclusive, qflprn(listCachedFlag), qflprn(listNotCachedFlag))
 		}
@@ -826,7 +825,7 @@ func (u *_listed) cb(lsoCounter *api.LsoCounter) {
 	if u.l == 0 {
 		u.l = l + 3
 		// tip
-		if u.msg.IsFlagSet(apc.LsCached) {
+		if u.msg.Flags&(apc.LsCached|apc.LsDiff|apc.LsNotCached) != 0 {
 			tip := fmt.Sprintf("consider using %s to show pages one at a time (tip)", qflprn(pagedFlag))
 			actionNote(u.c, tip)
 		} else if u.bck.IsRemote() {

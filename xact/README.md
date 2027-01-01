@@ -5,6 +5,8 @@ An xaction is a long-running, asynchronous, batch job supported and tracked by A
 Examples include global rebalance, resilver, LRU eviction, bucket copy, bucket transform,
 prefetch, download, EC encode, mirroring, list-objects, get-batch, and more.
 
+See [TODO.md](TODO.md) for known gaps and follow-up work across all xactions.
+
 ## Terms
 
 Used throughout this document, mostly in [Finishing and aborting](#finishing-and-aborting).
@@ -252,6 +254,9 @@ xaction can wait forever or return misleading state. Conversely, forcing every
 client to poll all targets for an IC-tracked xaction defeats the scalability
 benefit of IC.
 
+For small jobs, waiting for a shared xaction to go idle can dominate the runtime.
+See [Disproportionate wait times for small jobs](TODO.md#disproportionate-wait-times-for-small-jobs).
+
 When adding a new xaction kind, define its status/wait model explicitly in
 `xact.Table`.
 
@@ -385,7 +390,7 @@ records the error; whether it aborts right away is kind-specific: x-list and
 lrit pages do; others learn of the sender's abort via T2T broadcast, sentinel
 polling, or (rebalance) the abort-stage notification.
 SDM (x-moss) reconnects instead; EC streams opt out of the Rx timeout (see
-[xs/TODO.md](xs/TODO.md#ec-enable-stream-receive-deadlines)).
+[TODO.md](TODO.md#ec-enable-stream-receive-deadlines)).
 
 ### Bucket-level errors
 

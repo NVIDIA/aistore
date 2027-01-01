@@ -109,7 +109,7 @@ AIS Downloader supports 4 (four) request types:
 > To create a bucket using AIS CLI, run `ais create`, for instance:
 >
 > ```console
-> $ ais create imagenet
+> $ ais create ais://imagenet
 > ```
 >
 > Also, see [AIS API](/docs/http_api.md) for details on how to create, destroy, and list storage buckets.

@@ -392,7 +392,6 @@ ZXzt8081         q9MIgaNLO       list    ais://job-top-test      6              
 | --- | --- | --- | --- |
 | `--json` | `bool` | Output details in JSON format | `false` |
 | `--all` | `bool` | If set, additionally displays old, finished xactions | `false` |
-| `--active` | `bool` | If set, displays only running xactions | `false` |
 | `--verbose` `-v` | `bool` | If set, displays all xaction statistics including extended ones. If the number of xaction to display is greater than one, the flag is ignored. | `false` |
 
 Certain extended actions have additional CLI. In particular, rebalance stats can also be displayed using the following command:

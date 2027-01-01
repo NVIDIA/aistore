@@ -213,14 +213,14 @@ or using AIS CLI utility:
 enable EC for a bucket with custom number of data and parity slices. It should be done using 2 commands: the first one changes the numbers while EC is disabled, and the second one enables EC with new slice count:
 
 ```console
-$ ais bucket props mybucket ec.data_slices=3 ec.parity_slices=3
-$ ais bucket props mybucket ec.enabled=true
+$ ais bucket props ais://mybucket ec.data_slices=3 ec.parity_slices=3
+$ ais bucket props ais://mybucket ec.enabled=true
 ```
 
 check that EC properties are applied:
 
 ```console
-$ ais show bucket mybucket ec
+$ ais show bucket ais://mybucket ec
 PROPERTY	 VALUE
 ec		 3:3 (256KiB)
 ```

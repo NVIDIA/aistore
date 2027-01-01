@@ -259,10 +259,8 @@ NAME:
      * ais ls gs://abc --prefix images/                         - same as above (for more examples, see '--template' below);
      * ais ls gs://abc/images/                                  - same as above.
    with in-cluster vs remote content comparison (diff):
-     * ais ls s3://abc --check-versions            - for each remote object: check for identical in-cluster copy
-       →                                             and show missing objects;
-     * ais ls s3://abc --check-versions --cached   - for each in-cluster object: check for identical remote copy
-       →                                             and show deleted objects.
+     * ais ls s3://abc --diff                    - show objects that are not in cluster, have a different remote version, or are deleted remotely;
+     * ais ls s3://abc --diff --prefix images/   - same as above, for virtual subdirectory "images".
    with summary (bucket sizes and numbers of objects):
      * ais ls ais://nnn --summary --prefix=aaa/bbb   - summarize objects matching the given prefix;
      * ais ls ais://nnn/aaa/bbb --summary            - same as above;
@@ -370,10 +368,8 @@ NAME:
      * ais ls gs://abc --prefix images/                         - same as above (for more examples, see '--template' below);
      * ais ls gs://abc/images/                                  - same as above.
    with in-cluster vs remote content comparison (diff):
-     * ais ls s3://abc --check-versions            - for each remote object: check for identical in-cluster copy
-       →                                             and show missing objects;
-     * ais ls s3://abc --check-versions --cached   - for each in-cluster object: check for identical remote copy
-       →                                             and show deleted objects.
+     * ais ls s3://abc --diff                    - show objects that are not in cluster, have a different remote version, or are deleted remotely;
+     * ais ls s3://abc --diff --prefix images/   - same as above, for virtual subdirectory "images".
    with summary (bucket sizes and numbers of objects):
      * ais ls ais://nnn --summary --prefix=aaa/bbb   - summarize objects matching the given prefix;
      * ais ls ais://nnn/aaa/bbb --summary            - same as above;
@@ -394,11 +390,9 @@ OPTIONS:
    --count-only           Print only the resulting number of listed objects and elapsed time
    --diff                 Perform a bidirectional diff between in-cluster and remote content, which further entails:
                           - detecting remote version changes (a.k.a. out-of-band updates), and
-                          - remotely deleted objects (out-of-band deletions (*));
+                          - remotely deleted objects (out-of-band deletions);
                             the option requires remote backends supporting some form of versioning (e.g., object version, checksum, and/or ETag);
-                          see related:
-                               (*) options: --cached; --latest
-                               commands:    'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'
+                          see related: 'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'
    --dont-add             List remote bucket without adding it to cluster's metadata - e.g.:
                             - let's say, s3://abc is accessible but not present in the cluster (e.g., 'ais ls' returns error);
                             - then, if we ask aistore to list remote buckets: `ais ls s3://abc --all'
@@ -407,13 +401,11 @@ OPTIONS:
    --dont-wait            When _summarizing_ buckets do not wait for the respective job to finish -
                           use the job's UUID to query the results interactively
    --in-arch-only         List only the files in archives: no archives, no other objects, no virtual directories
-   --inv-id value         Bucket inventory ID (optional; by default, we use bucket name as the bucket's inventory ID)
-   --inv-name value       Bucket inventory name (optional; system default name is '.inventory')
-   --inventory            List objects using _bucket inventory_ (docs/s3compat.md); requires s3:// backend; will provide significant performance
-                          boost when used with very large s3 buckets; e.g. usage:
-                            1) 'ais ls s3://abc --inventory'
-                            2) 'ais ls s3://abc --inventory --paged --prefix=subdir/'
-                          (see also: docs/s3compat.md)
+   --inv-name value       Bucket inventory name (optional; generated on creation if omitted)
+   --inventory            List objects using previously stored bucket inventory snapshot; will provide significant performance
+                          boost when used with very large remote buckets; e.g. usage:
+                            1) 'ais ls gs://abc --inventory'
+                            2) 'ais ls oci://abc --inventory --paged --prefix=subdir'
    --limit value          The maximum number of objects to list, get, or otherwise handle (0 - unlimited; see also '--max-pages'),
                           e.g.:
                           - 'ais ls gs://abc/dir --limit 1234 --cached --props size,custom,atime'  - list no more than 1234 objects
@@ -487,15 +479,14 @@ OPTIONS:
 | --no-footers | `bool` | display tables without footers | `false` |
 | `--paged` | `bool` | list objects page by page, one page at a time (see also '--page-size' and '--limit') | `false` |
 | `--max-pages` | `int` | display up to this number pages of bucket objects (default: 0) | `0` |
-| `--marker` | `string` | list bucket's content alphabetically starting with the first name _after_ the specified | `""` |
 | `--start-after` | `string` | Object name (marker) after which the listing should start | `""` |
 | `--cached` | `bool` | list only those objects from a remote bucket that are present ("cached") | `false` |
 | `--skip-lookup` | `bool` | list public-access Cloud buckets that may disallow certain operations (e.g., `HEAD(bucket)`); use this option for performance _or_ to read Cloud buckets that allow _anonymous_ access | `false` |
 | `--archive` | `bool` | list archived content | `false` |
 | `--in-arch-only` | `bool` | list only the files in archives: no archives, no other objects, no virtual directories | `false` |
-| `--check-versions` | `bool` | check whether listed remote objects and their in-cluster copies are identical, ie., have the same versions; applies to remote backends that maintain at least some form of versioning information (e.g., version, checksum, ETag) | `false` |
+| `--diff` | `bool` | bidirectional diff between in-cluster and remote content: show remote version changes and remotely deleted objects; applies to remote backends that maintain at least some form of versioning information (e.g., version, checksum, ETag) | `false` |
 | `--summary` | `bool` | show bucket sizes and used capacity; by default, applies only to the buckets that are _present_ in the cluster (use '--all' option to override) | `false` |
-| `--bytes` | `bool` | show sizes in bytes (ie., do not convert to KiB, MiB, GiB, etc.) | `false` |
+| `--units` | `string` | show sizes in: `iec` (KiB, MiB, GiB), `si` (KB, MB, GB), or `raw` (bytes) | `iec` |
 | `--name-only` | `bool` | fast request to retrieve only the names of objects in the bucket; if defined, all comma-separated fields in the `--props` flag will be ignored with only two exceptions: `name` and `status` | `false` |
 
 ### Footer Information:
@@ -581,7 +572,7 @@ Page 29: 230 names in 130ms
 
 - When using `--paged` with remote buckets, the footer will show both page number and in-cluster object count when applicable
 - The `--diff` option requires remote backends supporting some form of versioning (e.g., object version, checksum, and/or ETag)
-- The `--diff` option cannot be combined with `--start-after`
+- The `--diff` option cannot be combined with `--cached`, `--not-cached`, `--non-recursive`, or `--start-after`
 - For more information on working with archived content, see docs/archive.md
 - To fully synchronize in-cluster content with remote backend, see documentation on [out-of-band updates](/docs/out_of_band.md)
 
@@ -828,9 +819,9 @@ NAME:
      with template, prefix, and progress:
      - 'ais cp s3://abc ais://nnn --prepend backup/'                                              - copy objects into 'backup/' virtual subdirectory in destination bucket;
      - 'ais cp ais://nnn/111 ais://mmm'                                                           - copy all ais://nnn objects that match prefix '111';
-     - 'ais cp gs://webdataset-coco ais:/dst --template d-tokens/shard-{000000..000999}.tar.lz4'  - copy up to 1000 objects that share the specified prefix;
-     - 'ais cp gs://webdataset-coco ais:/dst --prefix d-tokens/ --progress --all'                 - show progress while copying virtual subdirectory 'd-tokens';
-     - 'ais cp gs://webdataset-coco/d-tokens/ ais:/dst --progress --all'                          - same as above;
+     - 'ais cp gs://webdataset-coco ais://dst --template d-tokens/shard-{000000..000999}.tar.lz4'  - copy up to 1000 objects that share the specified prefix;
+     - 'ais cp gs://webdataset-coco ais://dst --prefix d-tokens/ --progress --all'                 - show progress while copying virtual subdirectory 'd-tokens';
+     - 'ais cp gs://webdataset-coco/d-tokens/ ais://dst --progress --all'                          - same as above;
      - 'ais cp s3://abc/dir/ ais://dst --nr'                                                      - copy only immediate contents of 'dir/' (non-recursive).
 
 USAGE:
@@ -848,7 +839,7 @@ OPTIONS:
                           see also:
                             - 'ais show bucket BUCKET versioning'
                             - 'ais bucket props set BUCKET versioning'
-                            - 'ais ls --check-versions'
+                            - 'ais ls --diff'
                           supported commands include:
                             - 'ais cp', 'ais prefetch', 'ais get'
    --list value           Comma-separated list of object or file names, e.g.:
@@ -885,7 +876,7 @@ OPTIONS:
                           see also:
                             - 'ais show bucket BUCKET versioning'
                             - 'ais bucket props set BUCKET versioning'
-                            - 'ais ls --check-versions'
+                            - 'ais ls --diff'
    --template value       Template to match object or file names; may contain prefix (that could be empty) with zero or more ranges
                           (with optional steps and gaps), e.g.:
                           --template "" # (an empty or '*' template matches everything)
@@ -1272,11 +1263,14 @@ OPTIONS:
 ```
 
 If `BUCKET` is omitted, the command applies to all buckets registered in the cluster.
+
+> See docs/bucket.md for Bucket Metadata (BMD).
+
 A provider selector such as `ais:` or `s3:` restricts the selection.
 
 The output includes the total number of objects in a bucket, the bucket's size (bytes, megabytes, etc.), and the percentage of the total capacity used by the bucket.
 
-A few additional words must be said about `--validate`. The option is provided to run integrity checks, namely: locations of objects, replicas, and EC slices in the bucket, the number of replicas (and whether this number agrees with the bucket configuration), and more.
+To run integrity checks, use `ais storage validate` or (simply) `ais scrub`. The checks include: locations of objects, replicas, and EC slices in the bucket, the number of replicas (and whether this number agrees with the bucket configuration), and more.
 
 > Location of each stored object must at any point in time correspond to the current cluster map and, within each storage target, to the target's [mountpaths](/docs/terminology.md#mountpath). A failure to abide by location rules is called *misplacement*; misplaced objects - if any - must be migrated to their proper locations via automated processes called `global rebalance` and `resilver`:
 
@@ -1285,7 +1279,7 @@ A few additional words must be said about `--validate`. The option is provided t
 
 ### Notes
 
-> `--validate` may take considerable time to execute (depending, of course, on sizes of the datasets in question and the capabilities of the underlying hardware);
+> Validation may take considerable time to execute (depending, of course, on sizes of the datasets in question and the capabilities of the underlying hardware);
 > non-zero *misplaced* objects in the (validated) output is a direct indication that the cluster requires rebalancing and/or resilvering;
 > an alternative way to execute _validation_ is to run `ais storage validate` or (simply) `ais scrub`:
 
@@ -1347,12 +1341,10 @@ For details and additional examples, please see:
 $ ais bucket summary ais://abc
 NAME             OBJECTS         SIZE ON DISK    USAGE(%)
 ais://abc        10902           5.38GiB         1%
-
-For min/avg/max object sizes, use `--fast=false`.
 ```
 
 ```console
-# 2. "summarize" all buckets(*)
+# 2. summarize all buckets registered in the cluster (see docs/bucket.md for Bucket Metadata (BMD))
 $ ais bucket summary
 NAME             OBJECTS         SIZE ON DISK    USAGE(%)
 ais://abc        10902           5.38GiB         1%
@@ -1360,19 +1352,18 @@ ais://nnn        49873           200.00MiB       0%
 ```
 
 ```console
-# 3.  "summarize" all s3:// buckets; count both "cached" and remote objects:
-$ ais bucket summary s3: --all
+# 3. show cached and remote object counts for each S3 bucket registered in the cluster
+$ ais bucket summary s3:
 ```
 
 ```console
-# 4. same as above with progress updates every 3 seconds:
-$ ais bucket summary s3: --all --refresh 3
+# 4. refresh the summary for registered S3 buckets every 3 seconds
+$ ais bucket summary s3: --refresh 3
 ```
 
 ```console
-# 4. "summarize" a given gs:// bucket; start the job and exit without waiting for it to finish
-# (see prompt below):
-$ ais bucket summary gs://abc --all --dont-wait
+# 5. start a summary job for a specific GCS bucket and exit without waiting
+$ ais bucket summary gs://abc --dont-wait
 
 Job summary[wl-s5lIWA] has started. To monitor, run 'ais storage summary gs://abc wl-s5lIWA --dont-wait' or 'ais show job wl-s5lIWA;
 see '--help' for details'

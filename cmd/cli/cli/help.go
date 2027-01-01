@@ -255,6 +255,11 @@ func helpMorePrinter(_ io.Writer, templ string, data any) {
 	}
 }
 
+// same as above, without pagination (config `no_more`)
+func helpPrinter(w io.Writer, templ string, data any) {
+	cli.HelpPrinterCustom(w, templ, data, funcColorMap)
+}
+
 func helpErrMessage(template string, data any) string {
 	buffer := bytes.NewBuffer(make([]byte, cos.KiB<<2))
 	buffer.Reset()

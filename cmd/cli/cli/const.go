@@ -784,11 +784,9 @@ var (
 		Name: "diff",
 		Usage: "Perform a bidirectional diff between in-cluster and remote content, which further entails:\n" +
 			indent4 + "\t- detecting remote version changes (a.k.a. out-of-band updates), and\n" +
-			indent4 + "\t- remotely deleted objects (out-of-band deletions (*));\n" +
+			indent4 + "\t- remotely deleted objects (out-of-band deletions);\n" +
 			indent4 + "\t  the option requires remote backends supporting some form of versioning (e.g., object version, checksum, and/or ETag);\n" +
-			indent4 + "\tsee related:\n" +
-			indent4 + "\t     (*) options: --cached; --latest\n" +
-			indent4 + "\t     commands:    'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'",
+			indent4 + "\tsee related: 'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'",
 	}
 
 	keepMDFlag = cli.BoolFlag{Name: "keep-md,k", Usage: "Keep bucket metadata"}
@@ -893,7 +891,7 @@ var (
 			indent1 + "\tsee also:\n" +
 			indent1 + "\t\t- 'ais show bucket BUCKET versioning'\n" +
 			indent1 + "\t\t- 'ais bucket props set BUCKET versioning'\n" +
-			indent1 + "\t\t- 'ais ls --check-versions'\n" +
+			indent1 + "\t\t- 'ais ls --diff'\n" +
 			indent1 + "\tsupported commands include:\n" +
 			indent1 + "\t\t- 'ais cp', 'ais prefetch', 'ais get', 'ais start rebalance', 'ais etl inspect'",
 	}
@@ -909,7 +907,7 @@ var (
 			indent1 + "\t\t- 'ais show bucket BUCKET versioning'\n" +
 			indent1 + "\t\t- 'ais bucket props set BUCKET versioning'\n" +
 			indent1 + "\t\t- 'ais start rebalance'\n" +
-			indent1 + "\t\t- 'ais ls --check-versions'",
+			indent1 + "\t\t- 'ais ls --diff'",
 	}
 
 	// gen-shards

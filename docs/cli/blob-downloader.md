@@ -33,7 +33,7 @@ OPTIONS:
                         see also:
                           - 'ais show bucket BUCKET versioning'
                           - 'ais bucket props set BUCKET versioning'
-                          - 'ais ls --check-versions'
+                          - 'ais ls --diff'
                         supported commands include:
                           - 'ais cp', 'ais prefetch', 'ais get'
    --list value         Comma-separated list of object or file names, e.g.:

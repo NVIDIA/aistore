@@ -89,7 +89,6 @@ const copyBucketObjUsage = "Copy entire bucket, selected objects, or a single ob
 	indent1 + "\tsingle object examples:\n" +
 	indent1 + "\t- 'ais cp ais://src/obj1.tar ais://dst'\t- copy single object to the destination bucket with the same name;\n" +
 	indent1 + "\t- 'ais cp ais://src/obj1.tar gs://dst/obj2.tar'\t- copy single object with a new name;\n" +
-	indent1 + "\t- 'ais cp ais://src/obj1.tar gs://dst/hi%2?5ahs --encode-obj'\t- same as above with object-name encoding (to handle special symbols);\n" +
 	indent1 + "\t- 'ais cp s3://src/img.jpg ais://dst/'\t- copy single Cloud object to AIS bucket;\n" +
 	indent1 + "\tbucket to bucket examples:\n" +
 	indent1 + "\t- 'ais cp gs://webdataset-coco ais://dst'\t- copy entire Cloud bucket;\n" +
@@ -105,9 +104,9 @@ const copyBucketObjUsage = "Copy entire bucket, selected objects, or a single ob
 	indent1 + "\twith template, prefix, and progress:\n" +
 	indent1 + "\t- 'ais cp s3://abc ais://nnn --prepend backup/'\t- copy objects into 'backup/' virtual subdirectory in destination bucket;\n" +
 	indent1 + "\t- 'ais cp ais://nnn/111 ais://mmm'\t- copy all ais://nnn objects that match prefix '111';\n" +
-	indent1 + "\t- 'ais cp gs://webdataset-coco ais:/dst --template d-tokens/shard-{000000..000999}.tar.lz4'\t- copy up to 1000 objects that share the specified prefix;\n" +
-	indent1 + "\t- 'ais cp gs://webdataset-coco ais:/dst --prefix d-tokens/ --progress --all'\t- show progress while copying virtual subdirectory 'd-tokens';\n" +
-	indent1 + "\t- 'ais cp gs://webdataset-coco/d-tokens/ ais:/dst --progress --all'\t- same as above;\n" +
+	indent1 + "\t- 'ais cp gs://webdataset-coco ais://dst --template d-tokens/shard-{000000..000999}.tar.lz4'\t- copy up to 1000 objects that share the specified prefix;\n" +
+	indent1 + "\t- 'ais cp gs://webdataset-coco ais://dst --prefix d-tokens/ --progress --all'\t- show progress while copying virtual subdirectory 'd-tokens';\n" +
+	indent1 + "\t- 'ais cp gs://webdataset-coco/d-tokens/ ais://dst --progress --all'\t- same as above;\n" +
 	indent1 + "\t- 'ais cp s3://abc/dir/ ais://dst --nr'\t- copy only immediate contents of 'dir/' (non-recursive)."
 
 // ais ls (note duplicated `archExts` constant)
@@ -134,10 +133,8 @@ const listAnyUsage = "List buckets, objects in buckets, and files in (.tar, .tgz
 	indent1 + "\t* ais ls gs://abc --prefix images/ \t- same as above (for more examples, see '--template' below);\n" +
 	indent1 + "\t* ais ls gs://abc/images/ \t- same as above.\n" +
 	indent1 + "with in-cluster vs remote content comparison (diff):\n" +
-	indent1 + "\t* ais ls s3://abc --check-versions         \t- for each remote object: check for identical in-cluster copy\n" +
-	indent1 + "\t  →                                        \t  and show missing objects;\n" +
-	indent1 + "\t* ais ls s3://abc --check-versions --cached \t- for each in-cluster object: check for identical remote copy\n" +
-	indent1 + "\t  →                                        \t  and show deleted objects.\n" +
+	indent1 + "\t* ais ls s3://abc --diff \t- show objects that are not in cluster, have a different remote version, or are deleted remotely;\n" +
+	indent1 + "\t* ais ls s3://abc --diff --prefix images/ \t- same as above, for virtual subdirectory \"images\".\n" +
 	indent1 + "with bucket inventory (fast listing from a pre-built snapshot):\n" +
 	indent1 + "\t* ais ls s3://abc --inventory \t- list using native bucket inventory (NBI);\n" +
 	indent1 + "\t* ais ls s3://abc --inventory --prefix images/ \t- list only objects under 'images/' prefix;\n" +

@@ -109,7 +109,7 @@ func initManager() error {
 		bmd:     core.T.Bowner().Get(),
 	}
 	// EC `trnames` (ReqStreamName, RespStreamName) are constants, receive handlers static
-	// skip Rx timeout until shared-stream recovery is covered (see xact/xs/TODO.md)
+	// skip Rx timeout until shared-stream recovery is covered (see xact/TODO.md)
 	if err := transport.Handle(ReqStreamName, ECM.recvRequest, true /*skipRxTimeout*/); err != nil {
 		return err
 	}

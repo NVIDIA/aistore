@@ -568,11 +568,9 @@ OPTIONS:
    --count-only           Print only the resulting number of listed objects and elapsed time
    --diff                 Perform a bidirectional diff between in-cluster and remote content, which further entails:
                           - detecting remote version changes (a.k.a. out-of-band updates), and
-                          - remotely deleted objects (out-of-band deletions (*));
+                          - remotely deleted objects (out-of-band deletions);
                             the option requires remote backends supporting some form of versioning (e.g., object version, checksum, and/or ETag);
-                          see related:
-                               (*) options: --cached; --latest
-                               commands:    'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'
+                          see related: 'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'
    --dont-add             List remote bucket without adding it to cluster's metadata - e.g.:
                             - let's say, s3://abc is accessible but not present in the cluster (e.g., 'ais ls' returns error);
                             - then, if we ask aistore to list remote buckets: `ais ls s3://abc --all'
@@ -581,13 +579,11 @@ OPTIONS:
    --dont-wait            When _summarizing_ buckets do not wait for the respective job to finish -
                           use the job's UUID to query the results interactively
    --in-arch-only         List only the files in archives: no archives, no other objects, no virtual directories
-   --inv-id value         Bucket inventory ID (optional; by default, we use bucket name as the bucket's inventory ID)
-   --inv-name value       Bucket inventory name (optional; system default name is '.inventory')
-   --inventory            List objects using _bucket inventory_ (docs/s3compat.md); requires s3:// backend; will provide significant performance
-                          boost when used with very large s3 buckets; e.g. usage:
-                            1) 'ais ls s3://abc --inventory'
-                            2) 'ais ls s3://abc --inventory --paged --prefix=subdir/'
-                          (see also: docs/s3compat.md)
+   --inv-name value       Bucket inventory name (optional; generated on creation if omitted)
+   --inventory            List objects using previously stored bucket inventory snapshot; will provide significant performance
+                          boost when used with very large remote buckets; e.g. usage:
+                            1) 'ais ls gs://abc --inventory'
+                            2) 'ais ls oci://abc --inventory --paged --prefix=subdir'
    --limit value          The maximum number of objects to list, get, or otherwise handle (0 - unlimited; see also '--max-pages'),
                           e.g.:
                           - 'ais ls gs://abc/dir --limit 1234 --cached --props size,custom,atime'  - list no more than 1234 objects
@@ -735,13 +731,11 @@ OPTIONS:
    chunk-size      Chunk size in IEC or SI units, or "raw" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')
    encode-objname  Encode object names that contain special symbols (; : ' " < > / \ | ? #) that may otherwise break shell parsing or URL interpretation
    extract,x       Extract all files from archive(s)
-   inv-id          Bucket inventory ID (optional; by default, we use bucket name as the bucket's inventory ID)
-   inv-name        Bucket inventory name (optional; system default name is '.inventory')
-   inventory       List objects using _bucket inventory_ (docs/s3compat.md); requires s3:// backend; will provide significant performance
-                   boost when used with very large s3 buckets; e.g. usage:
-                     1) 'ais ls s3://abc --inventory'
-                     2) 'ais ls s3://abc --inventory --paged --prefix=subdir/'
-                   (see also: docs/s3compat.md)
+   inv-name        Bucket inventory name (optional; generated on creation if omitted)
+   inventory       List objects using previously stored bucket inventory snapshot; will provide significant performance
+                   boost when used with very large remote buckets; e.g. usage:
+                     1) 'ais ls gs://abc --inventory'
+                     2) 'ais ls oci://abc --inventory --paged --prefix=subdir'
    latest          Check in-cluster metadata and, possibly, GET, download, prefetch, or otherwise copy the latest object version
                    from the associated remote bucket;
                    the option provides operation-level control over object versioning (and version synchronization)
@@ -749,7 +743,7 @@ OPTIONS:
                    see also:
                      - 'ais show bucket BUCKET versioning'
                      - 'ais bucket props set BUCKET versioning'
-                     - 'ais ls --check-versions'
+                     - 'ais ls --diff'
                    supported commands include:
                      - 'ais cp', 'ais prefetch', 'ais get'
    limit           The maximum number of objects to list, get, or otherwise handle (0 - unlimited; see also '--max-pages'),

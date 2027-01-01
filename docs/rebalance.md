@@ -248,7 +248,7 @@ OPTIONS:
               see also:
                 - 'ais show bucket BUCKET versioning'
                 - 'ais bucket props set BUCKET versioning'
-                - 'ais ls --check-versions'
+                - 'ais ls --diff'
               supported commands include:
                 - 'ais cp', 'ais prefetch', 'ais get', 'ais start rebalance'
    prefix     Select virtual directories or objects with names starting with the specified prefix, e.g.:
@@ -264,7 +264,7 @@ OPTIONS:
                 - 'ais show bucket BUCKET versioning'
                 - 'ais bucket props set BUCKET versioning'
                 - 'ais start rebalance'
-                - 'ais ls --check-versions'
+                - 'ais ls --diff'
    help, h    Show help
 ```
 

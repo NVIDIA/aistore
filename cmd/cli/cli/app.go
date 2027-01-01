@@ -208,6 +208,8 @@ func (a *acli) init(version string, emptyCmdline bool) {
 	// paginate help via `more`
 	if !gcfg.NoMore {
 		cli.HelpPrinter = helpMorePrinter
+	} else {
+		cli.HelpPrinter = helpPrinter
 	}
 
 	// custom templates and help coloring

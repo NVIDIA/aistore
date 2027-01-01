@@ -515,9 +515,9 @@ OPTIONS:
 | `--list`             | Comma-separated list of object names (`obj1,obj2`).        |
 | `--template`         | Template pattern for object names (`obj-{000..100}.tar`).  |
 | `--ext`              | Extension transformation map (`{jpg:txt}`).                |
-| `--prefix`           | Prefix to apply to output object names.                    |
+| `--prefix`           | Select objects with matching prefix.                       |
+| `--prepend`          | Prefix to prepend to output object names.                  |
 | `--wait`             | Block until transformation is complete.                    |
-| `--requests-timeout` | Per-object timeout for transformation.                     |
 | `--dry-run`          | Simulate transformation without modifying cluster state.   |
 | `--num-workers`      | Number of concurrent workers to use during transformation. |
 

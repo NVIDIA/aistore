@@ -33,8 +33,8 @@ const (
 // (compare with getLogUsage)
 const getCluLogsUsage = "Download log archives from all clustered nodes (one TAR.GZ per node),\n" +
 	indent1 + "e.g.:\n" +
-	indent1 + "\t - 'ais download-logs /tmp/www'\t- save log archives to /tmp/www directory\n" +
-	indent1 + "\t - 'ais download-logs --severity w'\t- errors and warnings to /tmp directory\n" +
+	indent1 + "\t - 'ais cluster download-logs /tmp/www'\t- save log archives to /tmp/www directory\n" +
+	indent1 + "\t - 'ais cluster download-logs --severity w'\t- errors and warnings to /tmp directory\n" +
 	indent1 + "see related:\n" +
 	indent1 + "\t - 'ais log get --help'"
 

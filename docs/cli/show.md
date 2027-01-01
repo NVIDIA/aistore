@@ -178,7 +178,7 @@ OPTIONS:
    --refresh value   interval for continuous monitoring;
                      valid time units: ns, us (or µs), ms, s (default), m, h
    --count value     used together with '--refresh' to limit the number of generated reports (default: 0)
-   --all             when printing tables, show all columns including those that have only zero values
+   --verbose, -v     verbose output
    --no-headers, -H  display tables without headers
    --regex value     regular expression to select table columns (case-insensitive), e.g.: --regex "put|err"
    --units value     show statistics and/or parse command-line specified sizes using one of the following _units of measurement_:

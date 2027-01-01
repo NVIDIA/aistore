@@ -94,7 +94,7 @@ UUID        URL                       Alias     Primary         Smap  Targets  O
 
 ----------
 
-Configuration-wise, the following two examples specify a single-URL and multi-URL attachments that can be also be [configured](configuration.md) prior to runtime (*or* can be added at runtime via the `ais remote attach` CLI as shown above):
+Configuration-wise, the following two examples specify a single-URL and multi-URL attachments that can be also be [configured](configuration.md) prior to runtime (*or* can be added at runtime via the `ais cluster remote-attach` CLI as shown above):
 
 * Example: single URL
 

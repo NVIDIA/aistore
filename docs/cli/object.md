@@ -116,13 +116,11 @@ OPTIONS:
    --checksum           Validate checksum
    --chunk-size value   Chunk size in IEC or SI units, or "raw" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')
    --extract, -x        Extract all files from archive(s)
-   --inv-id value       Bucket inventory ID (optional; by default, we use bucket name as the bucket's inventory ID)
-   --inv-name value     Bucket inventory name (optional; system default name is '.inventory')
-   --inventory          List objects using _bucket inventory_ (docs/s3compat.md); requires s3:// backend; will provide significant performance
-                        boost when used with very large s3 buckets; e.g. usage:
-                          1) 'ais ls s3://abc --inventory'
-                          2) 'ais ls s3://abc --inventory --paged --prefix=subdir/'
-                        (see also: docs/s3compat.md)
+   --inv-name value     Bucket inventory name (optional; generated on creation if omitted)
+   --inventory          List objects using previously stored bucket inventory snapshot; will provide significant performance
+                        boost when used with very large remote buckets; e.g. usage:
+                          1) 'ais ls gs://abc --inventory'
+                          2) 'ais ls oci://abc --inventory --paged --prefix=subdir'
    --latest             Check in-cluster metadata and, possibly, GET, download, prefetch, or otherwise copy the latest object version
                         from the associated remote bucket;
                         the option provides operation-level control over object versioning (and version synchronization)
@@ -130,7 +128,7 @@ OPTIONS:
                         see also:
                           - 'ais show bucket BUCKET versioning'
                           - 'ais bucket props set BUCKET versioning'
-                          - 'ais ls --check-versions'
+                          - 'ais ls --diff'
                         supported commands include:
                           - 'ais cp', 'ais prefetch', 'ais get'
    --length value       Object read length; default formatting: IEC (use '--units' to override)
@@ -191,7 +189,7 @@ If `OUT_FILE` is omitted, the local file name is implied from the object name.
 Get the `imagenet_train-000010.tgz` object from the `imagenet` bucket and write it to a local file, `imagenet_train-000010.tgz`:
 
 ```console
-$ ais get imagenet/imagenet_train-000010.tgz
+$ ais get ais://imagenet/imagenet_train-000010.tgz
 GET "imagenet_train-000010.tgz" from bucket "imagenet" as "imagenet_train-000010.tgz" [946.8MiB]
 ```
 
@@ -627,8 +625,8 @@ File masks and directory uploading are NOT supported in single-file upload mode.
 ## Object names
 
 PUT command handles two possible ways to specify resulting object name if source references single file:
-1. Object name is not provided: `ais put path/to/(..)/file.go bucket/` creates object `file.go` in `bucket`
-2. Explicit object name is provided: `ais put path/to/(..)/file.go bucket/path/to/object.go` creates object `path/to/object.go` in `bucket`
+1. Object name is not provided: `ais put path/to/(..)/file.go ais://bucket/` creates object `file.go` in `bucket`
+2. Explicit object name is provided: `ais put path/to/(..)/file.go ais://bucket/path/to/object.go` creates object `path/to/object.go` in `bucket`
 
 PUT command handles object naming with range syntax as follows:
 - Object names are file paths without longest common prefix of all files from source.
@@ -1221,7 +1219,7 @@ Needless to say, _promoting_ files to objects, as it were, requires that all AIS
 
 Further references:
 
-* [`ais promote` command](#promote-files-and-directories)
+* [`ais object promote` command](#promote-files-and-directories)
 * [blog: promoting local and shared files](https://aistore.nvidia.com/blog/2022/03/17/promote)
 
 ## Tips
@@ -2066,7 +2064,7 @@ OPTIONS:
                      see also:
                        - 'ais show bucket BUCKET versioning'
                        - 'ais bucket props set BUCKET versioning'
-                       - 'ais ls --check-versions'
+                       - 'ais ls --diff'
                      supported commands include:
                        - 'ais cp', 'ais prefetch', 'ais get', 'ais start rebalance', 'ais etl inspect'
    list              Comma-separated list of object or file names, e.g.:
