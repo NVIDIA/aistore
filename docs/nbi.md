@@ -155,7 +155,7 @@ Use `ais nbi create` to create a native bucket inventory for a remote bucket:
 ais nbi create s3://my-bucket
 ais nbi create gs://my-bucket --inv-name my-first-inventory
 ais nbi create oci://my-bucket --prefix images/
-ais nbi create ais://@remote-cluster/my-bucket --props name,size,cached
+ais nbi create ais://@remote-cluster/my-bucket --names-per-chunk 2
 ```
 
 ### Notes
@@ -164,7 +164,7 @@ ais nbi create ais://@remote-cluster/my-bucket --props name,size,cached
 * Inventory names are optional, but if specified they must be unique for the given bucket.
 * When omitted, AIS generates a unique inventory name automatically (for example, `inv-Tp4nR7kWx`).
 * `--force` removes any existing inventory for the bucket and then proceeds with creation.
-* `--names-per-chunk` is an advanced tuning knob that overrides the default chunk size.
+* `--names-per-chunk` sets a target number of object names per chunk. A backend page can make a chunk larger than this target.
 
 Internally, the control message is:
 

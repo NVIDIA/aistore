@@ -1481,7 +1481,7 @@ var (
 
 	nbiNameFlag = cli.StringFlag{
 		Name:  "inv-name", // compare w/ HdrInvName
-		Usage: "Bucket inventory name (optional; system default name is '.inventory')",
+		Usage: "Bucket inventory name (optional; generated on creation if omitted)",
 	}
 
 	// advanced options

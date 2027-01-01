@@ -21,12 +21,12 @@ import (
 const (
 	createNBIUsage = "Create bucket inventory (snapshot) for subsequent fast listing,\n" +
 		indent1 + "e.g.:\n" +
-		indent1 + "\t* ais nbi create s3://abc\t- create inventory with default (name, size) properties;\n" +
+		indent1 + "\t* ais nbi create s3://abc\t- create inventory with default (name, size, cached) properties;\n" +
 		indent1 + "\t* ais nbi create s3://abc --inv-name my-first-inventory\t- same, with a custom inventory name;\n" +
 		indent1 + "\t* ais nbi create s3://abc --prefix images/\t- inventory only objects under 'images/';\n" +
 		indent1 + "\t* ais nbi create s3://abc --all\t- inventory with all object properties;\n" +
 		indent1 + "\t* ais nbi create s3://abc --name-only\t- lightweight: object names only;\n" +
-		indent1 + "\t* ais nbi create ais://@remais/xyz --inv-pages 2\t- remote AIS, with 2 pages per chunk."
+		indent1 + "\t* ais nbi create ais://@remais/xyz --names-per-chunk 2\t- remote AIS, targeting 2 object names per chunk."
 
 	removeNBIUsage = "Remove bucket inventory,\n" +
 		indent1 + "e.g.:\n" +
