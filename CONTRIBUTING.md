@@ -260,6 +260,17 @@ Prefix body bullets with `*`; indent
 sub-bullets and prefix them with `-`.
 Separate change groups (e.g., implementation and tests) with `----` on its own line.
 
+Prefix the title when the change requires user attention upon upgrade:
+
+- `[API change]` - native Go API, REST, or S3 API: added, removed, or modified
+- `[config change]` - cluster or node configuration
+- `[BMD change]` - bucket metadata, including bucket properties
+- `[behavior change]` - same request, command, or job produces a different result
+
+If more than one applies, separate with a comma, e.g. `[config change, BMD change]`.
+In the same commit, update "Upgrade Notes" in the current release notes draft
+(`docs/relnotes/`).
+
 Keep test results in review evidence unless requested. Describe test behavior
 when tests are the change itself. Omit file inventories, implementation
 walkthroughs, and repetition of the title.

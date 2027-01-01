@@ -410,7 +410,6 @@ func _rmOne(c *cli.Context, shift int, warned *bool) error {
 
 	switch {
 	case oltp.list != "" || oltp.tmpl != "": // 1. multi-obj
-		// TODO: warnEscapeObjName()
 		lrCtx := &lrCtx{oltp.list, oltp.tmpl, bck}
 		return lrCtx.do(c)
 	case oltp.objName == "": // 2. all objects

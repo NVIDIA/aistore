@@ -89,6 +89,7 @@ const copyBucketObjUsage = "Copy entire bucket, selected objects, or a single ob
 	indent1 + "\tsingle object examples:\n" +
 	indent1 + "\t- 'ais cp ais://src/obj1.tar ais://dst'\t- copy single object to the destination bucket with the same name;\n" +
 	indent1 + "\t- 'ais cp ais://src/obj1.tar gs://dst/obj2.tar'\t- copy single object with a new name;\n" +
+	indent1 + "\t- 'ais cp \"ais://src/a#b c\" ais://dst'\t- copy object that has special symbols in its name (note the quotes);\n" +
 	indent1 + "\t- 'ais cp s3://src/img.jpg ais://dst/'\t- copy single Cloud object to AIS bucket;\n" +
 	indent1 + "\tbucket to bucket examples:\n" +
 	indent1 + "\t- 'ais cp gs://webdataset-coco ais://dst'\t- copy entire Cloud bucket;\n" +
@@ -266,7 +267,7 @@ var (
 		nbiFlag,
 		nbiNameFlag,
 		// alias for 'ais object show'
-		encodeObjnameFlag,
+		literalObjnameFlag,
 		// 4.0
 		chunkedColumnFlag,
 	}
@@ -301,6 +302,7 @@ var (
 			syncFlag,
 			nonRecursFlag, // (embedded prefix dopOLTP)
 			nonverboseFlag,
+			literalObjnameFlag,
 		},
 		commandRename: {
 			waitFlag,

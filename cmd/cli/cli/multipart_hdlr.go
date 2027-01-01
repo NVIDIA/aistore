@@ -39,7 +39,7 @@ func mptCreateHandler(c *cli.Context) error {
 		}
 	}
 
-	// encode special symbols if requested
+	// escape special symbols
 	var (
 		warned     bool
 		encObjName = warnEscapeObjName(c, objName, &warned)
@@ -115,7 +115,7 @@ func mptPutHandler(c *cli.Context) error {
 	if objName == "" {
 		return missingArgumentsError(c, "object name")
 	}
-	// encode special symbols if requested
+	// escape special symbols
 	var (
 		warned     bool
 		encObjName = warnEscapeObjName(c, objName, &warned)
@@ -221,11 +221,12 @@ func mptCompleteHandler(c *cli.Context) error {
 			bck.Cname(objName), len(partNumbers))
 	}
 
+	var warned bool
 	err = api.CompleteMultipartUpload(&api.CompleteMptArgs{
 		MptArgs: api.MptArgs{
 			BaseParams: apiBP,
 			Bck:        bck,
-			ObjName:    objName,
+			ObjName:    warnEscapeObjName(c, objName, &warned),
 		},
 		UploadID:    uploadID,
 		PartNumbers: partNumbers,
@@ -271,11 +272,12 @@ func mptAbortHandler(c *cli.Context) error {
 			bck.Cname(objName), uploadID)
 	}
 
+	var warned bool
 	err = api.AbortMultipartUpload(&api.AbortMptArgs{
 		MptArgs: api.MptArgs{
 			BaseParams: apiBP,
 			Bck:        bck,
-			ObjName:    objName,
+			ObjName:    warnEscapeObjName(c, objName, &warned),
 		},
 		UploadID: uploadID,
 	})

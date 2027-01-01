@@ -729,7 +729,6 @@ OPTIONS:
    cached          Only get in-cluster objects, i.e., objects from the respective remote bucket that are present ("cached") in the cluster
    checksum        Validate checksum
    chunk-size      Chunk size in IEC or SI units, or "raw" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')
-   encode-objname  Encode object names that contain special symbols (; : ' " < > / \ | ? #) that may otherwise break shell parsing or URL interpretation
    extract,x       Extract all files from archive(s)
    inv-name        Bucket inventory name (optional; generated on creation if omitted)
    inventory       List objects using previously stored bucket inventory snapshot; will provide significant performance
@@ -751,6 +750,8 @@ OPTIONS:
                    - 'ais ls gs://abc/dir --limit 1234 --cached --props size,custom,atime'  - list no more than 1234 objects
                    - 'ais get gs://abc /dev/null --prefix dir --limit 1234'                 - get --/--
                    - 'ais scrub gs://abc/dir --limit 1234'                                  - scrub --/--
+   literal-objname Take object name literally even if it appears to be already URL-encoded, e.g.: 'a%2Fb' (and not 'a/b');
+                   names with other special symbols (e.g., spaces, '?', '#') do not require this option
    num-workers     Number of concurrent blob-downloading workers (readers); system default when omitted or zero
    prefix          Get objects with names starting with the specified prefix, e.g.:
                    '--prefix a/b/c' - get objects from the virtual directory a/b/c and objects from the virtual directory

@@ -1256,37 +1256,51 @@ func parseETLNames(etlNameOrPipeline string) ([]string, error) {
 
 func s2UnixNano(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
 
-// encode special symbols in object name for HTTP path usage, or warn only once
-//
-// NOTE:
-// if '--encode-objname' is set, the name is treated as _raw_ and escaped
-// via url.PathEscape, no questions asked.
-//
-// translation: double-encoding is a risk;
-// do NOT give CLI already encoded names (e.g. containing "%2F") along with `--encode-objname`
-//
-// TODO feature: detect potential double-encoding: regex('%' followed by two hex digits)
-//
-// Warning control:
-//   - warned == nil --> no warning
-//   - warned != nil --> emit at most one
+const fmtWarnEncoded = "name %q appears to be URL-encoded and will be used as %q (to use it literally, specify '%s')"
 
-const (
-	fmtWarnSpecial = "name %q contains special symbols; consider using '%s'"
-)
-
-func warnEscapeObjName(c *cli.Context, s string, warned *bool) string {
-	if flagIsSet(c, encodeObjnameFlag) {
-		return url.PathEscape(s)
+// only user input may already be encoded
+// - resolve it before deriving a destination name or appending local filenames
+// - return the original name when there's nothing to decode
+func unescapeObjName(c *cli.Context, s string, warned *bool) (name string, encoded bool) {
+	if !strings.Contains(s, "%") || flagIsSet(c, literalObjnameFlag) {
+		return s, false
 	}
-	if warned == nil || *warned {
-		return s
+	decoded, ok := maybeEncoded(s)
+	if !ok {
+		return s, false
 	}
-	if cmn.HasSpecialSymbols(s) {
-		actionWarnf(c, fmtWarnSpecial, s, flprn(encodeObjnameFlag))
+	if !*warned {
+		actionWarnf(c, fmtWarnEncoded, s, decoded, flprn(literalObjnameFlag))
 		*warned = true
 	}
-	return s
+	return decoded, true
+}
+
+// escape a command-line argument for the URL path
+// - for names from the filesystem or a listing, use cmn.EscapeObjName directly
+func warnEscapeObjName(c *cli.Context, s string, warned *bool) string {
+	if !cmn.HasSpecialSymbols(s) {
+		return s
+	}
+	if _, encoded := unescapeObjName(c, s, warned); encoded {
+		return s
+	}
+	return url.PathEscape(s)
+}
+
+// return true if the name has at least one %XX and no symbols that must be encoded
+// (e.g., "a%2Fb" but not "a%2Fb#c", "100%", or "a b")
+func maybeEncoded(s string) (string, bool) {
+	decoded, err := url.PathUnescape(s)
+	if err != nil || decoded == s {
+		return "", false
+	}
+	for i := range len(s) {
+		if s[i] != '%' && s[i] != '+' && cmn.HasSpecialSymbols(s[i:i+1]) {
+			return "", false
+		}
+	}
+	return decoded, true
 }
 
 //

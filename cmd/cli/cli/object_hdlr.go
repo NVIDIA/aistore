@@ -127,10 +127,10 @@ var (
 			nonRecursFlag, // (embedded prefix dopOLTP dop)
 			yesFlag,
 			dontHeadRemoteFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		),
 		commandRename: {
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		},
 		commandGet: {
 			offsetFlag,
@@ -167,7 +167,7 @@ var (
 			verboseFlag, // client side
 			silentFlag,  // server side
 			dontHeadRemoteFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		},
 		commandPut: append(
 			listRangeProgressWaitFlags,
@@ -187,10 +187,11 @@ var (
 			// append
 			appendConcatFlag,
 			dontHeadRemoteFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		),
 		commandSetCustom: {
 			setNewCustomMDFlag,
+			literalObjnameFlag,
 		},
 		commandPromote: {
 			recursFlag,
@@ -205,6 +206,7 @@ var (
 			recursFlag,
 			unitsFlag,
 			progressFlag,
+			literalObjnameFlag,
 		},
 		commandCat: {
 			offsetFlag,
@@ -213,26 +215,29 @@ var (
 			cksumFlag,
 			forceFlag,
 			unitsFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		},
 		cmdMptCreate: {
 			verboseFlag,
+			literalObjnameFlag,
 		},
 		cmdMptPut: {
 			mptUploadIDFlag,
 			mptPartNumberFlag,
 			progressFlag,
 			verboseFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		},
 		cmdMptComplete: {
 			mptUploadIDFlag,
 			mptPartNumbersFlag,
 			verboseFlag,
+			literalObjnameFlag,
 		},
 		cmdMptAbort: {
 			mptUploadIDFlag,
 			verboseFlag,
+			literalObjnameFlag,
 		},
 	}
 
@@ -307,7 +312,6 @@ var (
 
 			// for usage guidelines, see [make_alias.md](https://github.com/NVIDIA/aistore/blob/main/cmd/cli/cli/make_alias.md)
 			makeAlias(&bucketObjCmdCopy, &mkaliasOpts{
-				addFlags: []cli.Flag{encodeObjnameFlag},
 				delFlags: []cli.Flag{listFlag, templateFlag, numWorkersFlag, copyPrependFlag, progressFlag,
 					refreshFlag, verbObjPrefixFlag, waitFlag, waitJobXactFinishedFlag, continueOnErrorFlag},
 			}),
@@ -427,13 +431,12 @@ func mvObjectHandler(c *cli.Context) (err error) {
 		return incorrectUsageMsg(c, "source and destination are the same object")
 	}
 
-	// encode special symbols if requested
+	// NOTE: new name is in the request body - not escaping
 	var (
 		warned    bool
 		encOldObj = warnEscapeObjName(c, oldObj, &warned)
-		encNewObj = warnEscapeObjName(c, newObj, &warned)
 	)
-	if err := api.RenameObject(apiBP, bck, encOldObj, encNewObj); err != nil {
+	if err := api.RenameObject(apiBP, bck, encOldObj, newObj); err != nil {
 		return err
 	}
 
@@ -455,10 +458,16 @@ func putHandler(c *cli.Context) error {
 		dryRunCptn(c)
 	}
 
+	// resolve the explicit destination before appending any local filenames
+	var warned bool
+	a.dst.oname, _ = unescapeObjName(c, a.dst.oname, &warned)
+
 	// 1. one file
 	if a.srcIsRegular() {
 		debug.Assert(a.src.abspath != "")
-		if cos.IsLastB(a.dst.oname, '/') {
+		if a.dst.oname == "" {
+			a.dst.oname = filepath.Base(a.src.abspath)
+		} else if cos.IsLastB(a.dst.oname, '/') {
 			a.dst.oname += a.src.arg
 		}
 		if err := putRegular(c, a.dst.bck, a.dst.oname, a.src.abspath, a.src.finfo); err != nil {
@@ -560,11 +569,7 @@ func putStdin(c *cli.Context, a *putargs) error {
 	if err != nil {
 		return err
 	}
-	// encode special symbols if requested; or warn
-	var (
-		warned     bool
-		encDstName = warnEscapeObjName(c, a.dst.oname, &warned)
-	)
+	encDstName := cmn.EscapeObjName(a.dst.oname)
 	if err := putAppendChunks(c, a.dst.bck, encDstName, os.Stdin, cksum.Type(), chunkSize); err != nil {
 		return err
 	}

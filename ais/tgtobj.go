@@ -2611,7 +2611,7 @@ func (coi *coi) put(t *target, sargs *sendArgs) error {
 	reqArgs := cmn.HreqArgs{
 		Method: http.MethodPut,
 		Base:   sargs.tsi.URL(cmn.NetIntraData),
-		Path:   apc.URLPathObjects.Join(sargs.bckTo.Name, sargs.objNameTo),
+		Path:   apc.URLPathObjects.Join(sargs.bckTo.Name, cmn.EscapeObjName(sargs.objNameTo)),
 		Query:  query,
 		Header: hdr,
 		BodyR:  sargs.reader,

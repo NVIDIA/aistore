@@ -28,7 +28,7 @@ For example:
 
 The bottom line is, AIStore always uses the original UTF-8 string decoded from the HTTP path. The path that you may (or may not) encode on the client side.
 
-For convenience, AIS CLI provides the `--encode-objname` flag to do this automatically, so you can use natural-looking object names even if they contain special characters.
+AIS CLI does this automatically, so you can use natural-looking object names even if they contain special characters. See [Special Symbols in Object Names](#special-symbols-in-object-names) for the only exception.
 
 But if you use tools like `curl`, you must encode URLs manually.
 
@@ -130,17 +130,17 @@ Permission is hereby granted, free of charge, to any person obtaining a copy
 
 Special symbols such as `;`, `:`, `'`, `"`, `<`, `>`, `/`, `\`, `|`, `?`, `#`, `%`, `+`, and `&` may require encoding depending on your shell or toolchain.
 
-When using the CLI, specify `--encode-objname` flag with GET and PUT commands:
+For single-object PUT and GET, quote the name for the shell. The CLI escapes special symbols automatically.
 
 ```console
-$ ais put LICENSE "ais://threebucket/aaa bbb ccc" --encode-objname
+$ ais put LICENSE "ais://threebucket/aaa bbb ccc"
 PUT "LICENSE" => ais://threebucket/aaa bbb ccc
 
 $ ais ls ais://threebucket
 NAME             SIZE
 aaa bbb ccc      1.05KiB
 
-$ ais object cat "ais://threebucket/aaa bbb ccc" --encode-objname
+$ ais object cat "ais://threebucket/aaa bbb ccc"
 
 MIT License
 Copyright (c) 2017 NVIDIA Corporation
@@ -149,6 +149,20 @@ Permission is hereby granted, free of charge, to any person obtaining a copy
 ```
 
 > Note: object names are always displayed in their original, human-readable form.
+
+If the name you specify looks URL-encoded, the CLI warns and decodes it once. For example, `ais get ais://bucket/a%2Fb` reads `a/b`. Add `--literal-objname` to read the literal key `a%2Fb`.
+
+| name | object name | with `--literal-objname` |
+| --- | --- | --- |
+| `a#b`, `a?b`, `a b`, `100%` | same | same |
+| `a%2Fb` | `a/b` (warning) | `a%2Fb` |
+| `a%2Fb#c` (cannot be URL-encoded: contains `#`) | same | same |
+
+Names from local files and object listings are always literal. For example, uploading a directory containing both `a/b` and `a%2Fb` preserves both names. The CLI interprets an explicit PUT destination prefix before appending local filenames.
+
+When copying a single object to another bucket, omitting the destination name preserves the resolved source name. Explicit copy and rename destinations are literal.
+
+Commands that accept patterns, including `ais cp` and `ais rmo`, can interpret `?` as part of a template even inside shell quotes. Use `--list` to select a literal name such as `a?b`.
 
 ---
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,6 +45,17 @@ func HasSpecialSymbols(path string) bool {
 		}
 	}
 	return false
+}
+
+// escape object name to place it in the URL path of an outgoing request
+// - node => node and node => remote AIS
+// - common case: no special symbols, return as is
+// - not idempotent: '%' gets escaped as well
+func EscapeObjName(objName string) string {
+	if !HasSpecialSymbols(objName) {
+		return objName
+	}
+	return url.PathEscape(objName)
 }
 
 // PrependProtocol prepends protocol in URL in case it is missing.

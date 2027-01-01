@@ -244,7 +244,7 @@ func (t *target) GetFromNeighbor(params *core.GfnParams) (*http.Response, error)
 	{
 		reqArgs.Method = http.MethodGet
 		reqArgs.Base = params.Tsi.URL(cmn.NetIntraData)
-		reqArgs.Path = apc.URLPathObjects.Join(lom.Bck().Name, lom.ObjName)
+		reqArgs.Path = apc.URLPathObjects.Join(lom.Bck().Name, cmn.EscapeObjName(lom.ObjName))
 		reqArgs.Query = query
 	}
 

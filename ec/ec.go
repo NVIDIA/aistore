@@ -438,7 +438,7 @@ func RequestECMeta(bck *cmn.Bck, objName string, si *meta.Snode, client *http.Cl
 }
 
 func requestECMeta(bck *cmn.Bck, objName string, si *meta.Snode, client *http.Client, senderBase string, generation int64) (*Metadata, error) {
-	path := apc.URLPathEC.Join(URLMeta, bck.Name, objName)
+	path := apc.URLPathEC.Join(URLMeta, bck.Name, cmn.EscapeObjName(objName))
 	query := url.Values{}
 	query = bck.AddToQuery(query)
 	if senderBase != "" {

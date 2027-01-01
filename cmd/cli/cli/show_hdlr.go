@@ -48,7 +48,7 @@ var (
 			noHeaderFlag,
 			unitsFlag,
 			silentFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		},
 		cmdCluster: append(
 			longRunFlags,

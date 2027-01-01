@@ -94,6 +94,10 @@ func Run(version, buildtime string, args []string) error {
 
 	teb.Init(os.Stdout, gcfg.NoColor)
 
+	if err := errRemovedFlag(args[1:]); err != nil {
+		return formatErr(err)
+	}
+
 	// run
 	if err := a.runOnce(args); err != nil {
 		return err

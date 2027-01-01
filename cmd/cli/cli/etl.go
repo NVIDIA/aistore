@@ -130,7 +130,7 @@ var (
 		},
 		cmdObject: {
 			etlTransformArgsFlag,
-			encodeObjnameFlag,
+			literalObjnameFlag,
 		},
 		cmdBucket: {
 			etlAllObjsFlag,
@@ -882,11 +882,15 @@ func etlObjectCopyHandler(c *cli.Context) error {
 		return fmt.Errorf("failed to parse ETL pipeline: %v", err)
 	}
 
+	var warned bool
+	srcObjName, _ = unescapeObjName(c, srcObjName, &warned)
+	dstObjName = cos.Left(dstObjName, srcObjName)
+
 	// Call the transform API
 	err = api.TransformObject(apiBP, &api.TransformArgs{
 		CopyArgs: api.CopyArgs{
 			FromBck:     srcBck,
-			FromObjName: srcObjName,
+			FromObjName: cmn.EscapeObjName(srcObjName),
 			ToBck:       dstBck,
 			ToObjName:   dstObjName,
 		},
@@ -897,7 +901,6 @@ func etlObjectCopyHandler(c *cli.Context) error {
 		return handleETLHTTPError(err, etlNameOrPipeline)
 	}
 
-	dstObjName = cos.Left(dstObjName, srcObjName)
 	fmt.Fprintf(c.App.Writer, "ETL[%s]: %s => %s\n", etlNameOrPipeline, srcBck.Cname(srcObjName), dstBck.Cname(dstObjName))
 	return nil
 }

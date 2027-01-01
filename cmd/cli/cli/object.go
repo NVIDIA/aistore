@@ -80,7 +80,8 @@ func setCustomProps(c *cli.Context, bck cmn.Bck, objName string) error {
 		}
 	}
 	setNewCustom := flagIsSet(c, setNewCustomMDFlag)
-	if err := api.SetObjectCustomProps(apiBP, bck, objName, props, setNewCustom); err != nil {
+	var warned bool
+	if err := api.SetObjectCustomProps(apiBP, bck, warnEscapeObjName(c, objName, &warned), props, setNewCustom); err != nil {
 		return err
 	}
 
@@ -133,16 +134,16 @@ func verbRange(c *cli.Context, wop wop, pt *cos.ParsedTemplate, bck cmn.Bck, tri
 }
 
 func copyObject(c *cli.Context, bckFrom cmn.Bck, objFrom string, bckTo cmn.Bck, objTo string) (err error) {
+	var warned bool
+	objFrom, _ = unescapeObjName(c, objFrom, &warned)
+	objTo = cos.Left(objTo, objFrom)
 	err = api.CopyObject(apiBP, &api.CopyArgs{
 		FromBck:     bckFrom,
-		FromObjName: objFrom,
+		FromObjName: cmn.EscapeObjName(objFrom), // URL path (compare w/ ToObjName in the query)
 		ToBck:       bckTo,
 		ToObjName:   objTo,
 	})
 	if err == nil {
-		if objTo == "" {
-			objTo = objFrom
-		}
 		actionDonef(c, "COPY %s => %s", bckFrom.Cname(objFrom), bckTo.Cname(objTo))
 	}
 	return
@@ -194,7 +195,11 @@ func concatObject(c *cli.Context, bck cmn.Bck, objName string, fileNames []strin
 		bar = bars[0]
 	}
 	// do
-	var handle string
+	var (
+		handle     string
+		warned     bool
+		encObjName = warnEscapeObjName(c, objName, &warned)
+	)
 	for _, fsl := range fobjMatrix {
 		for _, f := range fsl {
 			fh, err := cos.NewFileHandle(f.path)
@@ -204,7 +209,7 @@ func concatObject(c *cli.Context, bck cmn.Bck, objName string, fileNames []strin
 			appendArgs := api.AppendArgs{
 				BaseParams: apiBP,
 				Bck:        bck,
-				Object:     objName,
+				Object:     encObjName,
 				Reader:     fh,
 				Handle:     handle,
 			}
@@ -224,7 +229,7 @@ func concatObject(c *cli.Context, bck cmn.Bck, objName string, fileNames []strin
 	err := api.FlushObject(&api.FlushArgs{
 		BaseParams: apiBP,
 		Bck:        bck,
-		Object:     objName,
+		Object:     encObjName,
 		Handle:     handle,
 	})
 	if err != nil {
@@ -240,11 +245,11 @@ func concatObject(c *cli.Context, bck cmn.Bck, objName string, fileNames []strin
 	return nil
 }
 
-func isObjPresent(c *cli.Context, bck cmn.Bck, objName string) error {
+func isObjPresent(c *cli.Context, bck cmn.Bck, objName, encObjName string) error {
 	name := bck.Cname(objName)
 	// TODO: replace with api.CheckPresence once implemented
 	hargs := api.HeadArgs{FltPresence: apc.FltPresentNoProps, Silent: true}
-	_, err := api.HeadObjectV2(apiBP, bck, objName, apc.GetPropsName, hargs)
+	_, err := api.HeadObjectV2(apiBP, bck, encObjName, apc.GetPropsName, hargs)
 	if err != nil {
 		if cmn.IsStatusNotFound(err) {
 			fmt.Fprintf(c.App.Writer, "%s is not present (\"not cached\") in cluster\n", name)
@@ -459,7 +464,7 @@ func rmRfAllObjects(c *cli.Context, bck cmn.Bck) error {
 		wg.Add(1)
 		// delete one
 		go func(objName string) {
-			err := api.DeleteObject(apiBP, bck, objName)
+			err := api.DeleteObject(apiBP, bck, cmn.EscapeObjName(objName))
 			if err != nil {
 				if ratomic.AddInt64(&errCnt64, 1) == 1 {
 					errCh <- err

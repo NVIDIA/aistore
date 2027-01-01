@@ -1430,9 +1430,10 @@ var (
 	}
 
 	// special symbols (usage examples in docs/unicode.md)
-	encodeObjnameFlag = cli.BoolFlag{
-		Name:  "encode-objname",
-		Usage: "Encode object names that contain special symbols (; : ' \" < > / \\ | ? #) that may otherwise break shell parsing or URL interpretation",
+	literalObjnameFlag = cli.BoolFlag{
+		Name: "literal-objname",
+		Usage: "Take object name literally even if it appears to be already URL-encoded, e.g.: 'a%2Fb' (and not 'a/b');\n" +
+			indent4 + "\tnames with other special symbols (e.g., spaces, '?', '#') do not require this option",
 	}
 
 	streamingGetFlag = cli.BoolFlag{

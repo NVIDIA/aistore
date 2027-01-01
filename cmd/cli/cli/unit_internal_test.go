@@ -1620,3 +1620,52 @@ func TestProgressReopen(t *testing.T) {
 		}
 	}
 }
+
+func TestMaybeEncoded(t *testing.T) {
+	tests := []struct {
+		name    string
+		decoded string
+		ok      bool
+	}{
+		{"a%2Fb", "a/b", true},
+		{"a%2fb+c", "a/b+c", true},
+		{"p%252Fq", "p%2Fq", true},
+		{"hi%5ahs", "hiZhs", true},
+		// must be raw
+		{"plain/name", "", false},
+		{"a+b", "", false},
+		{"a b", "", false},
+		{"hi#5ahs", "", false},
+		{"x?y", "", false},
+		{"100%", "", false},
+		{"100%zz", "", false},
+		{"100%zz%20", "", false},
+		{"a%2Fb#c", "", false},
+		{"a%2Fb c", "", false},
+	}
+	for _, test := range tests {
+		decoded, ok := maybeEncoded(test.name)
+		if decoded != test.decoded || ok != test.ok {
+			t.Errorf("%q: expected (%q, %t), got (%q, %t)", test.name, test.decoded, test.ok, decoded, ok)
+		}
+	}
+}
+
+func TestRemovedFlag(t *testing.T) {
+	for _, test := range []struct {
+		args string
+		fail bool
+	}{
+		{"get ais://b/o --encode-objname", true},
+		{"get --encode-objname ais://b/o", true},
+		{"put f ais://b/o --encode-objname=true -y", true},
+		{"get ais://b/o --literal-objname", false},
+		{"get ais://b/encode-objname /tmp/encode-objname", false},
+		{"rmo -- --encode-objname", false},
+	} {
+		err := errRemovedFlag(strings.Fields(test.args))
+		if (err != nil) != test.fail {
+			t.Errorf("%q: expected failure=%t, got %v", test.args, test.fail, err)
+		}
+	}
+}

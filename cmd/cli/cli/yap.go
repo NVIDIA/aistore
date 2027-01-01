@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/NVIDIA/aistore/api"
@@ -60,6 +59,7 @@ type (
 	// 'ais archive put' (with an option to append)
 	archput struct {
 		putargs
+		encName     string // escaped shard name, shared by all append workers
 		archpath    string
 		appendOnly  bool
 		appendOrPut bool
@@ -177,10 +177,6 @@ func (a *putargs) parse(c *cli.Context, emptyDstOnameOK bool) (err error) {
 		a.src.finfo = finfo
 		// reg file
 		if !finfo.IsDir() {
-			if a.dst.oname == "" {
-				// PUT [convention]: use `basename` as the destination object name, unless specified
-				a.dst.oname = filepath.Base(a.src.abspath)
-			}
 			return nil
 		}
 

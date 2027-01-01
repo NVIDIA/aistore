@@ -42,7 +42,6 @@ type (
 		cptn       string
 		totalSize  int64
 		dryRun     bool
-		warned     bool
 	}
 	uctx struct {
 		wg            cos.WG
@@ -240,7 +239,7 @@ func (p *uparams) _putOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, 
 	putArgs := api.PutArgs{
 		BaseParams: apiBP,
 		Bck:        p.bck,
-		ObjName:    fobj.dstName,
+		ObjName:    cmn.EscapeObjName(fobj.dstName),
 		Reader:     reader,
 		Cksum:      p.cksum,
 		Size:       uint64(fobj.size),
@@ -249,9 +248,6 @@ func (p *uparams) _putOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, 
 	if isTout {
 		extendTimeout(&putArgs.BaseParams)
 	}
-
-	// encode special symbols
-	putArgs.ObjName = warnEscapeObjName(c, putArgs.ObjName, &p.warned)
 
 	_, err = api.PutObject(&putArgs)
 	return
@@ -286,7 +282,7 @@ func (p *uparams) _a2aOne(c *cli.Context, fobj fobj, reader cos.ReadOpenCloser, 
 	putArgs := api.PutArgs{
 		BaseParams: apiBP,
 		Bck:        p.bck,
-		ObjName:    a.dst.oname, // SHARD_NAME (compare w/ append-prefix for put)
+		ObjName:    a.encName,
 		Reader:     reader,
 		Cksum:      nil,
 		Size:       uint64(fobj.size),
@@ -491,7 +487,7 @@ func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.File
 	putArgs := api.PutArgs{
 		BaseParams: apiBP,
 		Bck:        bck,
-		ObjName:    objName,
+		ObjName:    cmn.EscapeObjName(objName),
 		Reader:     fh,
 		Size:       uint64(fileSize),
 		Cksum:      cksum,
@@ -502,9 +498,6 @@ func putRegular(c *cli.Context, bck cmn.Bck, objName, path string, finfo os.File
 		cb := func(n int, _ error) { bars[0].IncrBy(n) }
 		putArgs.Reader = newRocCb(fh, cb)
 	}
-
-	var warned bool
-	putArgs.ObjName = warnEscapeObjName(c, putArgs.ObjName, &warned)
 
 	retries := parseRetriesFlag(c, putRetriesFlag, true /*warn*/)
 	for i := 0; ; i++ {

@@ -579,7 +579,7 @@ func (m *AISbp) HeadObj(_ context.Context, lom *core.LOM, _ *http.Request) (oa *
 		return
 	}
 	unsetUUID(&remoteBck)
-	if op, err = api.HeadObjectV2(remAis.bp, remoteBck, lom.ObjName,
+	if op, err = api.HeadObjectV2(remAis.bp, remoteBck, cmn.EscapeObjName(lom.ObjName),
 		remAisHeadProps, api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}); err != nil {
 		ecode, err = m.extractErrCode(err, remAis.uuid)
 		return
@@ -623,7 +623,7 @@ func (m *AISbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length 
 		args.Query = url.Values{apc.QparamSilent: []string{"true"}}
 	}
 
-	res.R, oah, res.Err = api.GetObjectReaderWithAttrs(remAis.bpL, remoteBck, lom.ObjName, args)
+	res.R, oah, res.Err = api.GetObjectReaderWithAttrs(remAis.bpL, remoteBck, cmn.EscapeObjName(lom.ObjName), args)
 	res.Size = oah.Size()
 	res.ErrCode, res.Err = m.extractErrCode(res.Err, remAis.uuid)
 	if res.Err == nil && length == 0 {
@@ -680,7 +680,7 @@ func (m *AISbp) PutObj(_ context.Context, r io.ReadCloser, lom *core.LOM, _ *htt
 	args := api.PutArgs{
 		BaseParams: remAis.bpL,
 		Bck:        remoteBck,
-		ObjName:    lom.ObjName,
+		ObjName:    cmn.EscapeObjName(lom.ObjName),
 		Cksum:      lom.Checksum(),
 		Reader:     r.(cos.ReadOpenCloser),
 		Size:       uint64(size),
@@ -710,6 +710,6 @@ func (m *AISbp) DeleteObj(_ context.Context, lom *core.LOM) (ecode int, err erro
 		return
 	}
 	unsetUUID(&remoteBck)
-	err = api.DeleteObject(remAis.bp, remoteBck, lom.ObjName)
+	err = api.DeleteObject(remAis.bp, remoteBck, cmn.EscapeObjName(lom.ObjName))
 	return m.extractErrCode(err, remAis.uuid)
 }

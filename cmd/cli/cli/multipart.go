@@ -148,7 +148,7 @@ func uploadFileInChunks(c *cli.Context, filePath string, fileSize, chunkSize int
 		fileSize:  fileSize,
 		chunkSize: chunkSize,
 		bck:       bck,
-		objName:   objName,
+		objName:   cmn.EscapeObjName(objName),
 	}
 
 	if err := upload.init(c); err != nil {

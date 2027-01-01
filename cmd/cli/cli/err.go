@@ -519,6 +519,23 @@ func errTailArgsContainFlag(tail []string) error {
 	return nil
 }
 
+// fail the command rather than silently ignore removed option (when it follows command's arguments)
+// TODO: remove in v5.5
+func errRemovedFlag(args []string) error {
+	const removed = "encode-objname"
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		name, _, _ := strings.Cut(arg, "=")
+		if name == "--"+removed || name == "-"+removed {
+			return fmt.Errorf("option '--%s' is removed: object names are now encoded automatically\n"+
+				"(to use a name that looks URL-encoded literally, e.g. 'a%%2Fb', specify %s)", removed, qflprn(literalObjnameFlag))
+		}
+	}
+	return nil
+}
+
 //
 // range read
 //

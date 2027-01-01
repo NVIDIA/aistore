@@ -51,9 +51,8 @@ func catHandler(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	var warned bool
 	a := qparamArch{archpath: parseStrFlag(c, archpathGetFlag)}
-	return getObject(c, bck, objName, stdInOut, a, &warned, true /*quiet*/, false /*extract*/)
+	return getObject(c, bck, objName, stdInOut, a, false /*listed*/, true /*quiet*/, false /*extract*/)
 }
 
 func getHandler(c *cli.Context) error {
@@ -185,8 +184,7 @@ func getHandler(c *cli.Context) error {
 	}
 
 	// GET
-	var warned bool
-	return getObject(c, bck, objName, outFile, a, &warned, false /*quiet*/, extract)
+	return getObject(c, bck, objName, outFile, a, false /*listed*/, false /*quiet*/, extract)
 }
 
 // GET multiple -- currently, only prefix (TODO: list/range)
@@ -312,7 +310,6 @@ func getMultiObj(c *cli.Context, bck cmn.Bck, outFile string, lsarch, extract bo
 		u.barObjs = totalBars[0]
 		u.barSize = totalBars[1]
 	}
-	var warned bool
 	for _, en := range lst.Entries {
 		var shardName string
 
@@ -349,9 +346,7 @@ func getMultiObj(c *cli.Context, bck cmn.Bck, outFile string, lsarch, extract bo
 			}
 		}
 		u.wg.Add(1)
-
-		// TODO: racy access to *warned (benign)
-		go u.get(c, bck, en, shardName, outFile, &warned, quiet, extract)
+		go u.get(c, bck, en, shardName, outFile, quiet, extract)
 	}
 	u.wg.Wait()
 
@@ -369,7 +364,7 @@ func getMultiObj(c *cli.Context, bck cmn.Bck, outFile string, lsarch, extract bo
 // uctx - "get" extension
 //////////
 
-func (u *uctx) get(c *cli.Context, bck cmn.Bck, entry *cmn.LsoEnt, shardName, outFile string, warned *bool, quiet, extract bool) {
+func (u *uctx) get(c *cli.Context, bck cmn.Bck, entry *cmn.LsoEnt, shardName, outFile string, quiet, extract bool) {
 	var (
 		a       qparamArch // effectively, ignore user-specified command line and redefine to GET a given shardName
 		objName = entry.Name
@@ -386,7 +381,7 @@ func (u *uctx) get(c *cli.Context, bck cmn.Bck, entry *cmn.LsoEnt, shardName, ou
 			}
 		}
 	}
-	err := getObject(c, bck, objName, outFile, a, warned, quiet, extract)
+	err := getObject(c, bck, objName, outFile, a, true /*listed*/, quiet, extract)
 	if err != nil {
 		u.errCount.Inc()
 	}
@@ -404,7 +399,7 @@ func (u *uctx) get(c *cli.Context, bck cmn.Bck, entry *cmn.LsoEnt, shardName, ou
 }
 
 // get one (main function)
-func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArch, warned *bool, quiet, extract bool) error {
+func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArch, listed, quiet, extract bool) error {
 	if outFile == stdInOut && extract {
 		return errors.New("cannot extract archived files to standard output - " + NIY)
 	}
@@ -417,9 +412,17 @@ func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArc
 		}
 	}
 
+	var encObjName string
+	if listed {
+		encObjName = cmn.EscapeObjName(objName)
+	} else {
+		var warned bool
+		encObjName = warnEscapeObjName(c, objName, &warned)
+	}
+
 	// just check if a remote object is present (do not GET)
 	if flagIsSet(c, headObjPresentFlag) {
-		return isObjPresent(c, bck, objName)
+		return isObjPresent(c, bck, objName, encObjName)
 	}
 
 	units, err := parseUnitsFlag(c, unitsFlag)
@@ -498,7 +501,7 @@ func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArc
 	}
 
 	// multipart download (client-side, with progress bar)
-	if flagIsSet(c, mpdFlag) {
+	if !listed && flagIsSet(c, mpdFlag) {
 		if outFile == stdInOut || discardOutput(outFile) {
 			return errors.New("multipart download requires a file destination")
 		}
@@ -508,7 +511,7 @@ func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArc
 		}
 		defer cos.Close(wfh)
 
-		return mpdGet(c, bck, objName, wfh, quiet)
+		return mpdGet(c, bck, objName, encObjName, wfh, quiet)
 	}
 
 	var getArgs api.GetArgs
@@ -534,9 +537,6 @@ func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArc
 
 	// finally: http query and API call
 	getArgs.Query = a.getQuery(c)
-
-	// encode special symbols if requested
-	encObjName := warnEscapeObjName(c, objName, warned)
 
 	var oah api.ObjAttrs
 	if flagIsSet(c, cksumFlag) {
@@ -774,7 +774,7 @@ func (ex *extractor) _write(filename string, size int64, wfh *os.File, reader io
 // multipart download with progress bar
 //
 
-func mpdGet(c *cli.Context, bck cmn.Bck, objName string, wfh *os.File, quiet bool) error {
+func mpdGet(c *cli.Context, bck cmn.Bck, objName, encObjName string, wfh *os.File, quiet bool) error {
 	var (
 		mpdArgs   api.MultipartDownloadArgs
 		callEvery = 100 * time.Millisecond // default: update progress ~10x per second
@@ -832,7 +832,7 @@ func mpdGet(c *cli.Context, bck cmn.Bck, objName string, wfh *os.File, quiet boo
 		mpdArgs.CallEvery = callEvery
 	}
 
-	err := api.MultipartDownload(apiBP, bck, objName, &mpdArgs)
+	err := api.MultipartDownload(apiBP, bck, encObjName, &mpdArgs)
 
 	if progress != nil {
 		if err != nil {

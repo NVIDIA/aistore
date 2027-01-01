@@ -82,7 +82,7 @@ var (
 				Name:         cmdCheckLock,
 				Usage:        "Check object lock status (read/write/unlocked)",
 				ArgsUsage:    optionalPrefixArgument,
-				Flags:        []cli.Flag{verbObjPrefixFlag, maxPagesFlag, objLimitFlag, pageSizeFlag, encodeObjnameFlag},
+				Flags:        []cli.Flag{verbObjPrefixFlag, maxPagesFlag, objLimitFlag, pageSizeFlag, literalObjnameFlag},
 				Action:       checkObjectLockHandler,
 				BashComplete: bucketCompletions(bcmplop{separator: true}),
 			},
@@ -228,8 +228,6 @@ func checkObjectLockHandler(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	var warned bool
-	objName = warnEscapeObjName(c, objName, &warned)
 
 	// prefix
 	var prefix string
@@ -249,7 +247,8 @@ func checkObjectLockHandler(c *cli.Context) error {
 	}
 
 	// one
-	lockState, err := _checkLockOne(bck, objName)
+	var warned bool
+	lockState, err := _checkLockOne(bck, warnEscapeObjName(c, objName, &warned))
 	if err != nil {
 		return err
 	}
@@ -300,7 +299,7 @@ func _checkLockMany(c *cli.Context, bck cmn.Bck, prefix, uri string) error {
 			out = lst.Entries[:toShow]
 		}
 		for _, entry := range out {
-			lockState, err := _checkLockOne(bck, entry.Name)
+			lockState, err := _checkLockOne(bck, cmn.EscapeObjName(entry.Name))
 			if err != nil {
 				actionWarnf(c, "%s: %v", bck.Cname(entry.Name), err)
 				continue

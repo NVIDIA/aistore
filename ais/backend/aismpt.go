@@ -11,6 +11,7 @@ import (
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
 )
@@ -30,7 +31,7 @@ func (m *AISbp) StartMpt(ctx context.Context, lom *core.LOM, _ *http.Request) (i
 		Context:    ctx,
 		BaseParams: remAis.bpL,
 		Bck:        remoteBck,
-		ObjName:    lom.ObjName,
+		ObjName:    cmn.EscapeObjName(lom.ObjName),
 		CustomMD:   lom.GetCustomMD(),
 	})
 	if err != nil {
@@ -59,7 +60,7 @@ func (m *AISbp) PutMptPart(ctx context.Context, lom *core.LOM, r cos.ReadOpenClo
 			Context:    ctx,
 			BaseParams: remAis.bpL,
 			Bck:        remoteBck,
-			ObjName:    lom.ObjName,
+			ObjName:    cmn.EscapeObjName(lom.ObjName),
 			Reader:     r,
 			Size:       uint64(size),
 		},
@@ -97,7 +98,7 @@ func (m *AISbp) CompleteMpt(ctx context.Context, lom *core.LOM, _ *http.Request,
 			Context:    ctx,
 			BaseParams: remAis.bpL,
 			Bck:        remoteBck,
-			ObjName:    lom.ObjName,
+			ObjName:    cmn.EscapeObjName(lom.ObjName),
 		},
 		UploadID:    uploadID,
 		PartNumbers: pns,
@@ -125,7 +126,7 @@ func (m *AISbp) AbortMpt(ctx context.Context, lom *core.LOM, _ *http.Request, up
 			Context:    ctx,
 			BaseParams: remAis.bpL,
 			Bck:        remoteBck,
-			ObjName:    lom.ObjName},
+			ObjName:    cmn.EscapeObjName(lom.ObjName)},
 		UploadID: uploadID,
 	})
 	if err != nil {

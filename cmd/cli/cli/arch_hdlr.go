@@ -110,6 +110,7 @@ var (
 			unitsFlag,
 			archSrcDirNameFlag,
 			skipVerCksumFlag,
+			literalObjnameFlag,
 		),
 		cmdGenShards: {
 			cleanupFlag,
@@ -119,6 +120,7 @@ var (
 			fextsFlag,
 			tformFlag,
 			outputTemplateForGenShards,
+			literalObjnameFlag,
 		},
 	}
 
@@ -284,7 +286,7 @@ func archMultiObjHandler(c *cli.Context) error {
 	}
 	// TODO: replace with api.CheckPresence once implemented
 	hargs := api.HeadArgs{FltPresence: apc.FltPresentNoProps, Silent: true}
-	if _, err := api.HeadObjectV2(apiBP, a.dst.bck, a.dst.oname, apc.GetPropsName, hargs); err != nil {
+	if _, err := api.HeadObjectV2(apiBP, a.dst.bck, cmn.EscapeObjName(a.dst.oname), apc.GetPropsName, hargs); err != nil {
 		if !cmn.IsErrHTTPNotFound(err) {
 			return V(err)
 		}
@@ -323,6 +325,8 @@ func putApndArchHandler(c *cli.Context) error {
 	if flagIsSet(c, dryRunFlag) {
 		dryRunCptn(c)
 	}
+	var warned bool
+	a.encName = warnEscapeObjName(c, a.dst.oname, &warned)
 	if a.srcIsRegular() {
 		// [convention]: naming default when '--archpath' is omitted
 		if a.archpath == "" {
@@ -427,7 +431,7 @@ func a2aRegular(c *cli.Context, a *archput) error {
 	putArgs := api.PutArgs{
 		BaseParams: apiBP,
 		Bck:        a.dst.bck,
-		ObjName:    a.dst.oname,
+		ObjName:    a.encName,
 		Reader:     reader,
 		Cksum:      nil,
 		Size:       uint64(fileSize),
@@ -497,6 +501,10 @@ func genShardsHandler(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
+
+	// resolve the template before generating shard names
+	var warned bool
+	objname, _ = unescapeObjName(c, objname, &warned)
 
 	mime, err := archive.Strict("", objname)
 	if err != nil {
@@ -610,7 +618,7 @@ loop:
 				putArgs := api.PutArgs{
 					BaseParams: apiBP,
 					Bck:        bck,
-					ObjName:    name,
+					ObjName:    cmn.EscapeObjName(name),
 					Reader:     rdr,
 					Size:       uint64(sgl.Size()),
 					SkipVC:     true,
