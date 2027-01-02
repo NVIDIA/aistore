@@ -89,13 +89,13 @@ class DatasetConfig:
             Tuple[Dict[str, Any], List[str]]: Samples in webdataset format and a list of missing attributes
         """
         all_attributes = [self.primary_attribute] + self.secondary_attributes
+        suffix = "." + self.primary_attribute.file_type
         # Generate the dataset
         for index, file in enumerate(
-            Path(self.primary_attribute.path).glob(
-                "*." + self.primary_attribute.file_type
-            )
+            Path(self.primary_attribute.path).glob("*" + suffix)
         ):
-            filename = file.stem
+            # Not `stem`: the file type may contain dots (e.g. "mask.png")
+            filename = file.name[: -len(suffix)]
             item = {}
             missing_attributes = []
             for cfg in all_attributes:

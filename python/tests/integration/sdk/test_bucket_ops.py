@@ -735,6 +735,55 @@ class TestBucketOps(ParallelTestBase):
             samples.values(),
         )
 
+    def test_write_dataset_multi_dot_file_type(self):
+        dataset_directory = self.local_test_files.joinpath(DATASET_DIR)
+        dataset_directory.mkdir(exist_ok=True)
+        _create_files(
+            dataset_directory,
+            {
+                "scan1.png": b"scan1",
+                "scan1.mask.png": b"mask1",
+                "scan1.json": b"meta1",
+            },
+        )
+
+        dataset_config = DatasetConfig(
+            primary_attribute=DataAttribute(
+                path=dataset_directory, name="mask", file_type="mask.png"
+            ),
+            secondary_attributes=[
+                DataAttribute(path=dataset_directory, name="image", file_type="png"),
+                DataAttribute(path=dataset_directory, name="meta", file_type="json"),
+                LabelAttribute(name="cls", label_identifier=lambda filename: filename),
+            ],
+        )
+        shards = []
+
+        def post_process(shard_path):
+            self._register_for_post_test_cleanup(names=[shard_path], is_bucket=False)
+            shards.append(shard_path)
+
+        self.bucket.write_dataset(
+            dataset_config, pattern=self.obj_prefix, maxcount=10, post=post_process
+        )
+
+        self.assertEqual(1, len(shards))
+        content = self.bucket.object(shards[0]).get_reader().read_all()
+        with tarfile.open(fileobj=io.BytesIO(content)) as tar:
+            sample = {
+                member.name.split(".", 1)[1]: tar.extractfile(member).read()
+                for member in tar
+            }
+        self.assertEqual(
+            {
+                "mask.mask.png": b"mask1",
+                "image.png": b"scan1",
+                "meta.json": b"meta1",
+                "cls": b"scan1",
+            },
+            sample,
+        )
+
     def test_list_archive(self):
         """Upload a tar archive and list its directory via ARCH_DIR flag."""
         arch_bck = self._create_bucket(prefix="arch-int")
