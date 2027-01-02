@@ -14,6 +14,7 @@ import unittest
 import pytest
 
 from aistore.sdk.const import HEADER_XACTION_ID
+from aistore.sdk.errors import JobInfoNotFound
 from aistore.sdk.xact_const import (
     XACT_KIND_COPY_OBJECTS,
     XACT_KIND_GET_BATCH,
@@ -235,3 +236,20 @@ class TestJobOps(ParallelTestBase):  # pylint: disable=unused-variable
 
         self.assertGreater(len(matching_job_ids), 0)
         self.assertTrue(job_id in matching_job_ids)
+
+    def test_get_within_timeframe_running_job(self):
+        """A job that is still running has not ended before `end_time`."""
+        obj_names = list(self._create_objects().keys())
+        to_bck = self._create_bucket(prefix="timeframe-dst")
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(seconds=1)
+        copy_job_ids = call_with_busy_retry(
+            self.bucket.objects(obj_names=obj_names).copy, to_bck
+        )
+        job = self.client.job(job_id=copy_job_ids[0], job_kind=XACT_KIND_COPY_OBJECTS)
+
+        # copy-listrange stays idle for a while before it finishes
+        running = [s.id for s in job.get_within_timeframe(start_time=start_time)]
+        self.assertIn(job.job_id, running)
+        with self.assertRaises(JobInfoNotFound):
+            job.get_within_timeframe(start_time=start_time, end_time=end_time)

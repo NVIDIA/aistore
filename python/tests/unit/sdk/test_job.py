@@ -649,6 +649,27 @@ class TestJob(unittest.TestCase):
             self.assertEqual(found_job.start_time, expected_snapshot.start_time)
             self.assertEqual(found_job.end_time, expected_snapshot.end_time)
 
+    def test_get_within_timeframe_running_job(self):
+        start_time = datetime.now(timezone.utc) - timedelta(days=1)
+        end_time = datetime.now(timezone.utc)
+
+        for running_end_time in (GO_ZERO_TIME, ""):
+            with self.subTest(end_time=running_end_time):
+                running = JobSnap(
+                    id="1234",
+                    kind="test job",
+                    start_time=start_time.isoformat(),
+                    end_time=running_end_time,
+                )
+                self.mock_client.request_deserialize.return_value = (
+                    AggregatedJobSnap.model_validate({"key": [running]})
+                )
+
+                found_jobs = self.job.get_within_timeframe(start_time)
+                self.assertEqual(["1234"], [snap.id for snap in found_jobs])
+                with self.assertRaises(JobInfoNotFound):
+                    self.job.get_within_timeframe(start_time, end_time)
+
     def test_get_within_timeframe_no_jobs_found(self):
         start_time = datetime.now(timezone.utc) - timedelta(days=1)
         end_time = datetime.now(timezone.utc)
