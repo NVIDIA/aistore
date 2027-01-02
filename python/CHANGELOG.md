@@ -60,6 +60,7 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
   only share the archive name as a prefix (such as `a.tar.gz` or `a.tar-1.tar/f`).
 - Fixed SDK exception pickling to preserve error types, messages, and attributes
   when errors pass between processes.
+- `Job.get_within_timeframe()` no longer returns running jobs when `end_time` is set.
 ### Deprecated
 
 - Deprecated `Client.dsort()`, all `aistore.sdk.dsort` APIs and models, and dSort

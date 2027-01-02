@@ -390,7 +390,7 @@ class Job:
                 if snapshot_start_time >= start_time:
                     if end_time is None:
                         jobs_found.append(snapshot)
-                    else:
+                    elif snapshot.end_time and snapshot.end_time != GO_ZERO_TIME:
                         snapshot_end_time = isoparse(snapshot.end_time)
                         if snapshot_end_time <= end_time:
                             jobs_found.append(snapshot)
