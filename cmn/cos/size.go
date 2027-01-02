@@ -66,7 +66,7 @@ func (siz *SizeIEC) UnmarshalJSON(b []byte) (err error) {
 	if err = jsoniter.Unmarshal(b, &val); err != nil {
 		return
 	}
-	n, err = ParseSize(val, UnitsIEC)
+	n, err = ParseSizeIEC(val)
 	*siz = SizeIEC(n)
 	return
 }
@@ -85,6 +85,14 @@ func ToSizeIEC(b int64, digits int) string {
 	default:
 		return fmt.Sprintf("%dB", b)
 	}
+}
+
+// same as ParseSize with IEC units, plus -1
+func ParseSizeIEC(size string) (int64, error) {
+	if s := strings.TrimSpace(size); s == "-1" || s == "-1B" {
+		return -1, nil
+	}
+	return ParseSize(size, UnitsIEC)
 }
 
 // parse human-readable size; when `units` arg is empty conversion is defined by the suffix
