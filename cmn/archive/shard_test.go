@@ -713,6 +713,87 @@ func TestShardBuildIndex_GNUSparse(t *testing.T) {
 	checkEntry(t, fh, "regular.txt", entry, r)
 }
 
+// Verify that PAX-format sparse entries (`tar --format=posix --sparse`) are skipped as well:
+// unlike TypeGNUSparse, they are regular files (TypeReg) identified by their "GNU.sparse.*" records.
+//
+// tar.Writer rejects "GNU.sparse.*" - hence, same-length placeholder that is then replaced.
+func TestShardBuildIndex_PAXSparse(t *testing.T) {
+	const (
+		placeholder = "AIS.sparse."
+		name        = "sparse.bin"
+		realsize    = 4096
+	)
+	data := bytes.Repeat([]byte{'d'}, archive.TarBlockSize)
+	want := append(make([]byte, realsize-len(data)), data...) // hole followed by data
+
+	map1x0 := make([]byte, archive.TarBlockSize)
+	copy(map1x0, fmt.Sprintf("1\n%d\n%d\n", realsize-len(data), len(data)))
+
+	for _, tc := range []struct {
+		version string
+		records map[string]string
+		body    []byte
+	}{
+		{"0.1", map[string]string{
+			"size": "4096", "numblocks": "1", "name": name, "map": "3584,512",
+		}, data},
+		{"1.0", map[string]string{
+			"major": "1", "minor": "0", "name": name, "realsize": "4096",
+		}, append(map1x0, data...)},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			var (
+				buf bytes.Buffer
+				tw  = tar.NewWriter(&buf)
+				hdr = &tar.Header{Name: "GNUSparseFile.0/" + name, Mode: 0o644, ModTime: modTime, Format: tar.FormatPAX}
+			)
+			hdr.PAXRecords = make(map[string]string, len(tc.records))
+			for k, v := range tc.records {
+				hdr.PAXRecords[placeholder+k] = v
+			}
+			writeTAREntry(t, tw, hdr, int64(len(tc.body)), bytes.NewReader(tc.body))
+			r := randReader(t, 64)
+			writeTAREntry(t, tw, &tar.Header{Name: "regular.txt", Mode: 0o644, ModTime: modTime}, 64, r)
+			// same name again: the first (sparse) member must still win
+			writeTAREntry(t, tw, &tar.Header{Name: name, Mode: 0o644, ModTime: modTime}, 64, randReader(t, 64))
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b := bytes.ReplaceAll(buf.Bytes(), []byte(placeholder), []byte("GNU.sparse."))
+			src := bytes.NewReader(b)
+
+			// sequential scan: expands the holes
+			ar, err := archive.NewReader(archive.ExtTar, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			csl, err := ar.ReadOne(name)
+			if err != nil || csl == nil {
+				t.Fatalf("ReadOne(%q): %v, %v", name, csl, err)
+			}
+			if got, err := io.ReadAll(csl); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("ReadOne(%q): unexpected content (len %d, err %v)", name, len(got), err)
+			}
+
+			idx, err := archive.BuildShardIndex(src, int64(len(b)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(idx.Free)
+			if entry, ok := idx.Lookup(name); ok {
+				got := make([]byte, entry.Size)
+				src.ReadAt(got, entry.DataOffset())
+				t.Errorf("%q must not be indexed (PAX sparse): content via index is correct: %t", name, bytes.Equal(got, want))
+			}
+			entry, ok := idx.Lookup("regular.txt")
+			if !ok {
+				t.Fatal(`entry "regular.txt": missing from index`)
+			}
+			checkEntry(t, src, "regular.txt", entry, r)
+		})
+	}
+}
+
 // Verify that a GNU long-name auxiliary entry
 // (TypeGNULongName, emitted before the real header for names > 100 bytes) is
 // fully consumed before Offset is recorded.
