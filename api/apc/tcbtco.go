@@ -84,7 +84,7 @@ type (
 	// objects are selected via ListRange. See cmn.TCOMsg for the full
 	// request that wraps this with a destination bucket.
 	TCOMsg struct {
-		TxnUUID string // Internal transaction ID (one control message).
+		WID string `json:"TxnUUID"` // internal work item ID (one control message); keep the name on the wire
 		ListRange
 		TCBMsg
 	}

@@ -115,6 +115,54 @@ Examples of non-generic start paths include:
 Therefore, do not interpret `Startable == false` as "not a real xaction" or
 "not visible in status." It only excludes the generic start API.
 
+## Two-phase start
+
+Copy, transform, rename, and archive jobs start in two phases - begin and commit - driven by the
+proxy (`ais/prxtxn.go`) and executed by all targets (`ais/tgttxn.go`):
+
+| Phase | One job per request: TCB, rename | Shared job: TCO, archive |
+|---|---|---|
+| begin | construct the xaction, register its receive endpoint; do not run | find the running xaction or start a new one; add a work item (WI) |
+| commit | run the xaction constructed at begin | execute the WI |
+| abort | `TxnAbort`: release everything and finish | `AbortWI`: remove the WI; abort the job only if no other WI has begun or committed |
+
+Why it is done this way:
+
+- **Endpoints are registered at begin, not at commit.** Targets commit at different times. The first one
+  to run starts sending right away, and all the others must be ready to receive.
+- **Commit runs the xaction constructed at begin, and never renews it.** A faster target may fail and
+  abort the job on all peers before a slower target gets to commit. The registry skips aborted xactions,
+  so renewing at this point would construct a second one: same ID, same endpoint name, while the first
+  one still holds the endpoint.
+- **Commit does not fail when the job is already aborted.** `Run` checks for the abort before opening
+  streams, releases the endpoint, and finishes. The user gets the job ID, and the cause of the abort -
+  by waiting for the job or showing it.
+- **`TxnAbort` must finish the xaction.** There is no `Run` to do it. Otherwise, the xaction stays
+  "running" forever, holds its endpoint, and prevents other jobs from starting on the same bucket
+  (`xreg.LimitedCoexistence`).
+- **`TxnAbort` marks the xaction aborted first.** `UnregRecv` quiesces unless the xaction is aborted, and
+  the proxy (and the user) would have to wait for it.
+- **`AbortWI` never tears down the job.** A shared job is already running, and `Run` is the one to release
+  its resources (see [Ownership](#ownership)). Aborting the last WI only signals `Run`. The abort is not
+  broadcast: the proxy aborts the WI on all targets, and peers may have other work items.
+
+### Endpoint names
+
+The endpoint name is derived from the xaction ID. Two xactions with the same ID cannot coexist, even
+if one of them is already aborted: aborted does not mean that the endpoint is released.
+
+A duplicate transport endpoint (`errDuplicateTrname`) is, therefore, always a bug. Do not retry, and do not
+ignore it - find out why the ID was reused.
+
+- TCB and rename: the proxy generates a new ID for each request.
+- TCO and archive: each target derives the ID on its own, from the buckets, cluster metadata versions, and
+  the current minute (`xreg.GenBEID`). Restarting the same job within the same minute would produce
+  the same ID. `GenBEID`, therefore, checks the registry, including aborted and finished xactions, and
+  then uses the exact time of the request (assigned by the proxy). The lookup must use the full ID,
+  including its prefix, if any (`xact.PrefixTcoID`).
+- Targets that do not have the same history - e.g., one of them failed to begin - may disagree on the ID
+  upon the very next restart. The request fails with `ErrBusy`, and the one after that succeeds.
+
 ## Local registry
 
 Each target maintains a local xaction registry.
@@ -431,6 +479,9 @@ Not every missing bucket can be recognized. S3 `HEAD(object)` returns the same
 
 ### Known gaps
 
+- x-list: a late request for the next page may re-create the xaction with the same ID while the previous
+  one still holds the endpoint. The resulting duplicate is reported as an abort or a late continuation
+  (see `beginStreams` in `xs/lso.go`) rather than prevented.
 - `Abort` checks the state and sets `abort.done` in separate steps: a concurrent
   `Finish` can publish success before the abort is recorded (compare the TODO
   in `reb/globrun.go`). `AbortByOwner` has the same window, so its callers must
@@ -617,6 +668,9 @@ rebalance and node-local resilver.
 Avoid assuming that idle means finished, or that aborted means exited.
 
 Avoid treating `IsDone()` as finished: it includes stopping.
+
+Avoid renewing an xaction at commit: run the one constructed at begin
+(see [Two-phase start](#two-phase-start)).
 
 Avoid using `Abort` for an owner-detected failure after `DemandBase.Stop`: the
 base call is rejected. Use `AbortByOwner` and leave `Finish` to the owner.

@@ -565,7 +565,7 @@ func TestTCOPeerControl(t *testing.T) {
 		r := newXact()
 		r.workCh = make(chan *cmn.TCOMsg, 4)
 		r.pend.m = make(map[string]*tcowi, 1)
-		page := func() *cmn.TCOMsg { return &cmn.TCOMsg{TxnUUID: txn} }
+		page := func() *cmn.TCOMsg { return &cmn.TCOMsg{WID: txn} }
 
 		tassert.CheckFatal(t, r.BeginMsg(page()))
 		r.ContMsg(page()) // page 1

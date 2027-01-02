@@ -87,12 +87,15 @@ func (p *putFactory) Start() error {
 	}
 	r := &XactPut{mirror: *mirror, workCh: make(chan core.LIF, mirror.Burst)}
 
-	//
 	// target-local generation of a global UUID
-	//
+	// - no begin phase and no proxy's ptime to share: each target starts on its own, upon its first PUT
+	// - round down the estimate to have the same ID on all targets (best effort; see GenBEID)
+
 	div := uint64(xact.IdleDefault)
+	now := xreg.EffectiveNow()
+	now -= now % div
 	smap := core.T.Sowner().Get()
-	beid, _, _ := xreg.GenBEID(div, smap.Version, p._tag(bck), xreg.EffectiveNow())
+	beid, _, _ := xreg.GenBEID("" /*prefix*/, div, smap.Version, p._tag(bck), now)
 	if beid == "" {
 		// is Ok (compare with x-archive, x-tco)
 		beid = cos.GenUUID()

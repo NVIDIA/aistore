@@ -1075,8 +1075,8 @@ func (c *lstcoCtx) do(ctx context.Context) (string, error) {
 		return c.lsmsg.UUID, nil
 	}
 
-	// 3. assign txn UUID here, and use it to communicate with x-tco directly across pages (ref050724)
-	c.tcomsg.TxnUUID = cos.GenUUID()
+	// 3. assign work item ID here, and use it to communicate with x-tco directly across pages (ref050724)
+	c.tcomsg.WID = cos.GenUUID()
 
 	// 4. tcomsg
 	c.tcomsg.ToBck = c.bckTo.Clone()

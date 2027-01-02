@@ -280,7 +280,6 @@ func (dm *DM) Close(err error) error {
 		return err
 	}
 	if !dm.stage.opened.CAS(true, false) {
-		// e.g., shared on-demand xaction: TxnAbort from more than one txn
 		nlog.Warningln(dm.String(), "not open")
 		return nil
 	}

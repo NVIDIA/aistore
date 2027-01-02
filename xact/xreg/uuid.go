@@ -20,17 +20,25 @@ import (
 // retry attempts when collision is detected in registry
 const beidMaxRetry = 2
 
-// this node's clock, corrected for its offset from the primary; use only
-// when there's no cluster-wide "now" to share (e.g. mirroring, single-node)
+// estimate primary's current time: its time as of the last response + time elapsed since then;
+// - close but not equal across targets: round down prior to calling GenBEID
+// - use only when there's no cluster-wide "now" to share (e.g. mirroring, single-node)
 func EffectiveNow() uint64 {
 	return uint64(time.Now().UnixNano() - MyTime.Load() + PrimeTime.Load())
 }
 
 // derives a "best-effort UUID" from (bucket, smapVer, tag), bucket = now/div.
-// multi-target callers (copy-listrange, archive) must pass the proxy's ptime
-// (Args.PTime) here, not a locally-read clock, otherwise targets straddling
-// a bucket boundary a few ms apart end up disagreeing on the xid
-func GenBEID(div uint64, smapVer int64, tag []byte, now uint64) (beid string, prev core.Xact, err error) {
+//
+// `now` must be the same on all targets:
+// - copy-listrange, archive: proxy's ptime (Args.PTime)
+// - mirror: EffectiveNow rounded down to `div` (best effort: may still straddle a bucket boundary)
+//
+// prefix (if any) is part of the resulting xaction ID: the registry lookup must use the full ID
+//
+// retry with `now` as is, rather than its bucket:
+// - the same job can be restarted within the same minute any number of times
+// - targets with different histories (e.g., one failed to begin) disagree once, not for the entire minute
+func GenBEID(prefix string, div uint64, smapVer int64, tag []byte, now uint64) (beid string, prev core.Xact, err error) {
 	debug.Assert(div > 0)
 	div = max(1, div)
 
@@ -46,7 +54,7 @@ func GenBEID(div uint64, smapVer int64, tag []byte, now uint64) (beid string, pr
 	for attempt := uint64(0); attempt <= beidMaxRetry; attempt++ {
 		seed := beidSeed(bucket, sv, th, attempt)
 		val := xoshiro256.Hash(seed)
-		beid = cos.GenBEID(val, cos.LenBEID)
+		beid = prefix + cos.GenBEID(val, cos.LenBEID)
 
 		prev, err = GetXact(beid)
 		if err != nil {
@@ -55,6 +63,7 @@ func GenBEID(div uint64, smapVer int64, tag []byte, now uint64) (beid string, pr
 		if prev == nil {
 			return beid, nil, nil
 		}
+		bucket = now // (see above)
 	}
 
 	// giving up (extremely unlikely)

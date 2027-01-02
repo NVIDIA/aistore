@@ -1736,8 +1736,8 @@ func archDonePost(t *testing.T, tsi, sender *meta.Snode, path string, body []byt
 	return resp.Header, cmn.CheckResp(resp, req.Method, req.URL.Path)
 }
 
-// abort of one txn must not stop the job that another txn uses
-func TestSharedJobTxnAbort(t *testing.T) {
+// abort of one work item must not stop the job that another work item uses
+func TestSharedJobAbortWI(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
 	if tools.GetClusterConfig(t).Auth.IntraRequestAuthConfigured() {
 		t.Skip("cannot sign intra-cluster requests")
@@ -1749,7 +1749,7 @@ func TestSharedJobTxnAbort(t *testing.T) {
 		{apc.ActCopyObjects, apc.ActCopyObjects, ""},
 		{apc.ActCopyObjects + "-" + txnAfterCommit, apc.ActCopyObjects, txnAfterCommit},
 	} {
-		t.Run(test.name, func(t *testing.T) { testSharedJobTxnAbort(t, test.action, test.mode) })
+		t.Run(test.name, func(t *testing.T) { testSharedJobAbortWI(t, test.action, test.mode) })
 	}
 }
 
@@ -1758,7 +1758,7 @@ const (
 	txnBadTar      = "bad-tar"
 )
 
-func testSharedJobTxnAbort(t *testing.T, action, mode string) {
+func testSharedJobAbortWI(t *testing.T, action, mode string) {
 	var (
 		bp         = tools.BaseAPIParams()
 		proxyURL   = tools.RandomProxyURL(t)
@@ -1877,6 +1877,86 @@ func testSharedJobTxnAbort(t *testing.T, action, mode string) {
 	lst, err := api.ListObjects(bp, bckTo, lsmsg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	checkLsoNames(t, lst.Entries, want, action == apc.ActArchive)
+}
+
+// abort the only work item and begin another one right away: new job, new ID
+func TestJobRestartAfterAbort(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
+	if tools.GetClusterConfig(t).Auth.IntraRequestAuthConfigured() {
+		t.Skip("cannot sign intra-cluster requests")
+	}
+	for _, action := range []string{apc.ActArchive, apc.ActCopyObjects} {
+		t.Run(action, func(t *testing.T) {
+			var (
+				bp       = tools.BaseAPIParams()
+				proxyURL = tools.RandomProxyURL(t)
+				smap     = tools.GetClusterMap(t, proxyURL)
+				bck      = cmn.Bck{Name: "wi-restart-" + trand.String(8), Provider: apc.AIS}
+				bckTo    = bck
+				dst      = "a.tar"
+				xids     = make(cos.StrSet, 5)
+				last     string
+			)
+			tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+			if action == apc.ActCopyObjects {
+				bckTo.Name += "-to"
+				dst = "a/"
+				tools.CreateBucket(t, proxyURL, bckTo, nil, true /*cleanup*/)
+			}
+			m := ioContext{t: t, bck: bck, num: 10, fileSize: cos.KiB}
+			m.init(false /*cleanup*/)
+			m.puts()
+
+			for i := range 5 {
+				var (
+					ctx = &archDoneCtx{smap: smap, bck: bck, query: txnQuery(bck, bckTo),
+						body: txnBody(action, cos.GenUUID(), sharedTxnValue(action, bckTo, m.objNames, dst))}
+					nodes = smap.Tmap.ActiveNodes()
+					ids   = make(cos.StrSet, len(nodes))
+				)
+				if i == 0 {
+					nodes = nodes[1:] // as if begin failed on one target: it won't know this job
+				}
+				for _, tsi := range nodes {
+					hdr, err := ctx.post(t, tsi, apc.Begin2PC)
+					tassert.CheckFatal(t, err)
+					ctx.xid = hdr.Get(apc.HdrXactionID)
+					tassert.Fatalf(t, ctx.xid != "", "%s: missing job ID", tsi.StringEx())
+					tassert.Fatalf(t, !xids.Contains(ctx.xid) || i == 1, "expected a new job ID, got %q", ctx.xid)
+					ids.Set(ctx.xid)
+				}
+				// targets may disagree once, upon the very next restart (proxy: ErrBusy)
+				tassert.Fatalf(t, len(ids) == 1 || i == 1, "restart #%d: inconsistent job IDs %v", i, ids.ToSlice())
+				for id := range ids {
+					xids.Set(id)
+				}
+				last = ctx.xid
+				if i < 4 {
+					ctx.abort(t)
+					continue
+				}
+				t.Cleanup(func() { ctx.cleanup(t, action) })
+				for _, tsi := range nodes {
+					ctx.phase(t, tsi, apc.Commit2PC)
+				}
+			}
+
+			flt := xact.ArgsMsg{ID: last, Kind: action, Timeout: time.Minute}
+			_, err := api.WaitForSnaps(bp, &flt, flt.Idle())
+			tassert.CheckFatal(t, err)
+			flt.OnlyRunning = false // (set by Idle)
+			snaps, err := api.QueryXactionSnaps(bp, &flt)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(snaps) == smap.CountActiveTs(), "expected %s[%s] on all targets: %s", action, last, cos.MustMarshal(snaps))
+			for tid, tsnaps := range snaps {
+				tassert.Errorf(t, len(tsnaps) == 1, "%s[%s] on %s: expected one snapshot, got %d", action, last, tid, len(tsnaps))
+				for _, snap := range tsnaps {
+					tassert.Errorf(t, !snap.IsAborted() && snap.Err == "", "%s[%s] on %s: aborted %v, err %q",
+						action, snap.ID, tid, snap.AbortErr, snap.Err)
+				}
+			}
+		})
+	}
 }
 
 func sharedTxnValue(action string, bckTo cmn.Bck, names []string, dst string) any {

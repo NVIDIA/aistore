@@ -100,11 +100,11 @@ func (p *tcoFactory) Start() error {
 	//
 	// target-local generation of a global UUID
 	//
-	uuid, err := p.genBEID(p.args.BckFrom, p.args.BckTo)
+	uuid, err := p.genBEID(xact.PrefixTcoID, p.args.BckFrom, p.args.BckTo)
 	if err != nil {
 		return err
 	}
-	p.Args.UUID = xact.PrefixTcoID + uuid
+	p.Args.UUID = uuid
 
 	// new x-tco
 	var (
@@ -207,22 +207,22 @@ func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) error {
 	if !r.IsRunning() {
 		return cmn.NewErrAborted(r.Base.Name(), "stopping", nil)
 	}
-	r.pend.m[msg.TxnUUID] = wi
+	r.pend.m[msg.WID] = wi
 	r.ctl.begin.Inc()
 	return nil
 }
 
-// abort one txn - one work item;
-// finish the entire x-tco only when no other txn (WI) has begun or committed
-func (r *XactTCO) TxnAbort(txnUUID string, err error) {
+// abort one work item (WI);
+// abort the entire x-tco only when no other WI has begun or committed
+func (r *XactTCO) AbortWI(wid string, err error) {
 	r.pend.mtx.Lock()
-	_, ok := r.pend.m[txnUUID]
-	delete(r.pend.m, txnUUID)
+	_, ok := r.pend.m[wid]
+	delete(r.pend.m, wid)
 	fin := ok && r.ctl.begin.Dec() == 0 && r.SetStopping()
 	r.pend.mtx.Unlock()
 
 	if fin {
-		r.streamingX.TxnAbort(err)
+		r.abortLastWI(err)
 	}
 }
 
@@ -230,11 +230,11 @@ func (r *XactTCO) ContMsg(msg *cmn.TCOMsg) {
 	r.IncPending()
 
 	r.pend.mtx.Lock()
-	wi, ok := r.pend.m[msg.TxnUUID]
+	wi, ok := r.pend.m[msg.WID]
 	if !ok {
 		// next page of the same work item after the previous one is done (ref050724)
 		wi = &tcowi{r: r, msg: msg}
-		r.pend.m[msg.TxnUUID] = wi
+		r.pend.m[msg.WID] = wi
 	}
 	wi.cnt++
 	r.pend.mtx.Unlock()
@@ -246,28 +246,28 @@ func (r *XactTCO) ContMsg(msg *cmn.TCOMsg) {
 }
 
 // remove the work item when its last queued message is done
-func (r *XactTCO) wiDone(txnUUID string) {
+func (r *XactTCO) wiDone(wid string) {
 	r.pend.mtx.Lock()
-	if wi, ok := r.pend.m[txnUUID]; ok {
+	if wi, ok := r.pend.m[wid]; ok {
 		wi.cnt--
 		if wi.cnt <= 0 {
-			delete(r.pend.m, txnUUID)
+			delete(r.pend.m, wid)
 		}
 	}
 	r.pend.mtx.Unlock()
 }
 
 func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
-	debug.AssertFunc(func() bool { return cos.IsValidUUID(msg.TxnUUID) }, msg.TxnUUID) // (ref050724: in re: ais/plso)
+	debug.AssertFunc(func() bool { return cos.IsValidUUID(msg.WID) }, msg.WID) // (ref050724: in re: ais/plso)
 
 	r.pend.mtx.Lock()
-	wi, ok := r.pend.m[msg.TxnUUID]
+	wi, ok := r.pend.m[msg.WID]
 	r.pend.mtx.Unlock()
 	if !ok {
 		if r.ErrCnt() > 0 {
 			return true // stop
 		}
-		nlog.Errorf("%s: expecting errors in %s, missing work item %q", core.T.String(), r.String(), msg.TxnUUID) // (unlikely)
+		nlog.Errorf("%s: expecting errors in %s, missing work item %q", core.T.String(), r.String(), msg.WID) // (unlikely)
 		return false
 	}
 
@@ -348,7 +348,7 @@ outer:
 		select {
 		case msg := <-r.workCh:
 			stop := r.doMsg(msg)
-			r.wiDone(msg.TxnUUID)
+			r.wiDone(msg.WID)
 			r.ctl.done.Inc()
 			r.DecPending()
 			if stop {

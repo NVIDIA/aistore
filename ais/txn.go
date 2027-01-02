@@ -218,7 +218,7 @@ func (txns *txns) term(uuid, act string) {
 	txns.rendezvous.mtx.Unlock()
 
 	if act == apc.Abort2PC {
-		txn.abort(errors.New("action: abort")) // NOTE: may call txn-specific abort, e.g. TxnAbort
+		txn.abort(errors.New("aborted by proxy: failed to begin or commit")) // NOTE: may abort the respective xaction or work item
 	} else {
 		txn.unlock()
 	}
@@ -585,6 +585,11 @@ func newTxnRenameBucket(c *txnSrv, xbmv *xs.BckRename) (txn *txnRenameBucket) {
 	return
 }
 
+func (txn *txnRenameBucket) abort(err error) {
+	txn.unlock()
+	txn.xbmv.TxnAbort(err)
+}
+
 ////////////
 // txnTCB //
 ////////////
@@ -619,7 +624,7 @@ func newTxnTCObjs(c *txnSrv, bckFrom *meta.Bck, xtco *xs.XactTCO, msg *cmn.TCOMs
 
 func (txn *txnTCObjs) abort(err error) {
 	txn.unlock()
-	txn.xtco.TxnAbort(txn.msg.TxnUUID, err)
+	txn.xtco.AbortWI(txn.msg.WID, err)
 }
 
 func (txn *txnTCObjs) String() string {
@@ -651,7 +656,7 @@ func newTxnArchMultiObj(c *txnSrv, bckFrom *meta.Bck, xarch *xs.XactArch, msg *c
 
 func (txn *txnArchMultiObj) abort(err error) {
 	txn.unlock()
-	txn.xarch.TxnAbort(txn.msg.TxnUUID, err)
+	txn.xarch.AbortWI(txn.msg.WID, err)
 }
 
 func (txn *txnArchMultiObj) String() string {

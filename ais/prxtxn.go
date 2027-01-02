@@ -768,7 +768,7 @@ func (p *proxy) tcobjs(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, tcomsg *cmn.TC
 		waitmsync   = !tcomsg.TCBMsg.DryRun && !existsTo
 	)
 	c := &txnCln{p: p}
-	c.init(msg, bckFrom, tcomsg.TxnUUID /*ref050724*/, waitmsync)
+	c.init(msg, bckFrom, tcomsg.WID /*ref050724*/, waitmsync)
 
 	_ = bckTo.AddUnameToQuery(c.req.Query, apc.QparamBckTo)
 

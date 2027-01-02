@@ -101,9 +101,9 @@ func RenewTCB(uuid, kind string, custom *TCBArgs) RenewRes {
 	)
 }
 
-func RenewBckRename(bckFrom, bckTo *meta.Bck, uuid, phase string) RenewRes {
+func RenewBckRename(bckFrom, bckTo *meta.Bck, uuid string) RenewRes {
 	custom := &TCBArgs{
-		Phase:   phase,
+		Phase:   apc.Begin2PC,
 		BckFrom: bckFrom,
 		BckTo:   bckTo,
 		Msg:     &apc.TCBMsg{},

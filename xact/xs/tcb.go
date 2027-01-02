@@ -152,14 +152,9 @@ func newXactTCB(uuid, kind string, args *xreg.TCBArgs) (*XactTCB, error) {
 func (p *tcbFactory) Kind() string   { return p.kind }
 func (p *tcbFactory) Get() core.Xact { return p.xctn }
 
-func (p *tcbFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, err error) {
-	prev := prevEntry.(*tcbFactory)
-	if p.UUID() != prev.UUID() {
-		return wpr, cmn.NewErrXactUsePrev(prevEntry.Get().String())
-	}
-	bckEq := prev.xctn.args.BckFrom.Equal(p.xctn.args.BckFrom, true /*same BID*/, true /*same backend*/)
-	debug.Assert(bckEq)
-	return xreg.WprUse, nil
+// one at a time (note: never renewed with the same ID)
+func (*tcbFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, err error) {
+	return wpr, cmn.NewErrXactUsePrev(prevEntry.Get().String())
 }
 
 /////////////
@@ -187,18 +182,20 @@ func (r *XactTCB) newDM(sizePDU int32, smap *meta.Smap) error {
 	return nil
 }
 
-// limited pre-run abort
+// abort prior to running: nobody else to release the resources and finish
+// - mark aborted first: otherwise, UnregRecv quiesces while the proxy waits
 func (r *XactTCB) TxnAbort(err error) {
-	err = cmn.NewErrAborted(r.Name(), "tcb: txn-abort", err)
-	if r.dm != nil {
-		r.dm.Close(err)
-		r.dm.UnregRecv()
-	}
-	r.AddErr(err)
+	r.AbortByOwner(err)
+	r.cleanupBeforeRun(err)
+	r.Base.Finish()
+}
+
+func (r *XactTCB) cleanupBeforeRun(err error) {
+	r.dm.UnregRecv() // registered at begin, not yet open
+	r.sntl.cleanup()
 	if r.transform != nil {
 		r.transform.Finish(err)
 	}
-	r.Base.Finish()
 }
 
 func (r *XactTCB) init(uuid, kind string, config *cmn.Config, smap *meta.Smap, nat, numWorkers int) error {
@@ -251,7 +248,7 @@ func (r *XactTCB) init(uuid, kind string, config *cmn.Config, smap *meta.Smap, n
 	return nil
 }
 
-// sub-routine that does the core copy bucket logic; doesn't include the Finish() call and abort check
+// the caller (copy, transform, or rename) calls Finish
 func (r *XactTCB) run(wg *sync.WaitGroup) {
 	if r.sntl.nat > 1 {
 		go bcastOnAbort(&r.Base, r.sntl.smap)
@@ -263,10 +260,15 @@ func (r *XactTCB) run(wg *sync.WaitGroup) {
 		if err := r.sntl.checkSmap(smap); err != nil {
 			r.SetClusterAbort() // every target detects the membership change
 			r.Abort(err)
-			wg.Done()
-			return
 		}
-
+	}
+	// a peer may have aborted between begin and commit
+	if err := r.AbortErr(); err != nil {
+		wg.Done()
+		r.cleanupBeforeRun(err)
+		return
+	}
+	if r.dm != nil {
 		r.dm.Open()
 	}
 	wg.Done()

@@ -86,13 +86,13 @@ func (p *streamingF) _tag(fromBck, toBck *meta.Bck) (tag []byte) {
 }
 
 // TODO: remove
-func (p *streamingF) genBEID(fromBck, toBck *meta.Bck) (string, error) {
+func (p *streamingF) genBEID(prefix string, fromBck, toBck *meta.Bck) (string, error) {
 	var (
 		div = uint64(xact.IdleDefault)
 		tag = p._tag(fromBck, toBck)
 	)
 	smap := core.T.Sowner().Get()
-	beid, prev, err := xreg.GenBEID(div, smap.Version, tag, p.Args.PTime)
+	beid, prev, err := xreg.GenBEID(prefix, div, smap.Version, tag, p.Args.PTime)
 	if beid != "" {
 		debug.Assert(err == nil && prev == nil)
 		return beid, nil
@@ -136,13 +136,10 @@ func (r *streamingX) String() (s string) {
 	return s + "-" + r.p.dm.String()
 }
 
-// limited pre-run abort
-func (r *streamingX) TxnAbort(err error) {
-	err = cmn.NewErrAborted(r.Name(), "txn-abort", err)
-	if r.p.dm != nil {
-		r.p.dm.Close(err)
-		r.p.dm.UnregRecv()
-	}
-	r.AddErr(err)
-	r.Base.Finish()
+// abort the entire job along with its last work item; the caller must win SetStopping
+// - only signal: Run is already running and owns the teardown
+// - do not broadcast: peers may have other work items (and proxy aborts this one everywhere)
+func (r *streamingX) abortLastWI(err error) {
+	r.SetClusterAbort()
+	r.AbortByOwner(err)
 }

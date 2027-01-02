@@ -62,7 +62,10 @@ import (
 //       not to be held for the entire duration of the xaction.
 //   Abort2PC:
 //     - Always call t.txns.term(TxnUUID, Abort2PC). This unlocks NLP locks and,
-//       for some txn types, additionally signals the associated xaction via TxnAbort.
+//       for some txn types, additionally aborts the xaction prepared at begin (TxnAbort)
+//       or the respective work item of a shared xaction (AbortWI).
+//
+//   See also: "Two-phase start" in xact/README.md
 //
 // 2) Locking model
 //   - Bucket NLP locks protect the 2PC coordination window only:
@@ -522,7 +525,7 @@ func (t *target) renameBucket(c *txnSrv) (string, error) {
 			nlpFrom.Unlock()
 			return "", cmn.NewErrBusy("bucket", bckTo.Cname(""))
 		}
-		rns := xreg.RenewBckRename(bckFrom, bckTo, c.uuid, apc.Begin2PC)
+		rns := xreg.RenewBckRename(bckFrom, bckTo, c.uuid)
 		if rns.Err != nil {
 			nlpFrom.Unlock()
 			nlpTo.Unlock()
@@ -553,25 +556,19 @@ func (t *target) renameBucket(c *txnSrv) (string, error) {
 			return "", cmn.NewErrFailedTo(t, "commit", txn, err)
 		}
 
-		custom := txnRenB.xbmv.Args()
+		xbmv := txnRenB.xbmv
+		custom := xbmv.Args()
 		if custom.Phase != apc.Begin2PC {
-			err = fmt.Errorf("%s: %s is already running", t, txnRenB.xbmv) // never here
+			err = fmt.Errorf("%s: %s is already running", t, xbmv) // never here
 			nlog.Errorln(err)
 			return "", err
 		}
 		custom.Phase = apc.Commit2PC
 
-		rns := xreg.RenewBckRename(txnRenB.xbmv.Args().BckFrom, txnRenB.xbmv.Args().BckTo, c.uuid, apc.Commit2PC)
-		if rns.Err != nil {
-			nlog.Errorf("%s: %s %v", t, txn, rns.Err)
-			return "", rns.Err // must not happen at commit time
-		}
-		xctn := rns.Entry.Get()
-		debug.AssertFunc(func() bool { return xctn.ID() == txnRenB.xbmv.ID() })
-
-		c.addNotif(xctn) // notify upon completion
-		xact.GoRunW(xctn)
-		return xctn.ID(), nil
+		// use the xaction prepared at begin (see tcb)
+		c.addNotif(xbmv)
+		xact.GoRunW(xbmv)
+		return xbmv.ID(), nil
 	}
 	return "", nil
 }
@@ -657,34 +654,26 @@ func (t *target) tcb(c *txnSrv, msg *apc.TCBMsg, disableDM bool) (string, error)
 
 		if c.query.Get(apc.QparamWaitMetasync) != "" {
 			if err = t.txns.wait(txn, c.timeout.netw, c.timeout.host); err != nil {
-				txnTcb.xtcb.TxnAbort(err)
 				return "", cmn.NewErrFailedTo(t, "commit", txn, err)
 			}
 		} else {
 			t.txns.term(c.uuid, apc.Commit2PC)
 		}
 
-		custom := txnTcb.xtcb.Args()
+		xtcb := txnTcb.xtcb
+		custom := xtcb.Args()
 		if custom.Phase != apc.Begin2PC {
 			err = fmt.Errorf("%s: %s is already running", t, txnTcb) // never here
 			nlog.Errorln(err)
 			return "", err
 		}
 		custom.Phase = apc.Commit2PC
-		rns := xreg.RenewTCB(c.uuid, c.msg.Action /*kind*/, txnTcb.xtcb.Args())
-		if rns.Err != nil {
-			if !cmn.IsErrXactUsePrev(rns.Err) {
-				txnTcb.xtcb.TxnAbort(rns.Err)
-				nlog.Errorf("%s: %s %v", t, txn, rns.Err)
-			}
-			return "", rns.Err
-		}
-		xctn := rns.Entry.Get()
-		xid := xctn.ID()
-		debug.AssertFunc(func() bool { return xid == txnTcb.xtcb.ID() })
-		c.addNotif(xctn) // notify upon completion
-		xact.GoRunW(xctn)
-		return xid, nil
+
+		// use the TCB prepared at begin: even if a peer has already aborted it,
+		// it still owns the registered receiver
+		c.addNotif(xtcb)
+		xact.GoRunW(xtcb)
+		return xtcb.ID(), nil
 	}
 	return "", nil
 }
@@ -735,7 +724,7 @@ func (t *target) _tcbBegin(c *txnSrv, msg *apc.TCBMsg, disableDM bool) error {
 }
 
 // Two IDs:
-// - TxnUUID: transaction (txn) ID
+// - c.uuid: transaction (txn) ID, and also work item ID (WID)
 // - xid: xaction ID (will have "tco-" prefix)
 func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string, _ error) {
 	switch c.phase {
@@ -787,8 +776,8 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		}
 		xtco := xctn.(*xs.XactTCO)
 
-		debug.Assert(msg.TxnUUID == "" || msg.TxnUUID == c.uuid) // (ref050724)
-		msg.TxnUUID = c.uuid
+		debug.Assert(msg.WID == "" || msg.WID == c.uuid) // (ref050724)
+		msg.WID = c.uuid
 		txn := newTxnTCObjs(c, bckFrom, xtco, msg)
 		if err := t.txns.begin(txn); err != nil {
 			return xid, err
@@ -945,12 +934,12 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 
 		xarch := xctn.(*xs.XactArch)
 		// finalize the message and begin local transaction
-		archMsg.TxnUUID = c.uuid
+		archMsg.WID = c.uuid
 		archMsg.FromBckName = bckFrom.Name
 		archlom := core.AllocLOM(archMsg.ArchName)
 		if err := xarch.BeginMsg(archMsg, archlom); err != nil {
 			core.FreeLOM(archlom)
-			xarch.TxnAbort(c.uuid, err)
+			xarch.AbortWI(c.uuid, err)
 			return "", err
 		}
 		txn := newTxnArchMultiObj(c, bckFrom, xarch, archMsg)

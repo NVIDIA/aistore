@@ -164,7 +164,7 @@ func (*PrefetchMsg) delim(sb *cos.SB) {
 //
 // For the single-object append variant, see api.PutApndArchArgs.
 type ArchiveMsg struct {
-	TxnUUID     string `json:"-"` // Internal use only
+	WID         string `json:"-"` // internal work item ID
 	FromBckName string `json:"-"` // Internal use only
 	// Destination archive object name, including a supported archive
 	// extension (`.tar`, `.tgz`, `.tar.gz`, `.zip`, `.tar.lz4`).

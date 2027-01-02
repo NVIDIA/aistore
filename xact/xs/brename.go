@@ -12,7 +12,6 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -60,15 +59,9 @@ func (p *bmvFactory) Start() error {
 	return nil
 }
 
-func (p *bmvFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, err error) {
-	prev := prevEntry.(*bmvFactory)
-
-	if p.UUID() != prev.UUID() {
-		return wpr, cmn.NewErrXactUsePrev(prevEntry.Get().String())
-	}
-	bckEq := prev.xctn.args.BckFrom.Equal(p.xctn.args.BckFrom, true /*same BID*/, true /*same backend*/)
-	debug.Assert(bckEq)
-	return xreg.WprUse, nil
+// ditto tcb
+func (*bmvFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, err error) {
+	return wpr, cmn.NewErrXactUsePrev(prevEntry.Get().String())
 }
 
 ///////////////

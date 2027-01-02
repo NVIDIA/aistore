@@ -148,7 +148,7 @@ func (p *archFactory) Start() (err error) {
 	if !ok || bckTo.IsEmpty() {
 		bckTo = &meta.Bck{Name: "any"} // local usage to gen uuid, see r.bckTo below
 	}
-	p.Args.UUID, err = p.genBEID(p.Bck, bckTo)
+	p.Args.UUID, err = p.genBEID("" /*prefix*/, p.Bck, bckTo)
 	if err != nil {
 		return err
 	}
@@ -246,18 +246,19 @@ func (r *XactArch) BeginMsg(msg *cmn.ArchiveBckMsg, archlom *core.LOM) (err erro
 	}
 	r.joggers.mtx.Unlock()
 
-	r.pending.m[msg.TxnUUID] = wi
+	r.pending.m[msg.WID] = wi
 	r.wiCnt.Inc()
 	r.pending.mtx.Unlock()
 	return nil
 }
 
-// abort one txn (finish the x-arch only when no other txn has begun or committed)
-func (r *XactArch) TxnAbort(txnUUID string, err error) {
+// abort one work item (WI);
+// abort the entire x-archive only when no other WI has begun or committed
+func (r *XactArch) AbortWI(wid string, err error) {
 	var owned *archwi
 	r.pending.mtx.Lock()
-	if wi := r.pending.m[txnUUID]; wi != nil && wi.state == archBegun {
-		delete(r.pending.m, txnUUID)
+	if wi := r.pending.m[wid]; wi != nil && wi.state == archBegun {
+		delete(r.pending.m, wid)
 		r.wiCnt.Dec()
 		owned = wi
 	}
@@ -268,7 +269,7 @@ func (r *XactArch) TxnAbort(txnUUID string, err error) {
 		owned.free()
 	}
 	if fin {
-		r.streamingX.TxnAbort(err)
+		r.abortLastWI(err)
 	}
 }
 
@@ -278,10 +279,10 @@ func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
 		r.pending.mtx.Unlock()
 		return
 	}
-	wi := r.pending.m[msg.TxnUUID]
+	wi := r.pending.m[msg.WID]
 	if wi == nil {
 		r.pending.mtx.Unlock()
-		r.Abort(fmt.Errorf("%s: missing archive transaction %s", r.Base.Name(), msg.TxnUUID))
+		r.Abort(fmt.Errorf("%s: missing work item %s", r.Base.Name(), msg.WID))
 		return
 	}
 	if wi.state != archBegun {
@@ -426,7 +427,7 @@ func (r *XactArch) doSend(lom *core.LOM, wi *archwi, fh cos.ReadOpenCloser) erro
 		hdr.Bck = wi.msg.ToBck
 		hdr.ObjName = lom.ObjName
 		hdr.ObjAttrs.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
-		hdr.Opaque = cos.UnsafeB(wi.msg.TxnUUID)
+		hdr.Opaque = cos.UnsafeB(wi.msg.WID)
 	}
 	// o.SentCB nil on purpose (lom is freed by the iterator)
 	return r.p.dm.Send(o, fh, wi.tsi)
@@ -461,7 +462,7 @@ func (r *XactArch) ctrl(hdr *transport.ObjHdr) error {
 // data: archive an object
 func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) {
 	r.pending.mtx.Lock()
-	wi, ok := r.pending.m[cos.UnsafeS(hdr.Opaque)] // txnUUID
+	wi, ok := r.pending.m[cos.UnsafeS(hdr.Opaque)] // WID
 	if ok {
 		wi.rxRefs.Inc() // under lock (see finishWI)
 	}
@@ -474,7 +475,7 @@ func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) {
 		}
 		return
 	}
-	debug.AssertFunc(func() bool { return wi.tsi.ID() == core.T.SID() && wi.msg.TxnUUID == cos.UnsafeS(hdr.Opaque) })
+	debug.AssertFunc(func() bool { return wi.tsi.ID() == core.T.SID() && wi.msg.WID == cos.UnsafeS(hdr.Opaque) })
 
 	err := wi.writer.Write(wi.nameInArch(hdr.ObjName), &hdr.ObjAttrs, objReader)
 	if err == nil {
@@ -551,7 +552,7 @@ func (r *XactArch) finishWI(wi *archwi) {
 	defer r.DecPending()
 
 	q := wi.quiesce()
-	r.rmPending(wi.msg.TxnUUID)
+	r.rmPending(wi.msg.WID)
 
 	// no new receives (wi is not pending)
 	if n := wi.rxRefs.Dec(); n > 0 {
@@ -743,7 +744,7 @@ func (j *jogger) do(archtask *archtask) {
 		go wi.r.finishWI(wi)
 	} else {
 		wi.sendDone()
-		r.rmPending(wi.msg.TxnUUID)
+		r.rmPending(wi.msg.WID)
 		r.DecPending()
 
 		core.FreeLOM(wi.archlom)
@@ -963,8 +964,8 @@ func (wi *archwi) qabort(smap *meta.Smap) core.QuiRes {
 // TODO: recover a lost work-item 'done' without aborting the shared job
 func (wi *archwi) sendDone() {
 	body := strconv.AppendInt(nil, int64(wi.cnt.Load()), 10)
-	if _, err := wi.r.SendCtrl(wi.tsi, wi.msg.TxnUUID, xact.OpcodeDone, body); err != nil {
-		nlog.Warningf("%s: %s wid=%q => %s: %v", wi.r.Name(), xact.OpcodeDone, wi.msg.TxnUUID, wi.tsi.StringEx(), err)
+	if _, err := wi.r.SendCtrl(wi.tsi, wi.msg.WID, xact.OpcodeDone, body); err != nil {
+		nlog.Warningf("%s: %s wid=%q => %s: %v", wi.r.Name(), xact.OpcodeDone, wi.msg.WID, wi.tsi.StringEx(), err)
 	} else if cmn.Rom.V(4, cos.ModXs) {
 		nlog.Infoln(wi.r.Name(), xact.OpcodeDone, "=>", wi.tsi.StringEx())
 	}

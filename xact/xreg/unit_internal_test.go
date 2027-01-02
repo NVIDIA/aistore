@@ -8,12 +8,14 @@ package xreg
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -37,7 +39,7 @@ var tstTag = []byte("tco|from-bck|to-bck|1")
 func genBEID(t *testing.T, now uint64) string {
 	t.Helper()
 	TestReset() // fresh registry: the previous beid must not count as a collision
-	beid, prev, err := GenBEID(tstDiv, tstSmapVer, tstTag, now)
+	beid, prev, err := GenBEID("" /*prefix*/, tstDiv, tstSmapVer, tstTag, now)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, prev == nil, "unexpected collision: %v", prev)
 	tassert.Fatalf(t, beid != "", "empty beid")
@@ -77,6 +79,29 @@ func TestGenBEID_DivBoundary(t *testing.T) {
 	)
 	tassert.Errorf(t, before != at, "expected different beid across the boundary, got %q for both", at)
 	tassert.Errorf(t, at == after, "expected same beid within the bucket: %q vs %q", at, after)
+}
+
+// restart within the same minute: new ID, same on all targets that have the same history and `now`
+func TestGenBEID_Restart(t *testing.T) {
+	const (
+		now    = uint64(1_700_000_000_000_000_000)
+		prefix = xact.PrefixTcoID
+	)
+	TestReset()
+	ids := make(cos.StrSet, 8)
+	for i := range uint64(8) {
+		beid, _, err := GenBEID(prefix, tstDiv, tstSmapVer, tstTag, now+i)
+		tassert.CheckFatal(t, err)
+		again, _, err := GenBEID(prefix, tstDiv, tstSmapVer, tstTag, now+i)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, beid == again, "#%d: same inputs, different beid: %q vs %q", i, beid, again)
+		tassert.Fatalf(t, strings.HasPrefix(beid, prefix) && !ids.Contains(beid), "#%d: expected new beid, got %q", i, beid)
+		ids.Set(beid)
+
+		xctn := &mock.XactMock{}
+		xctn.InitBase(t.Context(), beid, apc.ActCopyObjects, nil)
+		dreg.entries._add(&fakeRenewable{xctn: xctn, kind: apc.ActCopyObjects})
+	}
 }
 
 //
