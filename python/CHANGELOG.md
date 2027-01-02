@@ -46,6 +46,8 @@ We structure this changelog in accordance with [Keep a Changelog](https://keepac
 - `str(ObjectNames(...))` returns the selected names as a string.
 - `Bucket.write_dataset()` no longer treats empty secondary files and falsy labels (such as
   class `0`) as missing attributes.
+- `Bucket.write_dataset()` no longer skips every sample when the primary attribute's
+  `file_type` contains a dot (such as `mask.png`).
 - `Object.props` and `ObjectReader.attributes` preserve commas in custom metadata values.
 - `MultipartUpload.create()` clears the previous session's parts when starting a new upload.
 - Build `Object.uname` with slash separators for object copies and direct reads.
