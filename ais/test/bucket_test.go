@@ -695,6 +695,31 @@ func TestSetBucketPropsChunkDefaults(t *testing.T) {
 	tassert.CheckFatal(t, err)
 }
 
+func TestSetBucketPropsSinglePart(t *testing.T) {
+	const name = "extra.aws.multipart_size"
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	for _, test := range []struct {
+		val  string
+		size cos.SizeIEC
+	}{{"-1", -1}, {"64MiB", 64 * cos.MiB}, {"-1B", -1}, {"0", 0}} {
+		props, err := cmn.NewBpropsToSet(cos.StrKVs{name: test.val})
+		tassert.CheckFatal(t, err)
+		_, err = api.SetBucketProps(bp, bck, props)
+		tassert.CheckFatal(t, err)
+		p, err := api.HeadBucket(bp, bck, true /* don't add */)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, p.Extra.AWS.MultiPartSize == test.size, "%s: expected %d, got %d", name, test.size, p.Extra.AWS.MultiPartSize)
+	}
+	_, err := cmn.NewBpropsToSet(cos.StrKVs{name: "-2"})
+	tassert.Fatalf(t, err != nil, "expected %s=-2 to be rejected", name)
+}
+
 func TestSetInvalidBucketProps(t *testing.T) {
 	var (
 		proxyURL      = tools.RandomProxyURL(t)

@@ -596,7 +596,7 @@ reflectDst:
 				d, err = time.ParseDuration(s)
 				n = int64(d)
 			} else {
-				n, err = cos.ParseSize(s, cos.UnitsIEC)
+				n, err = cos.ParseSizeIEC(s)
 			}
 			if err == nil {
 				dst.SetInt(n)

@@ -3186,7 +3186,7 @@ func ValidateMpath(mpath string) (string, error) {
 ////////////////
 
 func (c *MemsysConf) Validate() (err error) {
-	if c.MinFree > 0 && c.MinFree < 100*cos.MiB {
+	if c.MinFree != 0 && c.MinFree < 100*cos.MiB {
 		return fmt.Errorf("invalid memsys.min_free %s (cannot be less than 100MB, optimally at least 2GB)", c.MinFree)
 	}
 	if c.DefaultBufSize > 128*cos.KiB {
@@ -3195,7 +3195,7 @@ func (c *MemsysConf) Validate() (err error) {
 	if c.DefaultBufSize%(4*cos.KiB) != 0 {
 		return fmt.Errorf("memsys.default_buf %s must a multiple of 4KB", c.DefaultBufSize)
 	}
-	if c.SizeToGC > cos.TiB {
+	if c.SizeToGC < 0 || c.SizeToGC > cos.TiB {
 		return fmt.Errorf("invalid memsys.to_gc %s (expected range [0, 1TB))", c.SizeToGC)
 	}
 	if c.HousekeepTime.D() > time.Hour {
