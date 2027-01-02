@@ -241,14 +241,14 @@ class TestJobOps(ParallelTestBase):  # pylint: disable=unused-variable
         """A job that is still running has not ended before `end_time`."""
         obj_names = list(self._create_objects().keys())
         to_bck = self._create_bucket(prefix="timeframe-dst")
-        start_time = datetime.now(timezone.utc) - timedelta(seconds=1)
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(seconds=1)
         copy_job_ids = call_with_busy_retry(
             self.bucket.objects(obj_names=obj_names).copy, to_bck
         )
         job = self.client.job(job_id=copy_job_ids[0], job_kind=XACT_KIND_COPY_OBJECTS)
 
         # copy-listrange stays idle for a while before it finishes
-        end_time = datetime.now(timezone.utc)
         running = [s.id for s in job.get_within_timeframe(start_time=start_time)]
         self.assertIn(job.job_id, running)
         with self.assertRaises(JobInfoNotFound):
