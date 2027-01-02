@@ -1,6 +1,6 @@
 // Package lpi: local page iterator
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  */
 package lpi
@@ -19,8 +19,6 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
-
-	"github.com/karrick/godirwalk"
 )
 
 const (
@@ -102,18 +100,14 @@ func (lpi *Iter) Next(msg Msg, out Page) error {
 	}
 
 	// next page
-	err := fs.WalkSorted(lpi.root, &godirwalk.Options{
-		Callback:      lpi.Callback,
-		ErrorCallback: lpi.ErrorCallback,
-	})
+	err := fs.WalkSorted(lpi.root, lpi.Callback)
 	if err != nil && err != errStop {
-		return fmt.Errorf("error gowalk-ing: %w", err)
+		return fmt.Errorf("walk %s: %w", lpi.root, err)
 	}
-
 	return nil
 }
 
-func (lpi *Iter) Callback(pathname string, de *godirwalk.Dirent) (err error) {
+func (lpi *Iter) Callback(pathname string, de fs.DirEntry) (err error) {
 	switch {
 	case de.IsDir():
 		// skip or SkipDir
@@ -215,11 +209,4 @@ rerr:
 		nlog.Warningln(lom.String(), "[", err, "]")
 	}
 	return nil
-}
-
-func (*Iter) ErrorCallback(pathname string, err error) godirwalk.ErrorAction {
-	if err != errStop {
-		nlog.Warningln("Error accessing", pathname, err)
-	}
-	return godirwalk.Halt
 }

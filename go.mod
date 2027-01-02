@@ -19,7 +19,6 @@ require (
 	github.com/googleapis/gax-go/v2 v2.27.1
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/json-iterator/go v1.1.12
-	github.com/karrick/godirwalk v1.17.0
 	github.com/klauspost/reedsolomon v1.15.0
 	github.com/lestrrat-go/jwx/v2 v2.1.7
 	github.com/lufia/iostat v1.2.1

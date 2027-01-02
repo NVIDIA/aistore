@@ -24,7 +24,7 @@ func (*walkBuffers) free() {}
 func (w *walker) readDir(parent, prefix string, depth int) ([]string, error) {
 	f, err := os.OpenFile(parent, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		if cos.IsErrNotDir(err) || errors.Is(err, unix.ELOOP) {
+		if !w.strict && (cos.IsErrNotDir(err) || errors.Is(err, unix.ELOOP)) {
 			return nil, nil
 		}
 		return nil, err

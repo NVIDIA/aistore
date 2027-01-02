@@ -250,6 +250,19 @@ func TestWalkCallbacks(t *testing.T) {
 	}
 }
 
+// LPI must see the first error, including one that Walk would skip
+func TestWalkSortedError(t *testing.T) {
+	root := t.TempDir()
+	tassert.CheckFatal(t, os.WriteFile(filepath.Join(root, "object"), nil, cos.PermRWR))
+	err := fs.WalkSorted(root, func(_ string, de fs.DirEntry) error {
+		if de.IsDir() {
+			return nil
+		}
+		return os.ErrNotExist
+	})
+	tassert.Fatalf(t, err == os.ErrNotExist, "got %v", err)
+}
+
 func TestWalkPrefix(t *testing.T) {
 	bck := cmn.Bck{Name: "name", Provider: apc.AIS}
 	fs.NewTestMFS(mock.NewIOS())

@@ -58,7 +58,7 @@ func (b *walkBuffers) free() {
 func (w *walker) readDir(parent, prefix string, depth int) ([]string, error) {
 	fd, err := openDir(parent)
 	if err != nil {
-		if err == unix.ENOTDIR {
+		if err == unix.ENOTDIR && !w.strict {
 			return nil, nil
 		}
 		return nil, &os.PathError{Op: "open", Path: parent, Err: err}
@@ -73,7 +73,7 @@ func (w *walker) readDir(parent, prefix string, depth int) ([]string, error) {
 			continue
 		}
 		if err != nil {
-			if err == unix.ENOENT {
+			if err == unix.ENOENT && !w.strict {
 				return nil, nil // removed while reading (must've been empty)
 			}
 			return nil, &os.PathError{Op: "readdir", Path: parent, Err: err}
