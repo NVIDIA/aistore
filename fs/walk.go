@@ -11,12 +11,12 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/NVIDIA/aistore/cmn"
-	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
@@ -24,6 +24,22 @@ import (
 
 	"github.com/karrick/godirwalk"
 )
+
+// Walk traverses one mountpath
+// - sorted walks feed WalkBck's merge in object name order ("a.json" before "a/x")
+//   for list-objects and downloader. LPI uses WalkSorted on a single root.
+//   WalkOpts.Prefix "a/b" also matches "a/b-1". use "a/b/" to walk the directory directly.
+// - unsorted walks serve rebalance, resilver, cleanup, LRU and bucket joggers.
+//   WalkPrefix starts at the bucket root to include shortened (FNTL) names.
+//   callers must recheck the prefix after resolving the original object name.
+//
+// Walk callbacks
+// - visit directories before their children. FQN and DirEntry must remain valid
+//   after the callback returns (WalkBck queues both).
+// - return filepath.SkipDir on a directory to prune its subtree, on a file to skip
+//   the remaining siblings (used by rebalance).
+// - return ErrWalkStopped unwrapped for a clean stop.
+// - object-level errors are soft up to errThreshold. bucket-level errors halt the current traversal.
 
 const errThreshold = 1000 // soft errors per walk
 
@@ -45,19 +61,17 @@ type (
 		IncludeDirs bool // include directories in the heap merge (WalkBck)
 	}
 
-	errCallbackWrapper struct {
-		counter atomic.Int64 // (soft errors)
+	walker struct {
+		cb     walkFunc
+		sorted bool
+		walkErrors
+		walkBuffers
 	}
 
-	walkDirWrapper struct {
-		ucb walkFunc // user-provided callback
-		dir string   // root pathname
-		errCallbackWrapper
+	walkErrors struct {
+		count int
 	}
 )
-
-// interface guard
-var _ DirEntry = (*godirwalk.Dirent)(nil)
 
 // stop Walk without returning an error (compare by equality, never wrap)
 var ErrWalkStopped = errors.New("fs.walk stopped")
@@ -67,24 +81,17 @@ func Walk(opts *WalkOpts) error {
 	if err != nil {
 		return err
 	}
-	ew := &errCallbackWrapper{}
-	scratch, slab := memsys.PageMM().AllocSize(memsys.DefaultBufSize)
-	gOpts := &godirwalk.Options{
-		ErrorCallback: ew.pathErrToAction,
-		Callback:      opts.cb,
-		Unsorted:      !opts.Sorted,
-		ScratchBuffer: scratch,
-	}
+	w := walker{cb: opts.Callback, sorted: opts.Sorted}
+	defer w.free()
 	_, prefix := filepath.Split(opts.Prefix)
 	for _, fqn := range fqns {
+		root := filepath.Clean(fqn)
 		var err1 error
-		switch {
-		case !opts.Sorted:
-			err1 = godirwalk.Walk(fqn, gOpts)
-		case prefix == "":
-			err1 = opts.walkDirSorted(filepath.Clean(fqn), gOpts)
-		default:
-			err1 = opts.walkDirPrefix(filepath.Clean(fqn), prefix, gOpts)
+		if w.sorted && prefix != "" {
+			// skip the parent itself, including for non-recursive listings
+			err1 = w.walkDir(root, prefix, 0)
+		} else {
+			err1 = w.walkRoot(root, opts.Prefix)
 		}
 		if err1 == nil || cos.IsNotExist(err1) {
 			continue
@@ -108,25 +115,20 @@ func Walk(opts *WalkOpts) error {
 		}
 		err = err1
 	}
-	slab.Free(scratch)
 	return err
 }
 
-// skip object-level errors up to the threshold
-func (ew *errCallbackWrapper) pathErrToAction(_ string, err error) godirwalk.ErrorAction {
+// callbacks run serially within a walk
+func (we *walkErrors) skip(err error) bool {
 	switch {
-	case err == ErrWalkStopped, cmn.IsErrBucketLevel(err), ew.counter.Load() > errThreshold:
-		return godirwalk.Halt
+	case err == ErrWalkStopped, cmn.IsErrBucketLevel(err), we.count > errThreshold:
+		return false
 	case cmn.IsErrObjLevel(err):
-		ew.counter.Inc()
-		return godirwalk.SkipNode
+		we.count++
+		return true
 	default:
-		return godirwalk.Halt
+		return false
 	}
-}
-
-func (opts *WalkOpts) cb(fqn string, de *godirwalk.Dirent) error {
-	return opts.Callback(fqn, de)
 }
 
 // walk the entire bucket (opts.Bck, opts.CTs) and visit only:
@@ -165,6 +167,67 @@ func WalkPrefix(opts *WalkOpts, prefix string) error {
 		return visitCb(fqn, de)
 	}
 	return Walk(&scoped)
+}
+
+func (w *walker) walkRoot(root, prefix string) error {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		if prefix != "" && cos.IsErrNotDir(err) {
+			return nil // e.g. prefix "a/b/" and object "a" on this mountpath
+		}
+		return err
+	}
+	if !fi.IsDir() {
+		return errWalkRoot(root, prefix)
+	}
+	return w.visit(root, true, 0)
+}
+
+func (w *walker) visit(fqn string, isDir bool, depth int) error {
+	if isDir {
+		err := w.cb(fqn, os.ModeDir)
+		if err == nil {
+			return w.walkDir(fqn, "", depth)
+		}
+		if err == filepath.SkipDir || w.skip(err) {
+			return nil
+		}
+		return err
+	}
+	err := w.cb(fqn, os.FileMode(0))
+	if err != nil && err != filepath.SkipDir && w.skip(err) {
+		return nil
+	}
+	return err
+}
+
+// unsorted walks visit entries as they are read. sorted walks first collect the
+// names, appending '/' to directories so ordinary string sorting gives object order.
+func (w *walker) walkDir(parent, prefix string, depth int) error {
+	names, err := w.readDir(parent, prefix, depth)
+	if err != nil {
+		if err == filepath.SkipDir || w.skip(err) {
+			return nil
+		}
+		return err
+	}
+	if !w.sorted {
+		return nil
+	}
+	slices.Sort(names)
+	parent = strings.TrimSuffix(parent, cos.PathSeparator)
+	for _, name := range names {
+		base, isDir := strings.CutSuffix(name, "/")
+		// sorted walks finish reading the parent before descending, reuse buffer 0
+		err := w.visit(parent+cos.PathSeparator+base, isDir, 0)
+		if err == filepath.SkipDir {
+			return nil // file: skip remaining siblings
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // WalkSorted walks the tree in the order of object names ("a.json" before "a/b")
@@ -350,22 +413,20 @@ func AllMpathBcks(opts *WalkOpts) (bcks []cmn.Bck, err error) {
 
 // visit regular files in lexical order, non-recursively
 func WalkDir(dir string, ucb func(string, DirEntry) error) error {
-	wd := &walkDirWrapper{dir: dir, ucb: ucb}
-	return filepath.WalkDir(dir, wd.wcb)
-}
-
-func (wd *walkDirWrapper) wcb(path string, de iofs.DirEntry, err error) error {
-	if err != nil {
-		if path != wd.dir && wd.pathErrToAction(path, err) != godirwalk.Halt {
-			err = nil
+	var we walkErrors
+	return filepath.WalkDir(dir, func(path string, de iofs.DirEntry, err error) error {
+		if err != nil {
+			if path != dir && we.skip(err) {
+				return nil
+			}
+			return err
 		}
-		return err
-	}
-	if de.IsDir() && path != wd.dir {
-		return filepath.SkipDir
-	}
-	if !de.Type().IsRegular() {
-		return nil
-	}
-	return wd.ucb(path, de)
+		if de.IsDir() && path != dir {
+			return filepath.SkipDir
+		}
+		if !de.Type().IsRegular() {
+			return nil
+		}
+		return ucb(path, de)
+	})
 }

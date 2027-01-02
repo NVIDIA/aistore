@@ -1,6 +1,6 @@
 // Package fs_test provides tests for fs package
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  */
 package fs_test
@@ -192,6 +192,62 @@ func TestWalkBckSkipDir(t *testing.T) {
 		expectedTotal += meta.total
 	}
 	tassert.Fatalf(t, expectedTotal == len(fqns), "expected %d objects, got %d", expectedTotal, len(fqns))
+}
+
+// SkipDir on a file skips the remaining siblings, including in unsorted walks
+func TestWalkCallbacks(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"prune", "skip", "keep"} {
+		sub := filepath.Join(root, dir)
+		tassert.CheckFatal(t, os.Mkdir(sub, cos.PermRWXRX))
+		for _, name := range []string{"first", "second"} {
+			tassert.CheckFatal(t, os.WriteFile(filepath.Join(sub, name), nil, cos.PermRWR))
+		}
+	}
+	for _, sorted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sorted=%t", sorted), func(t *testing.T) {
+			opts := fs.WalkOpts{Dir: root, Sorted: sorted}
+			var skipped, kept int
+			opts.Callback = func(fqn string, de fs.DirEntry) error {
+				if de.IsDir() {
+					if filepath.Base(fqn) == "prune" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				switch filepath.Base(filepath.Dir(fqn)) {
+				case "skip":
+					skipped++
+					return filepath.SkipDir
+				case "keep":
+					kept++
+					return os.ErrNotExist // object disappeared
+				default:
+					t.Fatalf("visited %s", fqn)
+				}
+				return nil
+			}
+			tassert.CheckFatal(t, fs.Walk(&opts))
+			tassert.Fatalf(t, skipped == 1 && kept == 2, "skipped %d, kept %d", skipped, kept)
+
+			for _, stop := range []error{fs.ErrWalkStopped, cmn.NewErrAisBckNotFound(&cmn.Bck{Name: "gone", Provider: apc.AIS})} {
+				n := 0
+				opts.Callback = func(_ string, de fs.DirEntry) error {
+					if de.IsDir() {
+						return nil
+					}
+					n++
+					return stop
+				}
+				err := fs.Walk(&opts)
+				want := stop
+				if stop == fs.ErrWalkStopped {
+					want = nil
+				}
+				tassert.Fatalf(t, err == want && n == 1, "visited %d files, got %v, want %v", n, err, want)
+			}
+		})
+	}
 }
 
 func TestWalkPrefix(t *testing.T) {
